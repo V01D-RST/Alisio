@@ -6,7 +6,8 @@ use std::process::Command;
 const LOADER: [&str; 4] = ["--package=alisio-boot", "--target=x86_64-unknown-uefi", "--release", "--bins"];
 const KERNEL: [&str; 3] = ["--package=alisio-kernel", "--target=x86_64-unknown-none", "--release"];
 /// Crates whose logic is tested on the development machine.
-const TESTABLE: [&str; 5] = ["alisio-abi", "alisio-arch", "alisio-boot", "alisio-elf", "alisio-kcore"];
+const TESTABLE: [&str; 6] =
+    ["alisio-abi", "alisio-arch", "alisio-boot", "alisio-elf", "alisio-kcore", "alisio-paging"];
 
 /// Loader and kernel, ready to be put in an image.
 pub struct Artifacts {

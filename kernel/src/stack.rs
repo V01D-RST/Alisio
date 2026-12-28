@@ -17,12 +17,20 @@ struct Stack<const SIZE: usize>(UnsafeCell<[u8; SIZE]>);
 // SAFETY: only used as stacks, never through references.
 unsafe impl<const SIZE: usize> Sync for Stack<SIZE> {}
 
-// The linker script leaves an unmapped page right below each of these sections.
+/// The kernel leaves the guard page unmapped, once it has its own page tables.
+#[repr(C)]
+struct EmergencyStack {
+    _guard: [u8; PAGE_SIZE as usize],
+    stack: Stack<EMERGENCY_SIZE>,
+}
+
+// The linker script leaves an unmapped page right below.
 #[unsafe(link_section = ".stack")]
 static STACK: Stack<SIZE> = Stack(UnsafeCell::new([0; SIZE]));
 #[unsafe(link_section = ".emergency_stacks")]
-static EMERGENCY: [Stack<EMERGENCY_SIZE>; EMERGENCY_STACKS] =
-    [const { Stack(UnsafeCell::new([0; EMERGENCY_SIZE])) }; EMERGENCY_STACKS];
+static EMERGENCY: [EmergencyStack; EMERGENCY_STACKS] = [const {
+    EmergencyStack { _guard: [0; PAGE_SIZE as usize], stack: Stack(UnsafeCell::new([0; EMERGENCY_SIZE])) }
+}; EMERGENCY_STACKS];
 
 /// Lowest address of the stack; the byte before it is on the guard page.
 pub fn bottom() -> *mut u8 {
@@ -34,9 +42,21 @@ pub fn guard_page() -> Range<u64> {
     end - PAGE_SIZE..end
 }
 
+/// Lowest address of each emergency stack; the byte before it is on its guard page.
+pub fn emergency_bottoms() -> [*mut u8; EMERGENCY_STACKS] {
+    EMERGENCY.each_ref().map(|emergency| emergency.stack.0.get().cast())
+}
+
 /// Addresses just past the end of each emergency stack.
 pub fn emergency_tops() -> [u64; EMERGENCY_STACKS] {
-    EMERGENCY.each_ref().map(|stack| stack.0.get() as u64 + EMERGENCY_SIZE as u64)
+    emergency_bottoms().map(|bottom| bottom as u64 + EMERGENCY_SIZE as u64)
+}
+
+/// Addresses of every stack, without their guard pages.
+pub fn all() -> impl Iterator<Item = Range<u64>> {
+    let main = bottom() as u64;
+    let emergency = emergency_bottoms().map(|bottom| bottom as u64..bottom as u64 + EMERGENCY_SIZE as u64);
+    core::iter::once(main..main + SIZE as u64).chain(emergency)
 }
 
 /// Entry state is described in `alisio_abi::boot`. `rdi` is passed through untouched.

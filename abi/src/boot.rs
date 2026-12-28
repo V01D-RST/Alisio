@@ -192,6 +192,22 @@ impl MemoryRegion {
     }
 }
 
+/// Physical `[start, end)` ranges of RAM in a sorted map, which are those in the direct
+/// map, joining neighbours of
+/// different kinds. Device memory is left out, so that the direct map never gives a
+/// cacheable alias to a device.
+pub fn ram_ranges(regions: &[MemoryRegion]) -> impl Iterator<Item = (u64, u64)> + '_ {
+    let mut ram = regions.iter().filter(|r| r.kind.is_ram()).peekable();
+    core::iter::from_fn(move || {
+        let first = ram.next()?;
+        let mut end = first.end();
+        while let Some(next) = ram.next_if(|r| r.start == end) {
+            end = next.end();
+        }
+        Some((first.start, end))
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -243,5 +259,17 @@ mod tests {
     fn unknown_memory_kinds_are_not_treated_as_ram() {
         assert!(MemoryKind::USABLE.is_ram() && MemoryKind::FIRMWARE.is_ram());
         assert!(!MemoryKind::RESERVED.is_ram() && !MemoryKind(0).is_ram() && !MemoryKind(77).is_ram());
+    }
+
+    #[test]
+    fn ram_ranges_join_kinds_but_skip_devices_and_holes() {
+        let map = [
+            MemoryRegion::new(0, 3, MemoryKind::USABLE),
+            MemoryRegion::new(0x3000, 2, MemoryKind::BOOT_DATA),
+            MemoryRegion::new(0x5000, 1, MemoryKind::RESERVED),
+            MemoryRegion::new(0x6000, 1, MemoryKind::USABLE),
+            MemoryRegion::new(0x9000, 1, MemoryKind::BOOT_DATA),
+        ];
+        assert!(ram_ranges(&map).eq([(0, 0x5000), (0x6000, 0x7000), (0x9000, 0xa000)]));
     }
 }

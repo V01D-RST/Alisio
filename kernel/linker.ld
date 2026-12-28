@@ -13,20 +13,26 @@ PHDRS {
 SECTIONS {
     . = 0xffffffff80000000; /* KERNEL_BASE in abi/src/boot.rs */
 
+    __text_start = .;
     .text : { *(.text .text.*) } :text
 
     . = ALIGN(4096);
+    __rodata_start = .;
     .rodata : { *(.rodata .rodata.*) } :rodata
 
     . = ALIGN(4096);
+    __data_start = .;
     .data : { *(.data .data.*) *(.got .got.*) } :data
     .bss : { *(.bss .bss.*) *(COMMON) } :data
 
+    . = ALIGN(4096);
+    __data_end = .;
+
     /* An unmapped page below the stack turns an overflow into a fault. */
-    . = ALIGN(4096) + 4096;
+    . += 4096;
     .stack (NOLOAD) : { *(.stack) } :stack
 
-    . = ALIGN(4096) + 4096;
+    . = ALIGN(4096); /* each of these has its own guard page */
     .emergency_stacks (NOLOAD) : { *(.emergency_stacks) } :emergency_stacks
 
     /DISCARD/ : { *(.eh_frame .eh_frame_hdr .note.* .comment) }

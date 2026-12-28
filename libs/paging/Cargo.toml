@@ -1,0 +1,11 @@
+[package]
+name = "alisio-paging"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+alisio-abi.workspace = true

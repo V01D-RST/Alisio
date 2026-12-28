@@ -4,4 +4,3 @@
 pub mod device_path;
 pub mod image;
 pub mod memory_map;
-pub mod paging;

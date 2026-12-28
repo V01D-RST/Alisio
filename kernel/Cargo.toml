@@ -11,6 +11,7 @@ workspace = true
 alisio-abi.workspace = true
 alisio-arch.workspace = true
 alisio-kcore.workspace = true
+alisio-paging.workspace = true
 
 [features]
 # Test build: allows ending the virtual machine and running self-tests.
