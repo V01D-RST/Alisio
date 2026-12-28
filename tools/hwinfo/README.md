@@ -19,7 +19,7 @@ direcciones MAC, nombres de usuario ni el nombre del equipo.
    ```
 
    `-ExecutionPolicy Bypass` solo afecta a esa ejecución; no cambia la configuración de Windows.
-4. Aparece un resumen en pantalla y un archivo `miso-hwinfo-A.json` (o B, o C) junto al script. Ábrelo con el
+4. Aparece un resumen en pantalla y un archivo `alisio-hwinfo-A.json` (o B, o C) junto al script. Ábrelo con el
    Bloc de notas si quieres revisarlo y envíamelo.
 
 ## Solo en el Lenovo y el MSI, si tienes un monitor externo

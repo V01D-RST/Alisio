@@ -90,7 +90,7 @@ function Get-Bus([string[]]$Prefixes) {
     }
 }
 
-$report = [ordered]@{ schema = 'miso-hwinfo/1'; laptop = $Laptop; label = $Label }
+$report = [ordered]@{ schema = 'alisio-hwinfo/1'; laptop = $Laptop; label = $Label }
 
 $report.system = Invoke-Section 'system' {
     $cs = Read-Cim 'SELECT Manufacturer, Model, SystemFamily, SystemSKUNumber, HypervisorPresent FROM Win32_ComputerSystem'
@@ -250,7 +250,7 @@ $report.audio = @(Invoke-Section 'audio' { Get-Bus 'HDAUDIO', 'INTELAUDIO', 'SOU
 $report.acpi = @(Invoke-Section 'acpi' { Get-Bus 'ACPI' })
 $report.errors = @($script:errors)
 
-$fileName = "miso-hwinfo-$Laptop"
+$fileName = "alisio-hwinfo-$Laptop"
 if ($Label) { $fileName += "-$Label" }
 $fileName += '.json'
 [IO.File]::WriteAllText((Join-Path $OutputDirectory $fileName), ($report | ConvertTo-Json -Depth 6))

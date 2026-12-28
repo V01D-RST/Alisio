@@ -102,7 +102,7 @@ function global:powercfg.exe { 'Standby (S0 Low Power Idle) Network Connected'; 
 # --- Run the real script -----------------------------------------------------
 & $script -Laptop B -OutputDirectory $out *> (Join-Path $out 'console.txt')
 $files = @(Get-ChildItem $out -Filter '*.json')
-Check 'writes exactly one report file, named after the laptop' ($files.Count -eq 1 -and $files[0].Name -eq 'miso-hwinfo-B.json') ($files.Name -join ',')
+Check 'writes exactly one report file, named after the laptop' ($files.Count -eq 1 -and $files[0].Name -eq 'alisio-hwinfo-B.json') ($files.Name -join ',')
 $raw = if ($files) { [IO.File]::ReadAllText($files[0].FullName) } else { '{}' }
 $console = [IO.File]::ReadAllText((Join-Path $out 'console.txt'))
 $r = $raw | ConvertFrom-Json
@@ -161,20 +161,20 @@ Check 'collapses identical devices into one entry with a count' (@($r.acpi | Whe
 Check 'reports battery wear' ($r.battery.designedCapacity -eq 60000 -and $r.battery.fullCapacity -eq 57000)
 Check 'reports sleep states' (@($r.sleep) -contains 'Hibernate' -and @($r.sleep).Count -eq 2)
 Check 'a failing source is recorded and does not stop the rest' (@($r.errors).Count -eq 1 -and @($r.errors)[0].section -eq 'bitlocker') ($r.errors | ConvertTo-Json -Compress)
-Check 'console summary names CPU, Wi-Fi, panel GPU and output file' ($console -match 'i5-12600HX' -and $console -match 'DEV_B852' -and $console -match 'internal' -and $console -match 'miso-hwinfo-B.json')
+Check 'console summary names CPU, Wi-Fi, panel GPU and output file' ($console -match 'i5-12600HX' -and $console -match 'DEV_B852' -and $console -match 'internal' -and $console -match 'alisio-hwinfo-B.json')
 
 & $script -Laptop B -Label hdmi -OutputDirectory $out *> $null
-Check 'a label gives a second run its own file' ([IO.File]::Exists((Join-Path $out 'miso-hwinfo-B-hdmi.json')))
+Check 'a label gives a second run its own file' ([IO.File]::Exists((Join-Path $out 'alisio-hwinfo-B-hdmi.json')))
 
 Push-Location $out
 $null = [IO.Directory]::CreateDirectory((Join-Path $out 'sub'))
 & $script -Laptop C -OutputDirectory 'sub' *> $null
 Pop-Location
-Check 'a relative output directory is resolved from the current location' ([IO.File]::Exists((Join-Path $out 'sub/miso-hwinfo-C.json')))
+Check 'a relative output directory is resolved from the current location' ([IO.File]::Exists((Join-Path $out 'sub/alisio-hwinfo-C.json')))
 
 $global:pnpFails = $true
 & $script -Laptop A -OutputDirectory $out *> $null
-$broken = [IO.File]::ReadAllText((Join-Path $out 'miso-hwinfo-A.json')) | ConvertFrom-Json
+$broken = [IO.File]::ReadAllText((Join-Path $out 'alisio-hwinfo-A.json')) | ConvertFrom-Json
 Check 'without a device list, VMD is reported as unknown rather than absent' ($broken.laptop -eq 'A' -and $null -eq $broken.storage.vmdPresent) $broken.storage.vmdPresent
 
 [IO.Directory]::Delete($out, $true)
