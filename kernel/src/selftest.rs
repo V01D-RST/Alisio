@@ -4,6 +4,11 @@
 //! memory protection really works, and that the kernel can report each kind of crash.
 //! Reaching the end of [`run`] means that something forbidden went through.
 
+use alloc::boxed::Box;
+use alloc::collections::BTreeMap;
+use alloc::format;
+use alloc::string::String;
+use alloc::vec::Vec;
 use core::arch::{asm, naked_asm};
 
 use alisio_abi::boot::{BootInfo, DIRECT_MAP_BASE, PAGE_SIZE};
@@ -12,13 +17,20 @@ use alisio_kcore::cmdline;
 use alisio_kcore::page_allocator::PageAllocator;
 
 use crate::console::{self, println};
+use crate::memory::PAGES;
 use crate::stack;
 
-pub fn run(line: &str, info: &BootInfo, pages: &mut PageAllocator) {
+pub fn run(line: &str, info: &BootInfo) {
     let Some(test) = cmdline::value(line, "test") else { return };
     println!("self-test: {test}");
     match test {
-        "all-memory" => return use_all_memory(pages),
+        "all-memory" => {
+            return use_all_memory(PAGES.try_lock().unwrap().as_mut().unwrap());
+        }
+        "heap" => return use_heap(),
+        "out-of-memory" => loop {
+            core::mem::forget(Vec::<u8>::with_capacity(1 << 20));
+        },
         "lower-half" => return check_lower_half(),
         "panic" => panic!("requested on the command line"),
         "stack-guard" => write_to(stack::bottom().wrapping_sub(1)),
@@ -87,6 +99,40 @@ fn use_all_memory(pages: &mut PageAllocator) {
     }
     assert_eq!((count, pages.free_pages()), (total, total));
     println!("self-test: used and freed {count} pages");
+}
+
+fn use_heap() {
+    let mut squares: BTreeMap<u32, Box<String>> = BTreeMap::new();
+    for i in 0..10_000 {
+        squares.insert(i, Box::new(format!("{i} squared is {}", i * i)));
+    }
+    squares.retain(|i, _| i % 3 == 0);
+    assert_eq!((squares.len(), squares[&9_999].as_str()), (3334, "9999 squared is 99980001"));
+    drop(squares);
+    println!("self-test: collections work");
+
+    let free_pages = || PAGES.try_lock().unwrap().as_ref().unwrap().free_pages();
+    let before = free_pages();
+    let mut blocks: Vec<Vec<usize>> = Vec::with_capacity(1 << 15);
+    // Large blocks first, and then smaller ones to use what is left.
+    for size in [2 << 20, 64 << 10, 4 << 10, 512, 16] {
+        loop {
+            let mut block = Vec::new();
+            if block.try_reserve_exact(size / 8).is_err() {
+                break;
+            }
+            assert!(blocks.len() < blocks.capacity(), "growing the list needs memory too");
+            block.resize(size / 8, blocks.len());
+            blocks.push(block);
+        }
+    }
+    let count = blocks.len();
+    assert_eq!(free_pages(), 0, "some pages were never used");
+    assert!(blocks.iter().enumerate().all(|(i, block)| block.iter().all(|word| *word == i)));
+    drop(blocks);
+    // The heap keeps a few blocks to go faster.
+    assert!(before - free_pages() < 64, "{before} pages before, {} after", free_pages());
+    println!("self-test: ran out of memory with {count} blocks, and got it all back");
 }
 
 /// Programs will live there. Nothing of the kernel's or the loader's may be left.

@@ -27,6 +27,10 @@ name = "alisio-elf"
 version = "0.0.1"
 
 [[package]]
+name = "alisio-heap"
+version = "0.0.1"
+
+[[package]]
 name = "alisio-kcore"
 version = "0.0.1"
 dependencies = [
@@ -39,6 +43,7 @@ version = "0.0.1"
 dependencies = [
  "alisio-abi",
  "alisio-arch",
+ "alisio-heap",
  "alisio-kcore",
  "alisio-paging",
 ]
