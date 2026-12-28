@@ -2,6 +2,8 @@
 #![no_std]
 
 pub mod cpu;
+pub mod exceptions;
 pub mod port;
 pub mod qemu;
+pub mod segments;
 pub mod serial;

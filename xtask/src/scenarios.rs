@@ -40,9 +40,9 @@ const BOOT: Scenario = Scenario {
     output: &["Alisio loader", "Alisio kernel", "MiB usable", "boot complete"],
 };
 
-/// The machine must reset at the forbidden access, before the kernel can complain.
-const fn protected(name: &'static str, cmdline: &'static str) -> Scenario {
-    Scenario { name, cmdline, end: End::Reset, output: &["self-test:"], ..BOOT }
+/// The kernel must stop and explain why, instead of resetting the machine.
+const fn crash(name: &'static str, cmdline: &'static str, report: &'static [&'static str]) -> Scenario {
+    Scenario { name, cmdline, end: End::Failure, output: report, ..BOOT }
 }
 
 const SCENARIOS: &[Scenario] = &[
@@ -62,11 +62,54 @@ const SCENARIOS: &[Scenario] = &[
         output: &["boot complete", "Alisio kernel"],
         ..BOOT
     },
-    protected("stack overflow hits the guard page", "test=stack-guard"),
-    protected("kernel code cannot be modified", "test=write-code"),
-    protected("constants cannot be modified", "test=write-constant"),
-    protected("data cannot be executed", "test=execute-data"),
-    protected("the null page is not mapped", "test=null"),
+    crash(
+        "the stack has a guard page",
+        "test=stack-guard",
+        &["PANIC: kernel stack overflow at 0xffffffff80"],
+    ),
+    crash(
+        "runaway recursion is reported",
+        "test=stack-overflow",
+        &["PANIC: kernel stack overflow at 0xffffffff80"],
+    ),
+    crash(
+        "kernel code is read-only",
+        "test=write-code",
+        &["PANIC: write to read-only memory at 0xffffffff80"],
+    ),
+    crash(
+        "constants are read-only",
+        "test=write-constant",
+        &["PANIC: write to read-only memory at 0xffffffff80"],
+    ),
+    crash(
+        "data is not executable",
+        "test=execute-data",
+        &["PANIC: execution of non-executable memory at 0xffffffff80"],
+    ),
+    crash("null is not mapped", "test=null", &["PANIC: null pointer: write to unmapped memory at 0x0"]),
+    crash(
+        "a crash report shows the exact registers",
+        "test=registers",
+        &[
+            "PANIC: invalid instruction (#UD)",
+            "rax 1010101010101010  rbx 1111111111111111  rcx 1212121212121212",
+            "rdx 1313131313131313  rsi 1414141414141414  rdi 1515151515151515",
+            "rbp 1616161616161616  r8  1717171717171717  r9  1818181818181818",
+            "r10 1919191919191919  r11 1a1a1a1a1a1a1a1a  r12 1b1b1b1b1b1b1b1b",
+            "r13 1c1c1c1c1c1c1c1c  r14 1d1d1d1d1d1d1d1d  r15 1e1e1e1e1e1e1e1e",
+        ],
+    ),
+    crash(
+        "an NMI is reported even without a stack",
+        "test=nmi",
+        &["PANIC: non-maskable interrupt (NMI)", "rsp 0000000000000000"],
+    ),
+    crash(
+        "a machine check is reported even without a stack",
+        "test=machine-check",
+        &["PANIC: machine check (#MC)", "rsp 0000000000000000"],
+    ),
     Scenario {
         name: "a damaged kernel is refused",
         kernel: Kernel::Truncated,
@@ -160,11 +203,11 @@ fn write_image(
     image::write(disk, &files)
 }
 
-pub fn run_interactive() -> Result<(), String> {
+pub fn run_interactive(cmdline: &str) -> Result<(), String> {
     let artifacts = build::artifacts(true)?;
     let dir = build::output_dir()?;
     let disk = dir.join("run.img");
-    write_image(&disk, &artifacts.loader, Some(&artifacts.kernel), "")?;
+    write_image(&disk, &artifacts.loader, Some(&artifacts.kernel), cmdline)?;
     let machine = qemu::machine(&disk, &dir.join("run.vars"), 2048)?;
     let (end, _) = qemu::supervise(machine, None, TIME_LIMIT, true);
     println!("\n== machine ended: {end:?} ({})", qemu::accelerator());

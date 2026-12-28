@@ -1,10 +1,10 @@
 //! Deliberate failures, requested with `test=<name>` on the command line of test builds.
 //!
-//! They prove that the test runner notices failures and that memory protection set up by
-//! the loader really works. There is no fault handler yet, so a blocked access ends in a
-//! triple fault, which QEMU reports as a reset. Reaching the end means no protection.
+//! They prove that the test runner notices failures, that memory protection set up by the
+//! loader really works, and that the kernel can report each kind of crash. Reaching the
+//! end of [`run`] means that something forbidden went through.
 
-use core::arch::asm;
+use core::arch::{asm, naked_asm};
 
 use alisio_kcore::cmdline;
 
@@ -17,6 +17,15 @@ pub fn run(line: &str) {
     match test {
         "panic" => panic!("requested on the command line"),
         "stack-guard" => write_to(stack::bottom().wrapping_sub(1)),
+        "stack-overflow" => {
+            recurse(0);
+        }
+        "registers" => crash_with_known_registers(),
+        // SAFETY: neither returns, because the kernel stops on both. Without a valid stack
+        // this only works if the CPU switches to an emergency one.
+        "nmi" => unsafe { asm!("xor esp, esp", "int 2", options(noreturn)) },
+        // SAFETY: as above.
+        "machine-check" => unsafe { asm!("xor esp, esp", "int 18", options(noreturn)) },
         "write-code" => write_to(crate::kernel_main as *const () as *mut u8),
         "write-constant" => write_to(test_constant()),
         "null" => write_to(core::ptr::null_mut()),
@@ -38,6 +47,33 @@ fn write_to(address: *mut u8) {
     // SAFETY: not safe by design, the access must fault. `mov` is used directly so that the
     // compiler cannot assume anything about the address. If it does not fault we panic next.
     unsafe { asm!("mov byte ptr [{}], 0", in(reg) address, options(nostack, preserves_flags)) };
+}
+
+#[expect(unconditional_recursion, reason = "running out of stack is the point")]
+fn recurse(depth: u64) -> u64 {
+    core::hint::black_box(recurse(core::hint::black_box(depth) + 1)) + 1
+}
+
+#[unsafe(naked)]
+extern "sysv64" fn crash_with_known_registers() -> ! {
+    naked_asm!(
+        "movabs rax, 0x1010101010101010",
+        "movabs rbx, 0x1111111111111111",
+        "movabs rcx, 0x1212121212121212",
+        "movabs rdx, 0x1313131313131313",
+        "movabs rsi, 0x1414141414141414",
+        "movabs rdi, 0x1515151515151515",
+        "movabs rbp, 0x1616161616161616",
+        "movabs r8,  0x1717171717171717",
+        "movabs r9,  0x1818181818181818",
+        "movabs r10, 0x1919191919191919",
+        "movabs r11, 0x1a1a1a1a1a1a1a1a",
+        "movabs r12, 0x1b1b1b1b1b1b1b1b",
+        "movabs r13, 0x1c1c1c1c1c1c1c1c",
+        "movabs r14, 0x1d1d1d1d1d1d1d1d",
+        "movabs r15, 0x1e1e1e1e1e1e1e1e",
+        "ud2",
+    )
 }
 
 fn test_constant() -> *mut u8 {

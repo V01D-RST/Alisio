@@ -5,14 +5,13 @@
 #![no_main]
 
 mod console;
+mod crash;
 #[cfg(feature = "qemu")]
 mod selftest;
 mod stack;
 
-use core::sync::atomic::{AtomicBool, Ordering};
-
 use alisio_abi::boot::{BootInfo, DIRECT_MAP_BASE, MemoryRegion, PhysSlice};
-use alisio_abi::qemu::{EXIT_FAILURE, EXIT_SUCCESS};
+use alisio_abi::qemu::EXIT_SUCCESS;
 use alisio_arch::{cpu, qemu};
 use alisio_kcore::memory;
 
@@ -21,6 +20,8 @@ use console::println;
 /// Called by [`stack::_start`] on the kernel's own stack.
 extern "sysv64" fn kernel_main(boot_info: *const BootInfo) -> ! {
     console::init();
+    // SAFETY: this is the boot CPU, and it comes through here once.
+    unsafe { crash::catch_exceptions() };
     println!(
         "Alisio kernel {} ({})",
         env!("CARGO_PKG_VERSION"),
@@ -58,15 +59,4 @@ unsafe fn from_loader<T>(slice: PhysSlice) -> &'static [T] {
     }
     // SAFETY: promised by the caller; the loader maps all RAM at `DIRECT_MAP_BASE`.
     unsafe { core::slice::from_raw_parts((DIRECT_MAP_BASE + slice.addr) as *const T, slice.len as usize) }
-}
-
-#[panic_handler]
-fn panic(info: &core::panic::PanicInfo) -> ! {
-    static PANICKING: AtomicBool = AtomicBool::new(false);
-    // A second panic while reporting the first one must not recurse.
-    if !PANICKING.swap(true, Ordering::Relaxed) {
-        println!("KERNEL PANIC: {info}");
-        qemu::exit(EXIT_FAILURE);
-    }
-    cpu::halt_forever()
 }
