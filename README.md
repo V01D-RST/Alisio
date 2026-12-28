@@ -21,7 +21,7 @@ cargo xtask run       # arranca una vez y muestra la salida
 |---|---|
 | `abi/` | Tipos compartidos: contrato de arranque |
 | `boot/` | Cargador UEFI |
-| `kernel/` | Kernel. `core/`: lógica sin hardware. `arch/x86_64/`: acceso a la CPU y sus puertos |
+| `kernel/` | Kernel. `core/`: lógica sin hardware. `heap/`: montón. `arch/x86_64/`: acceso a la CPU y sus puertos |
 | `libs/` | Bibliotecas propias: lector de ELF y tablas de páginas |
 | `xtask/` | Compilación, imagen de disco y pruebas en QEMU |
 | `tools/hwinfo/` | Inventario de hardware de los portátiles |

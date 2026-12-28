@@ -8,8 +8,9 @@ Fase actual: **1, kernel**. La fase 0 está cerrada y fusionada.
 | 2. Texto en pantalla | Hecha |
 | 3. Registro de fallos en el USB | Hecha |
 | 4. Asignador de páginas físicas | Hecha |
-| 5. Memoria virtual del kernel | Hecha, a falta de fusionar |
-| 6 a 17 | Sin empezar, ver [la lista](fase-1-tareas.md) |
+| 5. Memoria virtual del kernel | Hecha |
+| 6. Montón del kernel | Hecha, a falta de fusionar |
+| 7 a 17 | Sin empezar, ver [la lista](fase-1-tareas.md) |
 
 ## Funciona
 
@@ -35,6 +36,8 @@ Todo en QEMU y **sin probar en hardware real**.
 - **Memoria virtual:** el kernel arranca con las tablas del cargador, construye las suyas, cambia a ellas y libera las
   anteriores. La mitad baja de las direcciones queda vacía, reservada para los programas. Usa páginas de 1 GiB si la CPU las
   tiene.
+- **Montón:** el kernel ya puede usar `Box`, `Vec` y el resto de `alloc`. Quedarse sin memoria devuelve un error y no espera;
+  al liberar, todo vuelve a funcionar. Detecta que algo se libere dos veces.
 - **Protección de memoria comprobada**, con las tablas del kernel: no se puede escribir en código ni en constantes, tampoco
   por el mapa directo de la RAM, ni ejecutar datos, ni usar la dirección cero. Cada pila tiene su página de guarda.
 - **Imagen:** GPT y FAT32 generados por `xtask`, aceptados por `sgdisk`, `fsck.fat` y `mtools`.
@@ -59,13 +62,16 @@ Todo en QEMU y **sin probar en hardware real**.
   escribir variables UEFI, que está prohibido.
 - El reinicio usa el registro que indican las tablas ACPI, solo si es un puerto de E/S. Si no, el informe queda en pantalla.
 - Si el equipo se reinicia sin que el kernel detecte el fallo, no hay informe.
-- Solo se usa un núcleo. Aún no hay montón (`alloc`, tarea 6) ni bloques contiguos de más de 2 MiB.
+- Solo se usa un núcleo. Los candados del kernel no esperan: si el montón está ocupado, pedir memoria da error y liberarla no
+  hace nada. Hoy solo puede pasar durante un fallo; hay que cambiarlo antes de usar interrupciones y varios núcleos
+  (tareas 8 y 9).
+- No hay bloques contiguos de más de 2 MiB, así que una lista del kernel no puede pasar de ese tamaño.
 - No hay sustitutos temporales (`STUB`).
 
 ## Siguiente paso
 
-1. Que el usuario revise y fusione la pull request de la tarea 5.
-2. Tarea 6: montón del kernel.
+1. Que el usuario revise y fusione la pull request de la tarea 6.
+2. Tarea 7: detección de CPU y mitigaciones.
 
 ## Pendiente del usuario
 
