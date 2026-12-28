@@ -1,1 +1,31 @@
-# SIOS
+# Alisio
+
+Sistema operativo de escritorio para x86_64, con kernel propio, escrito desde cero en Rust.
+
+**Estado:** fase 0. El cargador UEFI arranca un kernel mínimo en QEMU, que informa por el puerto serie y termina. No hay
+nada más todavía y no se ha probado en hardware real. Detalle en [docs/STATE.md](docs/STATE.md).
+
+## Compilar y probar
+
+En Debian o Ubuntu, con [rustup](https://rustup.rs) instalado:
+
+```sh
+tools/setup-dev.sh    # una vez: QEMU, firmware UEFI y utilidades
+cargo xtask test      # compila, arranca y comprueba todo
+cargo xtask run       # arranca una vez y muestra la salida
+```
+
+## Estructura
+
+| Carpeta | Contenido |
+|---|---|
+| `abi/` | Tipos compartidos: contrato de arranque |
+| `boot/` | Cargador UEFI |
+| `kernel/` | Kernel. `core/`: lógica sin hardware. `arch/x86_64/`: acceso a la CPU y sus puertos |
+| `libs/` | Bibliotecas propias. Por ahora, lector de ELF |
+| `xtask/` | Compilación, imagen de disco y pruebas en QEMU |
+| `tools/hwinfo/` | Inventario de hardware de los portátiles |
+| `docs/` | [Especificación](docs/SPEC.md), [estado](docs/STATE.md), [decisiones](docs/adr/README.md) |
+
+Las demás carpetas previstas (`drivers/`, `services/`, `personalities/`, `desktop/`, `ports/`, `bench/`) se crearán cuando
+entre su primer código.

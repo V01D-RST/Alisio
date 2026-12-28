@@ -1,0 +1,31 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    # One job on purpose: minutes are limited and every extra job rounds up.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - name: Install tools
+        run: tools/setup-dev.sh
+      - name: Allow hardware virtualization if the runner has it
+        run: if [ -e /dev/kvm ]; then sudo chmod 666 /dev/kvm; else echo "no KVM, using emulation"; fi
+      - name: Formatting, lints, unit tests and QEMU scenarios
+        run: cargo xtask check
+      - name: Hardware inventory script
+        run: pwsh -NoProfile -File tools/hwinfo/tests/Test-HardwareInventory.ps1

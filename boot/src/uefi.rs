@@ -1,0 +1,172 @@
+//! The few UEFI interfaces the loader needs, straight from the UEFI 2.10 specification.
+//!
+//! There is deliberately no binding for runtime services: the loader has no way to
+//! write firmware variables.
+
+use core::ffi::c_void;
+use core::fmt;
+use core::mem::offset_of;
+
+pub type Handle = *mut c_void;
+
+/// `EFI_STATUS`; error codes have the top bit set (appendix D).
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(transparent)]
+pub struct Status(pub usize);
+
+impl Status {
+    const ERROR: usize = 1 << (usize::BITS - 1);
+    pub const LOAD_ERROR: Self = Self(Self::ERROR | 1);
+    pub const BUFFER_TOO_SMALL: Self = Self(Self::ERROR | 5);
+    pub const NOT_FOUND: Self = Self(Self::ERROR | 14);
+
+    pub fn ok(self) -> Result<(), Self> {
+        if self.0 & Self::ERROR == 0 { Ok(()) } else { Err(self) }
+    }
+}
+
+impl fmt::Display for Status {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "UEFI error {}", self.0 & !Self::ERROR)
+    }
+}
+
+#[derive(Debug)]
+#[repr(C)]
+pub struct Guid(u32, u16, u16, [u8; 8]);
+
+/// 9.1.1
+pub const LOADED_IMAGE_PROTOCOL: Guid =
+    Guid(0x5b1b31a1, 0x9562, 0x11d2, [0x8e, 0x3f, 0x00, 0xa0, 0xc9, 0x69, 0x72, 0x3b]);
+/// 13.4.1
+pub const SIMPLE_FILE_SYSTEM_PROTOCOL: Guid =
+    Guid(0x964e5b22, 0x6459, 0x11d2, [0x8e, 0x39, 0x00, 0xa0, 0xc9, 0x69, 0x72, 0x3b]);
+/// 13.5.16
+pub const FILE_INFO: Guid =
+    Guid(0x09576e92, 0x6d3f, 0x11d2, [0x8e, 0x39, 0x00, 0xa0, 0xc9, 0x69, 0x72, 0x3b]);
+
+/// 4.2.1
+#[repr(C)]
+struct TableHeader {
+    signature: u64,
+    revision: u32,
+    header_size: u32,
+    crc32: u32,
+    reserved: u32,
+}
+
+/// 4.3.1. Fields after `boot_services` are not needed.
+#[repr(C)]
+pub struct SystemTable {
+    header: TableHeader,
+    _firmware_vendor: *const u16,
+    _firmware_revision: u32,
+    _console_in: [usize; 2],
+    _console_out_handle: Handle,
+    pub console_out: *mut TextOutput,
+    _standard_error: [usize; 2],
+    _runtime_services: *const c_void,
+    pub boot_services: *const BootServices,
+}
+
+impl SystemTable {
+    pub fn has_valid_signature(&self) -> bool {
+        self.header.signature == 0x5453_5953_2049_4249
+    }
+}
+
+/// 4.4.1. Services the loader does not use are padding.
+#[repr(C)]
+pub struct BootServices {
+    _header: TableHeader,
+    _task_priority: [usize; 2],
+    pub allocate_pages:
+        unsafe extern "efiapi" fn(kind: u32, memory: u32, pages: usize, address: *mut u64) -> Status,
+    pub free_pages: unsafe extern "efiapi" fn(address: u64, pages: usize) -> Status,
+    pub get_memory_map: unsafe extern "efiapi" fn(
+        size: *mut usize,
+        map: *mut c_void,
+        key: *mut usize,
+        descriptor_size: *mut usize,
+        descriptor_version: *mut u32,
+    ) -> Status,
+    _pool: [usize; 2],
+    _events: [usize; 6],
+    _install_protocol: [usize; 3],
+    pub handle_protocol: unsafe extern "efiapi" fn(Handle, *const Guid, *mut *mut c_void) -> Status,
+    _protocols_and_images: [usize; 9],
+    pub exit_boot_services: unsafe extern "efiapi" fn(image: Handle, map_key: usize) -> Status,
+    _monotonic_count: usize,
+    pub stall: unsafe extern "efiapi" fn(microseconds: usize) -> Status,
+}
+
+// Field order checked against section 4.4.1: a 24-byte header, then 8-byte pointers.
+const _: () = {
+    assert!(offset_of!(SystemTable, console_out) == 64);
+    assert!(offset_of!(SystemTable, boot_services) == 96);
+    assert!(offset_of!(BootServices, allocate_pages) == 24 + 8 * 2);
+    assert!(offset_of!(BootServices, get_memory_map) == 24 + 8 * 4);
+    assert!(offset_of!(BootServices, handle_protocol) == 24 + 8 * 16);
+    assert!(offset_of!(BootServices, exit_boot_services) == 24 + 8 * 26);
+    assert!(offset_of!(BootServices, stall) == 24 + 8 * 28);
+};
+
+/// `AllocateAnyPages` and `EfiLoaderData` (7.2.1).
+pub const ALLOCATE_ANY_PAGES: u32 = 0;
+pub const LOADER_DATA: u32 = 2;
+
+/// 7.2.3. The firmware may use a larger stride than this structure.
+#[derive(Clone, Copy)]
+#[repr(C)]
+pub struct MemoryDescriptor {
+    pub kind: u32,
+    pub physical_start: u64,
+    pub virtual_start: u64,
+    pub pages: u64,
+    pub attributes: u64,
+}
+
+/// 12.4.1
+#[repr(C)]
+pub struct TextOutput {
+    _reset: usize,
+    pub output_string: unsafe extern "efiapi" fn(*mut TextOutput, *const u16) -> Status,
+}
+
+/// 9.1.1, up to the only field used.
+#[repr(C)]
+pub struct LoadedImage {
+    _revision: u32,
+    _parent: Handle,
+    _system_table: *const c_void,
+    pub device: Handle,
+}
+
+/// 13.4.1
+#[repr(C)]
+pub struct SimpleFileSystem {
+    _revision: u64,
+    pub open_volume: unsafe extern "efiapi" fn(*mut SimpleFileSystem, *mut *mut File) -> Status,
+}
+
+/// 13.5.1. The writing half of the protocol is left out on purpose.
+#[repr(C)]
+pub struct File {
+    _revision: u64,
+    pub open: unsafe extern "efiapi" fn(
+        *mut File,
+        *mut *mut File,
+        *const u16,
+        mode: u64,
+        attributes: u64,
+    ) -> Status,
+    pub close: unsafe extern "efiapi" fn(*mut File) -> Status,
+    _delete: usize,
+    pub read: unsafe extern "efiapi" fn(*mut File, size: *mut usize, buffer: *mut c_void) -> Status,
+    _write: usize,
+    _position: [usize; 2],
+    pub get_info:
+        unsafe extern "efiapi" fn(*mut File, *const Guid, size: *mut usize, buffer: *mut c_void) -> Status,
+}
+
+pub const FILE_MODE_READ: u64 = 1;

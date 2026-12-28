@@ -1,0 +1,86 @@
+//! Cargo invocations.
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+const LOADER: [&str; 4] = ["--package=alisio-boot", "--target=x86_64-unknown-uefi", "--release", "--bins"];
+const KERNEL: [&str; 3] = ["--package=alisio-kernel", "--target=x86_64-unknown-none", "--release"];
+/// Crates whose logic is tested on the development machine.
+const TESTABLE: [&str; 5] = ["alisio-abi", "alisio-arch", "alisio-boot", "alisio-elf", "alisio-kcore"];
+
+/// Loader and kernel, ready to be put in an image.
+pub struct Artifacts {
+    pub loader: Vec<u8>,
+    pub kernel: Vec<u8>,
+}
+
+pub fn root() -> &'static Path {
+    Path::new(env!("CARGO_MANIFEST_DIR")).parent().expect("xtask lives inside the workspace")
+}
+
+/// Where images and other outputs go.
+pub fn output_dir() -> Result<PathBuf, String> {
+    let dir = root().join("target/alisio");
+    std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    Ok(dir)
+}
+
+/// `for_qemu` adds the test-only code that can end the virtual machine.
+pub fn artifacts(for_qemu: bool) -> Result<Artifacts, String> {
+    cargo(&["build", "--quiet"], &LOADER)?;
+    let features: &[&str] = if for_qemu { &["--features=qemu"] } else { &[] };
+    cargo(&["build", "--quiet"], &[&KERNEL, features].concat())?;
+    let read = |path: &str| std::fs::read(root().join(path)).map_err(|e| format!("{path}: {e}"));
+    Ok(Artifacts {
+        loader: read("target/x86_64-unknown-uefi/release/bootx64.efi")?,
+        kernel: read("target/x86_64-unknown-none/release/kernel")?,
+    })
+}
+
+pub fn unit_tests() -> Result<(), String> {
+    println!("== unit tests");
+    let packages = packages();
+    cargo(&["test", "--quiet", "--lib"], &packages.iter().map(String::as_str).collect::<Vec<_>>())?;
+    cargo(&["test", "--quiet"], &["--package=xtask"])
+}
+
+pub fn lints() -> Result<(), String> {
+    println!("== formatting and lints");
+    cargo(&["fmt", "--all", "--check"], &[])?;
+    let deny = ["--", "--deny=warnings"];
+    let packages = packages();
+    let host: Vec<&str> =
+        packages.iter().map(String::as_str).chain(["--lib", "--tests"]).chain(deny).collect();
+    cargo(&["clippy", "--quiet"], &host)?;
+    cargo(&["clippy", "--quiet"], &[&["--package=xtask", "--all-targets"][..], &deny].concat())?;
+    cargo(&["clippy", "--quiet"], &[&LOADER[..], &deny].concat())?;
+    cargo(&["clippy", "--quiet"], &[&KERNEL[..], &deny].concat())?;
+    cargo(&["clippy", "--quiet"], &[&KERNEL[..], &["--features=qemu"], &deny].concat())
+}
+
+fn packages() -> Vec<String> {
+    TESTABLE.iter().map(|name| format!("--package={name}")).collect()
+}
+
+fn cargo(command: &[&str], arguments: &[&str]) -> Result<(), String> {
+    let mut cargo = Command::new(env!("CARGO"));
+    cargo.current_dir(root()).args(command).args(arguments).env("ALISIO_COMMIT", commit());
+    let status = cargo.status().map_err(|e| format!("cannot run cargo: {e}"))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!("failed: cargo {} {}", command.join(" "), arguments.join(" ")))
+    }
+}
+
+/// Short commit id shown by the kernel at boot, with `+` for uncommitted changes.
+fn commit() -> String {
+    let git = |args: &[&str]| {
+        let out = Command::new("git").current_dir(root()).args(args).output().ok()?;
+        out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim().to_owned())
+    };
+    match (git(&["rev-parse", "--short=9", "HEAD"]), git(&["status", "--porcelain"])) {
+        (Some(id), Some(changes)) => id + if changes.is_empty() { "" } else { "+" },
+        _ => "unknown".into(),
+    }
+}

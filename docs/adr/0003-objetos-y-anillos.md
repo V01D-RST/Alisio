@@ -1,0 +1,34 @@
+# 0003. Objetos con permisos, canales y anillos
+
+Aceptada el 2026-12-28.
+
+## Opciones
+
+| Opción | A favor | En contra |
+|---|---|---|
+| Estilo POSIX y ampliar después | Conocido | Windows y binder encajan mal, y añadirlo tarde es caro |
+| **Objetos con permisos, estilo Zircon/NT** | Un solo modelo para seguridad, esperas e IPC | Diseño inicial más largo |
+
+## Decisión
+
+- Todo recurso es un objeto al que se accede con un identificador que lleva permisos. No hay acceso global a nada.
+- **Control por canales:** mensajes cortos que pueden transferir objetos.
+- **Datos por anillos** en memoria compartida: disco, red y gráficos hacen pocas llamadas al sistema.
+- La interfaz de la fase 1 debe dejar sitio, aunque se programe después, para:
+
+| Primitiva | Quién la necesita |
+|---|---|
+| Esperar a uno o a todos los objetos, de forma atómica | Windows |
+| Futex | Linux |
+| Interrumpir un hilo y desviarlo | Señales de Linux y macOS |
+| Clonar un espacio de memoria con copia en escritura | `fork` |
+| Herencia de prioridad entre procesos | Binder |
+| Memoria y sincronización compartibles con la gráfica | Mesa, compositor |
+
+## Motivo
+
+Es la única opción en la que las personalidades no obligan a rediseñar el núcleo más adelante.
+
+## Qué nos haría cambiar de idea
+
+Que el prototipo de la fase 1 no pueda expresar alguna primitiva de la tabla sin rodeos.

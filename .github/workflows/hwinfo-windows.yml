@@ -1,0 +1,41 @@
+# Runs the inventory script for real on Windows PowerShell 5.1, the version the
+# laptops have. Windows minutes cost double, so only when the script changes.
+name: Hardware inventory on Windows
+
+on:
+  pull_request:
+    paths:
+      - tools/hwinfo/**
+      - .github/workflows/hwinfo-windows.yml
+
+permissions:
+  contents: read
+
+jobs:
+  windows-powershell:
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - name: Run it like a user would and inspect the report
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          "PowerShell $($PSVersionTable.PSVersion)"
+          powershell -ExecutionPolicy Bypass -File tools\hwinfo\Get-HardwareInventory.ps1 -Laptop A
+          if ($LASTEXITCODE) { throw "the script failed with code $LASTEXITCODE" }
+          $text = [IO.File]::ReadAllText("$PWD\tools\hwinfo\alisio-hwinfo-A.json")
+          $text
+          $report = $text | ConvertFrom-Json
+          if ($report.cpu.name -notmatch 'Intel|AMD') { throw 'no CPU name' }
+          if (@($report.pci).Count -lt 1 -and @($report.acpi).Count -lt 1) { throw 'no devices' }
+          if ($text -match '\{\s*\}') { throw 'a missing value was written as {} instead of null' }
+          # Sections a virtual machine cannot answer may fail; these must not.
+          $required = 'system', 'cpu', 'memory', 'pnp', 'disks', 'gpus', 'network', 'pci', 'usb', 'acpi', 'sleep'
+          $broken = @($report.errors | Where-Object { $required -contains $_.section })
+          if ($broken.Count) { throw "failed sections: $($broken.section -join ', ')" }
+          foreach ($private in $env:COMPUTERNAME, $env:USERNAME) {
+            if ($text.Contains($private)) { throw 'the report contains the computer or user name' }
+          }

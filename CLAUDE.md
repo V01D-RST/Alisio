@@ -1,0 +1,41 @@
+# Alisio
+
+Sistema operativo de escritorio x86_64 con kernel propio. Especificación completa: [docs/SPEC.md](docs/SPEC.md).
+
+**Al empezar cada sesión** lee `docs/SPEC.md` y `docs/STATE.md`. **Al terminar**, actualiza `docs/STATE.md`.
+
+## Reglas permanentes
+
+- Prioridades: no perder datos ni dañar equipos > estabilidad > rendimiento > compatibilidad > aspecto.
+- Habla con el usuario en español. Código, comentarios y commits, en inglés.
+- Todo se prueba antes en QEMU. En hardware real, los discos internos son de solo lectura hasta la fase 12.
+  Nunca escribir variables UEFI, firmware, voltajes, límites térmicos ni ventiladores.
+- No decir que algo funciona sin haberlo ejecutado y enseñado la salida. Lo temporal se marca `STUB` y se
+  apunta en `STATE.md`. Lo no probado en los portátiles se marca `sin probar en hardware real`.
+- Kernel sin dependencias externas: solo `core` y `alloc`. Cualquier dependencia nueva fuera de la lista de
+  `SPEC.md` necesita permiso previo. `unsafe` siempre con comentario `SAFETY:`.
+- No inventar registros ni direcciones: citar el manual y la sección en el código.
+- Tras tres intentos fallidos distintos, parar y dar opciones.
+- Una rama por tarea y pull request; fusiona solo el usuario. No reescribir `main` ni cambiar los ajustes o la
+  visibilidad del repositorio. No subir secretos, números de serie, imágenes de disco ni binarios grandes.
+
+- Las decisiones de arquitectura están en [docs/adr/](docs/adr/README.md). Cambiar una exige un ADR nuevo.
+
+## Comandos
+
+```sh
+tools/setup-dev.sh      # una vez por sesión en la nube: QEMU, OVMF y utilidades
+cargo xtask check       # formato, avisos, pruebas unitarias y escenarios de QEMU; lo mismo que CI
+cargo xtask test        # igual, sin formato ni avisos
+cargo xtask run         # arranca una vez y muestra el puerto serie
+cargo fmt --all
+pwsh -NoProfile -File tools/hwinfo/tests/Test-HardwareInventory.ps1
+```
+
+## Dónde está cada cosa
+
+- `abi/src/boot.rs`: contrato entre cargador y kernel. Al cambiarlo, subir `VERSION`.
+- `boot/`: lógica probada en `lib.rs`; lo que toca el firmware, en `main.rs`, `firmware.rs` y `uefi.rs`.
+- `kernel/core/`: lógica sin hardware, con pruebas. `kernel/arch/x86_64/`: instrucciones y puertos.
+- `xtask/src/scenarios.rs`: qué debe pasar en cada arranque. Un fallo corregido añade aquí su escenario.
+- El código solo para pruebas va tras la opción `qemu` del kernel y no llega a la imagen publicada.
