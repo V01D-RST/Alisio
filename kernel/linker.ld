@@ -7,6 +7,7 @@ PHDRS {
     rodata PT_LOAD FLAGS(4); /* read */
     data   PT_LOAD FLAGS(6); /* read, write */
     stack  PT_LOAD FLAGS(6);
+    emergency_stacks PT_LOAD FLAGS(6);
 }
 
 SECTIONS {
@@ -24,6 +25,9 @@ SECTIONS {
     /* An unmapped page below the stack turns an overflow into a fault. */
     . = ALIGN(4096) + 4096;
     .stack (NOLOAD) : { *(.stack) } :stack
+
+    . = ALIGN(4096) + 4096;
+    .emergency_stacks (NOLOAD) : { *(.emergency_stacks) } :emergency_stacks
 
     /DISCARD/ : { *(.eh_frame .eh_frame_hdr .note.* .comment) }
 }

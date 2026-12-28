@@ -3,4 +3,5 @@
 #![forbid(unsafe_code)]
 
 pub mod cmdline;
+pub mod exception;
 pub mod memory;

@@ -1,24 +1,42 @@
-//! Kernel entry point and boot stack.
+//! Kernel entry point and the stacks it starts with.
 
 use core::arch::naked_asm;
 use core::cell::UnsafeCell;
+use core::ops::Range;
+
+use alisio_abi::boot::PAGE_SIZE;
+use alisio_arch::segments::EMERGENCY_STACKS;
 
 const SIZE: usize = 64 * 1024;
+/// Only run the crash report.
+const EMERGENCY_SIZE: usize = 16 * 1024;
 
 #[repr(C, align(4096))]
-struct Stack(UnsafeCell<[u8; SIZE]>);
+struct Stack<const SIZE: usize>(UnsafeCell<[u8; SIZE]>);
 
-// SAFETY: only used as the boot CPU's stack, never through references.
-unsafe impl Sync for Stack {}
+// SAFETY: only used as stacks, never through references.
+unsafe impl<const SIZE: usize> Sync for Stack<SIZE> {}
 
-// The linker script leaves an unmapped page right below this section.
+// The linker script leaves an unmapped page right below each of these sections.
 #[unsafe(link_section = ".stack")]
-static STACK: Stack = Stack(UnsafeCell::new([0; SIZE]));
+static STACK: Stack<SIZE> = Stack(UnsafeCell::new([0; SIZE]));
+#[unsafe(link_section = ".emergency_stacks")]
+static EMERGENCY: [Stack<EMERGENCY_SIZE>; EMERGENCY_STACKS] =
+    [const { Stack(UnsafeCell::new([0; EMERGENCY_SIZE])) }; EMERGENCY_STACKS];
 
 /// Lowest address of the stack; the byte before it is on the guard page.
-#[cfg(feature = "qemu")]
 pub fn bottom() -> *mut u8 {
     STACK.0.get().cast()
+}
+
+pub fn guard_page() -> Range<u64> {
+    let end = bottom() as u64;
+    end - PAGE_SIZE..end
+}
+
+/// Addresses just past the end of each emergency stack.
+pub fn emergency_tops() -> [u64; EMERGENCY_STACKS] {
+    EMERGENCY.each_ref().map(|stack| stack.0.get() as u64 + EMERGENCY_SIZE as u64)
 }
 
 /// Entry state is described in `alisio_abi::boot`. `rdi` is passed through untouched.
