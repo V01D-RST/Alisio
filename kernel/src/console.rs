@@ -1,12 +1,17 @@
-//! Kernel log output. Only the serial port for now.
+//! Kernel log output: the serial port and the screen, whichever exist.
 
 use core::fmt::{self, Write};
 use core::sync::atomic::{AtomicBool, Ordering};
 
+use alisio_abi::boot::{FRAMEBUFFER_BASE, Framebuffer};
 use alisio_arch::port::CpuPorts;
 use alisio_arch::serial::{COM1, Uart};
+use alisio_kcore::terminal::{Canvas, Cell, Color, Style, Terminal};
+
+use crate::lock::Lock;
 
 static SERIAL_PRESENT: AtomicBool = AtomicBool::new(false);
+pub static SCREEN: Lock<Option<Terminal<'static, Screen>>> = Lock::new(None);
 
 fn serial() -> Uart<CpuPorts> {
     // SAFETY: the kernel runs in ring 0 and nothing else drives COM1.
@@ -14,8 +19,58 @@ fn serial() -> Uart<CpuPorts> {
 }
 
 pub fn init() {
-    // The target laptops have no serial port; the log is then dropped.
+    // The target laptops have no serial port; they only get the screen.
     SERIAL_PRESENT.store(serial().init().is_ok(), Ordering::Relaxed);
+}
+
+/// Clears the screen and shows the log there from now on.
+///
+/// # Safety
+/// Must be called only once, with the framebuffer that the loader mapped.
+pub unsafe fn attach_screen(framebuffer: Framebuffer) {
+    /// Room for 106 columns of 27-pixel letters on a 4K screen turned sideways.
+    static mut CELLS: [Cell; 16 * 1024] = [Cell::UNUSED; 16 * 1024];
+    if framebuffer.is_usable() {
+        let cells = &raw mut CELLS;
+        // SAFETY: this runs once, so there is no other reference.
+        let terminal = Terminal::new(Screen(framebuffer), unsafe { &mut *cells });
+        if let Some(mut screen) = SCREEN.try_lock() {
+            *screen = terminal;
+        }
+    }
+}
+
+/// Makes what follows stand out, and possible even if the log was being written.
+///
+/// # Safety
+/// What was running must never continue.
+pub unsafe fn begin_report() {
+    // SAFETY: promised by the caller. A half-finished write leaves, at worst, a wrong
+    // character on screen: indices are checked on every use.
+    unsafe { SCREEN.break_open() };
+    if let Some(screen) = &mut *SCREEN.try_lock().expect("just opened") {
+        screen.set_style(Style::Alert);
+    }
+}
+
+/// The framebuffer, already mapped at [`FRAMEBUFFER_BASE`].
+pub struct Screen(Framebuffer);
+
+impl Canvas for Screen {
+    fn size(&self) -> (usize, usize) {
+        (self.0.width as usize, self.0.height as usize)
+    }
+
+    fn write_row(&mut self, x: usize, y: usize, pixels: &[Color]) {
+        let (width, height) = self.size();
+        assert!(y < height && x + pixels.len() <= width);
+        let row = (FRAMEBUFFER_BASE as *mut u32).wrapping_add(y * self.0.stride as usize + x);
+        for (i, &Color(color)) in pixels.iter().enumerate() {
+            // SAFETY: inside the framebuffer, as checked above, which is mapped for good
+            // and only accessed here. Volatile because the display reads it.
+            unsafe { row.add(i).write_volatile(self.0.format.encode(color)) };
+        }
+    }
 }
 
 struct Console;
@@ -30,6 +85,12 @@ impl Write for Console {
                 }
                 serial.send(byte);
             }
+        }
+        // Busy only if this interrupted another message; then the serial port has to do.
+        if let Some(mut screen) = SCREEN.try_lock()
+            && let Some(terminal) = &mut *screen
+        {
+            terminal.write_str(text)?;
         }
         Ok(())
     }

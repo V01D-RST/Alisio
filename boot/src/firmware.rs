@@ -4,7 +4,7 @@ use core::ffi::c_void;
 use core::fmt::{self, Write};
 use core::ptr::null_mut;
 
-use alisio_abi::boot::PAGE_SIZE;
+use alisio_abi::boot::{Framebuffer, PAGE_SIZE, PixelFormat};
 
 use crate::uefi::*;
 
@@ -123,6 +123,50 @@ impl<'a> Firmware<'a> {
             let _ = ((*file).close)(file);
             contents.map(Some)
         }
+    }
+
+    /// The screen, in the mode the firmware chose. `None` if it cannot be drawn on directly.
+    pub fn screen(&self) -> Option<Framebuffer> {
+        let mut handles = [null_mut(); 32];
+        let mut size = size_of_val(&handles);
+        // SAFETY: a buffer of the stated size; the search key is ignored (7.3.6).
+        let found = unsafe {
+            (self.services.locate_handle)(
+                SEARCH_BY_PROTOCOL,
+                &GRAPHICS_OUTPUT_PROTOCOL,
+                core::ptr::null(),
+                &mut size,
+                handles.as_mut_ptr(),
+            )
+        };
+        let count = if found.ok().is_ok() { size / size_of::<Handle>() } else { 0 };
+        // With several graphics cards, the one showing our messages goes first.
+        core::iter::once(self.system.console_out_handle)
+            .chain(handles.into_iter().take(count))
+            .find_map(|handle| self.framebuffer_of(handle))
+    }
+
+    fn framebuffer_of(&self, handle: Handle) -> Option<Framebuffer> {
+        // SAFETY: the interface matches the GUID; it and what it points to stay valid and
+        // unchanged while we are the only ones running (12.9.2).
+        let (mode, info) = unsafe {
+            let graphics: *mut GraphicsOutput = self.protocol(handle, &GRAPHICS_OUTPUT_PROTOCOL).ok()?;
+            let mode = (*graphics).mode.as_ref()?;
+            (mode, mode.info.as_ref()?)
+        };
+        let format = match info.pixel_format {
+            0 => PixelFormat::RED_GREEN_BLUE,
+            1 => PixelFormat::BLUE_GREEN_RED,
+            _ => return None, // unusual colour layouts, or no direct access at all
+        };
+        let screen = Framebuffer {
+            addr: mode.frame_buffer_base,
+            width: info.horizontal_resolution,
+            height: info.vertical_resolution,
+            stride: info.pixels_per_scan_line,
+            format,
+        };
+        (screen.is_usable() && screen.size_in_bytes() <= mode.frame_buffer_size as u64).then_some(screen)
     }
 
     /// # Safety

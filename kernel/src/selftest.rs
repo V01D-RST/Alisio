@@ -8,7 +8,7 @@ use core::arch::{asm, naked_asm};
 
 use alisio_kcore::cmdline;
 
-use crate::console::println;
+use crate::console::{self, println};
 use crate::stack;
 
 pub fn run(line: &str) {
@@ -17,6 +17,10 @@ pub fn run(line: &str) {
     match test {
         "panic" => panic!("requested on the command line"),
         "stack-guard" => write_to(stack::bottom().wrapping_sub(1)),
+        "busy-screen" => {
+            let _screen = console::SCREEN.try_lock();
+            panic!("while the screen was in use");
+        }
         "stack-overflow" => {
             recurse(0);
         }

@@ -10,7 +10,7 @@ use alisio_arch::segments::CpuTables;
 use alisio_arch::{cpu, qemu};
 use alisio_kcore::exception::Exception;
 
-use crate::console::println;
+use crate::console::{self, println};
 use crate::stack;
 
 /// From here on, a CPU exception ends in a report instead of a silent reset.
@@ -48,7 +48,11 @@ fn stop(report: fmt::Arguments) -> ! {
     static REPORTING: AtomicBool = AtomicBool::new(false);
     // A second failure while reporting the first one must not recurse.
     if !REPORTING.swap(true, Ordering::Relaxed) {
+        // SAFETY: this function does not return, so the interrupted code never continues.
+        unsafe { console::begin_report() };
         println!("KERNEL PANIC: {report}");
+        println!("Take a photo of this screen to report the problem.");
+        println!("Hold the power button for 10 seconds to turn the computer off.");
     }
     qemu::exit(EXIT_FAILURE);
     cpu::halt_forever()

@@ -4,4 +4,6 @@
 
 pub mod cmdline;
 pub mod exception;
+pub mod font;
 pub mod memory;
+pub mod terminal;

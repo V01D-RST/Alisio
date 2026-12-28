@@ -4,7 +4,12 @@
 //! direct-map address of a [`BootInfo`], and these mappings exist:
 //! - all RAM at [`DIRECT_MAP_BASE`], writable and not executable;
 //! - the kernel image at its link address, with the permissions of each ELF segment;
+//! - the framebuffer, if there is one, at [`FRAMEBUFFER_BASE`], writable, not executable
+//!   and write-combining: fast to write in order, very slow to read;
 //! - the loader's last code page at its physical address, only so that the switch works.
+//!
+//! Entry 1 of the page attribute table means write-combining; the others keep the values
+//! they have after a reset. Global pages are disabled.
 //!
 //! Nothing else is mapped. The GDT and IDT registers still point to firmware tables
 //! that are no longer reachable: the kernel must load its own before any interrupt.
@@ -14,10 +19,12 @@ pub const DIRECT_MAP_BASE: u64 = 0xffff_8000_0000_0000;
 /// Lowest address the kernel image may be linked at (top 2 GiB, `code-model=kernel`).
 pub const KERNEL_BASE: u64 = 0xffff_ffff_8000_0000;
 pub const PAGE_SIZE: u64 = 4096;
+/// Virtual address of the framebuffer, above any possible direct map.
+pub const FRAMEBUFFER_BASE: u64 = 0xffff_c000_0000_0000;
 
 pub const MAGIC: u64 = u64::from_le_bytes(*b"ALISIOBT");
 /// Bumped on every incompatible change; loader and kernel must match exactly.
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
 
 /// `len` elements at physical address `addr`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -40,6 +47,59 @@ pub struct BootInfo {
     pub cmdline: PhysSlice,
     /// Bytes of physical memory holding the loaded kernel image.
     pub kernel_image: PhysSlice,
+    pub framebuffer: Framebuffer,
+}
+
+/// Order of the colours in memory. The fourth byte of each pixel is ignored.
+/// A newtype for the same reason as [`MemoryKind`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(transparent)]
+pub struct PixelFormat(pub u32);
+
+impl PixelFormat {
+    pub const RED_GREEN_BLUE: Self = Self(1);
+    pub const BLUE_GREEN_RED: Self = Self(2);
+
+    /// Pixel to store, as a little-endian integer, for a colour given as `0xRRGGBB`.
+    pub const fn encode(self, color: u32) -> u32 {
+        match self {
+            Self::RED_GREEN_BLUE => color.swap_bytes() >> 8,
+            _ => color,
+        }
+    }
+}
+
+/// The screen as the firmware left it: 4 bytes per pixel, rows `stride` pixels apart.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(C)]
+pub struct Framebuffer {
+    /// Physical address.
+    pub addr: u64,
+    pub width: u32,
+    pub height: u32,
+    pub stride: u32,
+    pub format: PixelFormat,
+}
+
+impl Framebuffer {
+    /// No screen that the kernel can draw on.
+    pub const NONE: Self = Self { addr: 0, width: 0, height: 0, stride: 0, format: PixelFormat(0) };
+
+    /// Whether it can be mapped and drawn on.
+    pub fn is_usable(&self) -> bool {
+        const MAX: u32 = 16384; // keeps the size under 1 GiB
+        (self.format == PixelFormat::RED_GREEN_BLUE || self.format == PixelFormat::BLUE_GREEN_RED)
+            && (1..=MAX).contains(&self.width)
+            && (1..=MAX).contains(&self.height)
+            && (self.width..=MAX).contains(&self.stride)
+            && self.addr != 0
+            && self.addr.is_multiple_of(PAGE_SIZE)
+            && self.addr >> 52 == 0 // the most physical address bits the CPU supports
+    }
+
+    pub const fn size_in_bytes(&self) -> u64 {
+        self.stride as u64 * self.height as u64 * 4
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -50,7 +110,12 @@ pub enum BootInfoError {
 }
 
 impl BootInfo {
-    pub const fn new(memory_map: PhysSlice, cmdline: PhysSlice, kernel_image: PhysSlice) -> Self {
+    pub const fn new(
+        memory_map: PhysSlice,
+        cmdline: PhysSlice,
+        kernel_image: PhysSlice,
+        framebuffer: Framebuffer,
+    ) -> Self {
         Self {
             magic: MAGIC,
             version: VERSION,
@@ -58,6 +123,7 @@ impl BootInfo {
             memory_map,
             cmdline,
             kernel_image,
+            framebuffer,
         }
     }
 
@@ -129,17 +195,45 @@ mod tests {
 
     #[test]
     fn a_freshly_built_boot_info_is_valid() {
-        assert_eq!(BootInfo::new(EMPTY, EMPTY, EMPTY).validate(), Ok(()));
+        assert_eq!(BootInfo::new(EMPTY, EMPTY, EMPTY, Framebuffer::NONE).validate(), Ok(()));
     }
 
     #[test]
     fn a_loader_from_another_version_is_rejected() {
-        let info = BootInfo { version: 99, ..BootInfo::new(EMPTY, EMPTY, EMPTY) };
+        let info = BootInfo { version: 99, ..BootInfo::new(EMPTY, EMPTY, EMPTY, Framebuffer::NONE) };
         assert_eq!(info.validate(), Err(BootInfoError::VersionMismatch { found: 99 }));
-        let info = BootInfo { size: 8, ..BootInfo::new(EMPTY, EMPTY, EMPTY) };
+        let info = BootInfo { size: 8, ..BootInfo::new(EMPTY, EMPTY, EMPTY, Framebuffer::NONE) };
         assert_eq!(info.validate(), Err(BootInfoError::SizeMismatch { found: 8 }));
-        let info = BootInfo { magic: 0, ..BootInfo::new(EMPTY, EMPTY, EMPTY) };
+        let info = BootInfo { magic: 0, ..BootInfo::new(EMPTY, EMPTY, EMPTY, Framebuffer::NONE) };
         assert_eq!(info.validate(), Err(BootInfoError::BadMagic));
+    }
+
+    #[test]
+    fn only_a_framebuffer_that_makes_sense_is_used() {
+        let good = Framebuffer {
+            addr: 0x8000_0000,
+            width: 1366,
+            height: 768,
+            stride: 1376,
+            format: PixelFormat::BLUE_GREEN_RED,
+        };
+        assert!(good.is_usable());
+        assert_eq!(good.size_in_bytes(), 1376 * 768 * 4);
+        assert!(!Framebuffer::NONE.is_usable());
+        assert!(!Framebuffer { addr: 0, ..good }.is_usable());
+        assert!(!Framebuffer { addr: 0x8000_0010, ..good }.is_usable());
+        assert!(!Framebuffer { width: 0, ..good }.is_usable());
+        assert!(!Framebuffer { height: 0, ..good }.is_usable());
+        assert!(!Framebuffer { stride: 1365, ..good }.is_usable());
+        assert!(!Framebuffer { format: PixelFormat(3), ..good }.is_usable());
+        // Would reach the kernel image.
+        assert!(!Framebuffer { height: u32::MAX, stride: u32::MAX, ..good }.is_usable());
+    }
+
+    #[test]
+    fn colours_are_stored_in_the_order_the_screen_expects() {
+        assert_eq!(PixelFormat::RED_GREEN_BLUE.encode(0x11_2233).to_le_bytes(), [0x11, 0x22, 0x33, 0]);
+        assert_eq!(PixelFormat::BLUE_GREEN_RED.encode(0x11_2233).to_le_bytes(), [0x33, 0x22, 0x11, 0]);
     }
 
     #[test]

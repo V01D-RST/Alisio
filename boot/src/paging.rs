@@ -1,6 +1,6 @@
 //! Builds the 4-level page tables the kernel starts with.
 //!
-//! Formats from Intel SDM vol. 3A, section "4-Level Paging and 5-Level Paging".
+//! Formats from Intel SDM vol. 3A (253668-093), section 5.5 "4-Level Paging and 5-Level Paging".
 //! While the loader runs, physical addresses equal virtual ones (UEFI 2.10, 2.3.4),
 //! so table addresses can be used as pointers.
 
@@ -10,6 +10,8 @@ pub const LARGE_PAGE_SIZE: u64 = 2 * 1024 * 1024;
 
 const PRESENT: u64 = 1 << 0;
 const WRITABLE: u64 = 1 << 1;
+/// Selects entry 1 of the page attribute table (table 14-11).
+const WRITE_THROUGH: u64 = 1 << 3;
 const LARGE: u64 = 1 << 7;
 const NO_EXECUTE: u64 = 1 << 63;
 const ADDRESS: u64 = 0x000f_ffff_ffff_f000;
@@ -18,6 +20,8 @@ const ADDRESS: u64 = 0x000f_ffff_ffff_f000;
 pub struct Access {
     pub writable: bool,
     pub executable: bool,
+    /// For framebuffers. Needs the page attribute table described in `alisio_abi::boot`.
+    pub write_combining: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -82,6 +86,9 @@ impl<F: FrameSource> PageTables<F> {
         if !access.executable {
             entry |= NO_EXECUTE;
         }
+        if access.write_combining {
+            entry |= WRITE_THROUGH;
+        }
         if large {
             entry |= LARGE;
         }
@@ -137,7 +144,7 @@ mod tests {
     /// Independent page walk: `(physical address, access, page size)`.
     fn walk<F: FrameSource>(tables: &PageTables<F>, virt: u64) -> Option<(u64, Access, u64)> {
         let mut table = tables.root();
-        let mut access = Access { writable: true, executable: true };
+        let mut access = Access { writable: true, executable: true, write_combining: false };
         for shift in [39, 30, 21, 12] {
             let index = (virt >> shift) & 511;
             // SAFETY: tables come from `Heap` and are never freed.
@@ -149,6 +156,7 @@ mod tests {
             access.executable &= entry >> 63 == 0;
             let next = entry & 0x000f_ffff_ffff_f000;
             if shift == 12 || entry & 0x80 != 0 {
+                access.write_combining = entry & 8 != 0;
                 let size = 1u64 << shift;
                 return Some((next + virt % size, access, size));
             }
@@ -157,8 +165,8 @@ mod tests {
         unreachable!()
     }
 
-    const RW: Access = Access { writable: true, executable: false };
-    const RX: Access = Access { writable: false, executable: true };
+    const RW: Access = Access { writable: true, executable: false, write_combining: false };
+    const RX: Access = Access { writable: false, executable: true, write_combining: false };
     const HIGH: u64 = 0xffff_ffff_8000_0000;
 
     #[test]
@@ -193,6 +201,15 @@ mod tests {
         let phys = 23 << 30;
         t.map(0xffff_8000_0000_0000 + phys, phys, LARGE_PAGE_SIZE, RW).unwrap();
         assert_eq!(walk(&t, 0xffff_8000_0000_0000 + phys + 7), Some((phys + 7, RW, LARGE_PAGE_SIZE)));
+    }
+
+    #[test]
+    fn write_combining_works_for_both_page_sizes() {
+        let mut t = PageTables::new(Heap(64)).unwrap();
+        let screen = Access { write_combining: true, ..RW };
+        t.map(HIGH, 0x8000_0000, LARGE_PAGE_SIZE + 0x1000, screen).unwrap();
+        assert_eq!(walk(&t, HIGH), Some((0x8000_0000, screen, LARGE_PAGE_SIZE)));
+        assert_eq!(walk(&t, HIGH + LARGE_PAGE_SIZE), Some((0x8020_0000, screen, 4096)));
     }
 
     #[test]

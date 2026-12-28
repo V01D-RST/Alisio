@@ -6,6 +6,7 @@
 
 mod console;
 mod crash;
+mod lock;
 #[cfg(feature = "qemu")]
 mod selftest;
 mod stack;
@@ -22,18 +23,21 @@ extern "sysv64" fn kernel_main(boot_info: *const BootInfo) -> ! {
     console::init();
     // SAFETY: this is the boot CPU, and it comes through here once.
     unsafe { crash::catch_exceptions() };
-    println!(
-        "Alisio kernel {} ({})",
-        env!("CARGO_PKG_VERSION"),
-        option_env!("ALISIO_COMMIT").unwrap_or("dev")
-    );
-
     // SAFETY: the loader passes a direct-map pointer to memory it never reuses. Every bit
     // pattern is a valid `BootInfo`, and `validate` runs before any field is trusted.
     let info = unsafe { &*boot_info };
     if let Err(e) = info.validate() {
         panic!("the loader does not match this kernel: {e:?}");
     }
+    let screen = info.framebuffer;
+    // SAFETY: this only happens once, and `info` comes from the loader and is valid.
+    unsafe { console::attach_screen(screen) };
+    println!(
+        "Alisio kernel {} ({})",
+        env!("CARGO_PKG_VERSION"),
+        option_env!("ALISIO_COMMIT").unwrap_or("dev")
+    );
+    println!("screen: {}x{}", screen.width, screen.height);
     // SAFETY: `info` is valid, so it describes arrays the loader placed in RAM.
     let (regions, cmdline) =
         unsafe { (from_loader::<MemoryRegion>(info.memory_map), from_loader::<u8>(info.cmdline)) };
@@ -48,6 +52,7 @@ extern "sysv64" fn kernel_main(boot_info: *const BootInfo) -> ! {
 
     println!("boot complete, nothing else to do yet");
     qemu::exit(EXIT_SUCCESS);
+    println!("Hold the power button for 10 seconds to turn the computer off.");
     cpu::halt_forever()
 }
 
