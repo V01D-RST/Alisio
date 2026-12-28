@@ -33,11 +33,25 @@ Qué cambia para el proyecto:
 - Con Secure Boot ya desactivado, la primera prueba (tarea 17) no necesita cambiarlo.
 - El teclado PS/2 permite leer teclas sin tener antes un driver de USB.
 - Con un solo módulo, la memoria va a un canal: las medidas de rendimiento de este equipo deben anotarlo.
-- Windows no indica si la virtualización está activada, porque su propio hipervisor está en marcha. Lo dirá el kernel (tarea 7).
+- Windows no indica si la virtualización está activada, porque su propio hipervisor está en marcha. Lo dice el
+  registro de arranque del kernel, en `cpu virtualization`.
 
 ## B. Lenovo LOQ 15IAX9 y C. MSI Katana 15 B13V
 
 Sin inventario todavía.
+
+## CPU: datos públicos
+
+Las pruebas de detección usan las tres CPU. Los enlaces están en `kernel/core/src/cpu.rs`.
+
+| Equipo | Firma | De dónde sale | Vulnerabilidades que el kernel supone |
+|---|---|---|---|
+| HP | `806EA` | Inventario, y registro de otro 840 G5 con la misma placa | Todas |
+| Lenovo | `90672`, por confirmar | Intel, y registro de un LOQ 15IAX9 con i5-12450HX | Spectre v1, v2 y v4, BHI, PBRSB y RFDS |
+| MSI | `B06A2`, por confirmar | Solo Intel | Las mismas que el Lenovo |
+
+El inventario no recoge lo que cada CPU declara corregido. En las pruebas se deduce de la lista de Intel, y el valor real se
+verá en `cpu capabilities` en la primera prueba de cada equipo.
 
 ## Mapas de memoria públicos
 
