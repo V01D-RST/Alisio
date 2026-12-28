@@ -6,8 +6,9 @@ Fase actual: **1, kernel**. La fase 0 está cerrada y fusionada.
 |---|---|
 | 1. Excepciones de CPU | Hecha |
 | 2. Texto en pantalla | Hecha |
-| 3. Registro de fallos en el USB | Hecha, a falta de fusionar |
-| 4 a 17 | Sin empezar, ver [la lista](fase-1-tareas.md) |
+| 3. Registro de fallos en el USB | Hecha |
+| 4. Asignador de páginas físicas | Hecha, a falta de fusionar |
+| 5 a 17 | Sin empezar, ver [la lista](fase-1-tareas.md) |
 
 ## Funciona
 
@@ -27,6 +28,9 @@ Todo en QEMU y **sin probar en hardware real**.
   `crash-delay=` en `CMDLINE.TXT` cambia la espera.
 - **Solo se escribe en el USB:** el cargador no puede escribir si el firmware no indica que arrancó desde un USB. En cada
   arranque de prueba se comprueba que el disco queda idéntico byte a byte, salvo por los informes esperados.
+- **Memoria física:** el kernel reparte bloques de 4 KiB a 2 MiB, los vuelve a unir al liberarlos y rechaza liberar algo que
+  no esté repartido. Probado con mapas reales y aleatorios, y usando todas las páginas libres en QEMU. El primer MiB no se
+  reparte nunca, porque hay firmware que escribe en él.
 - **Protección de memoria comprobada:** no se puede escribir en código ni en constantes, ni ejecutar datos, ni usar la
   dirección cero; la pila tiene página de guarda.
 - **Imagen:** GPT y FAT32 generados por `xtask`, aceptados por `sgdisk`, `fsck.fat` y `mtools`.
@@ -50,17 +54,18 @@ Todo en QEMU y **sin probar en hardware real**.
   escribir variables UEFI, que está prohibido.
 - El reinicio usa el registro que indican las tablas ACPI, solo si es un puerto de E/S. Si no, el informe queda en pantalla.
 - Si el equipo se reinicia sin que el kernel detecte el fallo, no hay informe.
-- Solo se usa un núcleo y no hay asignador de memoria.
+- Solo se usa un núcleo. Aún no hay montón (`alloc`, tarea 6) ni bloques contiguos de más de 2 MiB.
 - No hay sustitutos temporales (`STUB`).
 
 ## Siguiente paso
 
-1. Que el usuario revise y fusione la pull request de la tarea 3.
-2. Tarea 4: asignador de páginas físicas.
+1. Que el usuario revise y fusione la pull request de la tarea 4.
+2. Tarea 5: memoria virtual del kernel.
 
 ## Pendiente del usuario
 
-- Ejecutar el [script de inventario](../tools/hwinfo/README.md) en los tres portátiles y devolver los JSON.
+- Ejecutar el [script de inventario](../tools/hwinfo/README.md) en el Lenovo y el MSI, cuando pueda. El del HP está en
+  [`HARDWARE.md`](HARDWARE.md).
 
 ## Datos del entorno en la nube
 
