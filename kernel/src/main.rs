@@ -1,12 +1,13 @@
 //! Alisio kernel.
 //!
-//! Phase 0: check what the loader handed over, report over the serial port and stop.
+//! For now: checks what the loader handed over, reports it and stops.
 #![no_std]
 #![no_main]
 
 mod console;
 mod crash;
 mod lock;
+mod restart;
 #[cfg(feature = "qemu")]
 mod selftest;
 mod stack;
@@ -14,9 +15,13 @@ mod stack;
 use alisio_abi::boot::{BootInfo, DIRECT_MAP_BASE, MemoryRegion, PhysSlice};
 use alisio_abi::qemu::EXIT_SUCCESS;
 use alisio_arch::{cpu, qemu};
-use alisio_kcore::memory;
+use alisio_kcore::{cmdline, memory};
 
 use console::println;
+
+/// Time to take a photo of a crash, in case the report cannot be saved. `crash-delay=` on
+/// the command line changes it.
+const CRASH_DELAY_S: u32 = 60;
 
 /// Called by [`stack::_start`] on the kernel's own stack.
 extern "sysv64" fn kernel_main(boot_info: *const BootInfo) -> ! {
@@ -31,7 +36,10 @@ extern "sysv64" fn kernel_main(boot_info: *const BootInfo) -> ! {
     }
     let screen = info.framebuffer;
     // SAFETY: this only happens once, and `info` comes from the loader and is valid.
-    unsafe { console::attach_screen(screen) };
+    unsafe {
+        console::save_log_in(info.crash_log);
+        console::attach_screen(screen);
+    }
     println!(
         "Alisio kernel {} ({})",
         env!("CARGO_PKG_VERSION"),
@@ -47,6 +55,17 @@ extern "sysv64" fn kernel_main(boot_info: *const BootInfo) -> ! {
 
     let cmdline = core::str::from_utf8(cmdline).expect("the command line must be UTF-8");
     println!("command line: {:?}", cmdline.trim());
+    let delay = cmdline::value(cmdline, "crash-delay").and_then(|v| v.parse().ok()).unwrap_or(CRASH_DELAY_S);
+    // SAFETY: everything comes from `info`, and `usable_bytes` has checked the map.
+    let can_restart = unsafe { restart::prepare(info.acpi_root, regions, delay) };
+    println!(
+        "crash reports: {}",
+        match (can_restart, info.crash_log.len) {
+            (true, 1..) => "saved on the USB drive",
+            (false, 1..) => "only on screen, this computer cannot restart itself",
+            _ => "only on screen, there is nowhere to save them",
+        }
+    );
     #[cfg(feature = "qemu")]
     selftest::run(cmdline);
 

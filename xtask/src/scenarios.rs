@@ -6,16 +6,22 @@ use std::time::{Duration, Instant};
 
 use crate::build::{self, Artifacts};
 use crate::image;
-use crate::qemu::{self, Display, End};
+use crate::qemu::{self, Display, Drive, End, Hardware, Watch};
 
 /// Generous: software emulation on a busy CI machine is slow.
 const TIME_LIMIT: Duration = Duration::from_secs(60);
+
+/// The loader asks for a key after saving a crash report.
+const KEY_REQUEST: &str = "Press any key";
 
 struct Scenario {
     name: &'static str,
     cmdline: &'static str,
     memory_mib: u32,
     display: Display,
+    drive: Drive,
+    /// Let the kernel restart the machine, instead of ending it with a verdict.
+    restarts: bool,
     /// Watch the screen, on a machine without serial port, instead of the serial port.
     on_screen: bool,
     kernel: Kernel,
@@ -23,6 +29,9 @@ struct Scenario {
     /// Must appear in the output. With [`End::TextSeen`] the first one stops the machine;
     /// on screen, all of them at once do.
     output: &'static [&'static str],
+    /// Files that must appear on the drive, and texts in them. Everything else on it must
+    /// stay the same, byte by byte if there are no new files.
+    new_files: &'static [(&'static str, &'static [&'static str])],
 }
 
 enum Kernel {
@@ -40,16 +49,27 @@ const BOOT: Scenario = Scenario {
     cmdline: "",
     memory_mib: 512,
     display: Display::Default,
+    drive: Drive::Usb,
+    restarts: false,
     on_screen: false,
     kernel: Kernel::Intact,
     end: End::Success,
     output: &["Alisio loader", "Alisio kernel", "MiB usable", "boot complete"],
+    new_files: &[],
 };
 
 /// The kernel must stop and explain why, instead of resetting the machine.
 const fn crash(name: &'static str, cmdline: &'static str, report: &'static [&'static str]) -> Scenario {
     Scenario { name, cmdline, end: End::Failure, output: report, ..BOOT }
 }
+
+const SAVED_REPORT: &[&str] = &[
+    "Alisio kernel",
+    "MiB usable",
+    "KERNEL PANIC: kernel stack overflow at 0xffffffff80",
+    "vector 8",
+    "r13 ffff",
+];
 
 const SCENARIOS: &[Scenario] = &[
     BOOT,
@@ -97,6 +117,37 @@ const SCENARIOS: &[Scenario] = &[
         on_screen: true,
         end: End::TextSeen,
         output: &["KERNEL PANIC", "while the screen was in use", "Take a photo of this screen"],
+        ..BOOT
+    },
+    Scenario {
+        name: "crash reports are saved on the USB drive after a restart",
+        cmdline: "test=stack-overflow crash-delay=1",
+        restarts: true,
+        end: End::TextSeen,
+        output: &[
+            "report is in \\ALISIO\\CRASH02.TXT",
+            "report is in \\ALISIO\\CRASH01.TXT",
+            "The computer restarts in 1 s",
+        ],
+        new_files: &[("/ALISIO/CRASH01.TXT", SAVED_REPORT), ("/ALISIO/CRASH02.TXT", SAVED_REPORT)],
+        ..BOOT
+    },
+    Scenario {
+        name: "a write-protected USB drive does not stop the next start",
+        cmdline: "test=panic crash-delay=1",
+        drive: Drive::WriteProtectedUsb,
+        restarts: true,
+        end: End::TextSeen,
+        output: &["report could not be saved", "KERNEL PANIC", "The computer restarts in 1 s"],
+        ..BOOT
+    },
+    Scenario {
+        name: "nothing is written when the system is on an internal disk",
+        cmdline: "test=panic crash-delay=1",
+        drive: Drive::Internal,
+        restarts: true,
+        end: End::TextSeen,
+        output: &["Hold the power button", "KERNEL PANIC", "crash reports: only on screen"],
         ..BOOT
     },
     Scenario {
@@ -169,7 +220,9 @@ const SCENARIOS: &[Scenario] = &[
     },
 ];
 
-pub fn run_all() -> Result<(), String> {
+/// Runs the scenarios whose name contains `filter`.
+pub fn run_all(filter: &str) -> Result<(), String> {
+    let scenarios: Vec<_> = SCENARIOS.iter().filter(|s| s.name.contains(filter)).collect();
     println!("== QEMU scenarios ({})", qemu::accelerator());
     let release = build::artifacts(false)?;
     let artifacts = build::artifacts(true)?;
@@ -181,7 +234,7 @@ pub fn run_all() -> Result<(), String> {
     std::thread::scope(|scope| {
         for _ in 0..workers {
             scope.spawn(|| {
-                while let Some(scenario) = SCENARIOS.get(next.fetch_add(1, Ordering::Relaxed)) {
+                while let Some(scenario) = scenarios.get(next.fetch_add(1, Ordering::Relaxed)) {
                     let start = Instant::now();
                     let result = run(scenario, &artifacts, &release);
                     let mark = if result.is_ok() { "ok  " } else { "FAIL" };
@@ -194,7 +247,7 @@ pub fn run_all() -> Result<(), String> {
         }
     });
     let failures = failures.into_inner().unwrap();
-    println!("{} of {} scenarios passed", SCENARIOS.len() - failures.len(), SCENARIOS.len());
+    println!("{} of {} scenarios passed", scenarios.len() - failures.len(), scenarios.len());
     if failures.is_empty() { Ok(()) } else { Err(failures.join("\n")) }
 }
 
@@ -209,22 +262,44 @@ fn run(scenario: &Scenario, artifacts: &Artifacts, release: &Artifacts) -> Resul
         Kernel::Missing => None,
     };
     write_image(&disk, &artifacts.loader, kernel, scenario.cmdline)?;
-    let machine = qemu::machine(&disk, &variables, scenario.memory_mib, scenario.display)?;
+    let before = std::fs::read(&disk).map_err(|e| e.to_string())?;
+    // The worst temptation: an internal disk that looks just like the USB drive.
+    let decoy = scenario.restarts.then(|| dir.join(format!("{id}.decoy.img")));
+    if let Some(decoy) = &decoy {
+        std::fs::copy(&disk, decoy).map_err(|e| e.to_string())?;
+    }
+    let hardware = Hardware {
+        memory_mib: scenario.memory_mib,
+        display: scenario.display,
+        drive: scenario.drive,
+        other_disk: decoy.as_deref(),
+        restarts: scenario.restarts,
+    };
+    let machine = qemu::machine(&disk, &variables, &hardware)?;
     let (end, output) = if scenario.on_screen {
         qemu::watch_screen(machine, &dir.join(format!("{id}.ppm")), scenario.output, TIME_LIMIT)
     } else {
         let stop_at = if scenario.end == End::TextSeen { scenario.output.first().copied() } else { None };
-        qemu::supervise(qemu::with_serial(machine), stop_at, TIME_LIMIT, false)
+        let machine = qemu::with_serial(machine);
+        let machine = if scenario.restarts { machine } else { qemu::with_verdict(machine) };
+        let watch = Watch { stop_at, press_key_at: Some(KEY_REQUEST), echo: false };
+        qemu::supervise(machine, watch, TIME_LIMIT)
     };
+    let mut disks = image::check_changes(&disk, &before, scenario.new_files);
+    if let Some(decoy) = &decoy {
+        disks =
+            disks.and(image::check_changes(decoy, &before, &[]).map_err(|e| format!("internal disk: {e}")));
+        let _ = std::fs::remove_file(decoy);
+    }
     let _ = std::fs::remove_file(&disk);
     let _ = std::fs::remove_file(&variables);
 
     let missing: Vec<_> = scenario.output.iter().filter(|text| !output.contains(**text)).collect();
-    if end == scenario.end && missing.is_empty() {
+    if end == scenario.end && missing.is_empty() && disks.is_ok() {
         return Ok(());
     }
     Err(format!(
-        "ended with {end:?}, expected {:?}; missing output: {missing:?}\n{}",
+        "ended with {end:?}, expected {:?}; missing output: {missing:?}; disks: {disks:?}\n{}",
         scenario.end,
         output.trim()
     ))
@@ -255,8 +330,16 @@ pub fn run_interactive(cmdline: &str) -> Result<(), String> {
     let dir = build::output_dir()?;
     let disk = dir.join("run.img");
     write_image(&disk, &artifacts.loader, Some(&artifacts.kernel), cmdline)?;
-    let machine = qemu::machine(&disk, &dir.join("run.vars"), 2048, Display::Default)?;
-    let (end, _) = qemu::supervise(qemu::with_serial(machine), None, TIME_LIMIT, true);
+    let hardware = Hardware {
+        memory_mib: 2048,
+        display: Display::Default,
+        drive: Drive::Usb,
+        other_disk: None,
+        restarts: false,
+    };
+    let machine = qemu::machine(&disk, &dir.join("run.vars"), &hardware)?;
+    let machine = qemu::with_verdict(qemu::with_serial(machine));
+    let (end, _) = qemu::supervise(machine, Watch { echo: true, ..Watch::default() }, TIME_LIMIT);
     println!("\n== machine ended: {end:?} ({})", qemu::accelerator());
     if end == End::Success { Ok(()) } else { Err("the kernel did not report success".into()) }
 }

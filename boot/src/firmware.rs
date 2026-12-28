@@ -5,6 +5,7 @@ use core::fmt::{self, Write};
 use core::ptr::null_mut;
 
 use alisio_abi::boot::{Framebuffer, PAGE_SIZE, PixelFormat};
+use alisio_boot::device_path;
 
 use crate::uefi::*;
 
@@ -94,35 +95,99 @@ impl<'a> Firmware<'a> {
 
     pub fn free(&self, contents: Contents) {
         // SAFETY: allocated by `allocate`; `contents` is consumed, so nothing borrows it.
-        // A failure would only waste memory.
-        let _ = unsafe { (self.services.free_pages)(contents.pages.address, contents.pages.count) };
+        unsafe { self.free_pages(contents.pages) }
+    }
+
+    /// # Safety
+    /// The pages must come from this type and nothing may use them again.
+    pub unsafe fn free_pages(&self, pages: Pages) {
+        // SAFETY: promised by the caller. A failure would only waste memory.
+        let _ = unsafe { (self.services.free_pages)(pages.address, pages.count) };
+    }
+
+    /// The free pages at exactly `address`, with whatever they hold. `None` if any is in use.
+    pub fn allocate_at(&self, address: u64, count: usize) -> Option<Pages> {
+        let mut place = address;
+        // SAFETY: plain service call with a valid pointer; it only succeeds on free RAM.
+        unsafe { (self.services.allocate_pages)(ALLOCATE_ADDRESS, LOADER_DATA, count, &mut place) }
+            .ok()
+            .ok()?;
+        Some(Pages { address, count })
     }
 
     /// Reads a file from the partition the loader was started from. `None` if it does not exist.
     pub fn read_file(&self, path: &str) -> Result<Option<Contents>, Status> {
-        let mut name = [0u16; 64];
-        for (slot, unit) in name[..63].iter_mut().zip(path.encode_utf16()) {
-            *slot = unit;
+        match self.open(path, FILE_MODE_READ) {
+            Ok(file) => {
+                // SAFETY: just opened, and not used after closing it.
+                let contents = unsafe { self.read_all(file) };
+                // SAFETY: as above.
+                let _ = unsafe { ((*file).close)(file) };
+                contents.map(Some)
+            }
+            Err(Status::NOT_FOUND) => Ok(None),
+            Err(e) => Err(e),
         }
+    }
+
+    /// Opens a file of the partition the loader was started from.
+    fn open(&self, path: impl fmt::Display, mode: u64) -> Result<*mut File, Status> {
+        let mut name = FileName { units: [0; 64], len: 0 };
+        write!(name, "{path}").map_err(|_| Status::NOT_FOUND)?;
         // SAFETY: every pointer below comes from the firmware or from a live local, and
         // each call follows the prototypes in sections 7.3.9, 9.1, 13.4 and 13.5.
         unsafe {
-            let image: *mut LoadedImage = self.protocol(self.image, &LOADED_IMAGE_PROTOCOL)?;
             let volume: *mut SimpleFileSystem =
-                self.protocol((*image).device, &SIMPLE_FILE_SYSTEM_PROTOCOL)?;
+                self.protocol(self.boot_device()?, &SIMPLE_FILE_SYSTEM_PROTOCOL)?;
             let mut root = null_mut();
             ((*volume).open_volume)(volume, &mut root).ok()?;
             let mut file = null_mut();
-            let opened = ((*root).open)(root, &mut file, name.as_ptr(), FILE_MODE_READ, 0);
+            let opened = ((*root).open)(root, &mut file, name.units.as_ptr(), mode, 0);
             let _ = ((*root).close)(root);
-            if opened == Status::NOT_FOUND {
-                return Ok(None);
-            }
             opened.ok()?;
-            let contents = self.read_all(file);
-            let _ = ((*file).close)(file);
-            contents.map(Some)
+            Ok(file)
         }
+    }
+
+    /// The partition the loader was started from.
+    fn boot_device(&self) -> Result<Handle, Status> {
+        // SAFETY: the interface matches the GUID and stays valid while the loader runs.
+        unsafe {
+            let image: *mut LoadedImage = self.protocol(self.image, &LOADED_IMAGE_PROTOCOL)?;
+            Ok((*image).device)
+        }
+    }
+
+    /// The partition the loader was started from, if it is on a USB drive.
+    pub fn usb_drive(&self) -> Option<UsbDrive<'a>> {
+        /// Longer paths than any real one are taken for garbage.
+        const MAX_NODES: usize = 32;
+        // SAFETY: the interface matches the GUID.
+        let mut node: *const [u8; 4] =
+            unsafe { self.protocol(self.boot_device().ok()?, &DEVICE_PATH_PROTOCOL).ok()? };
+        let mut ended = false;
+        let nodes = core::iter::from_fn(|| {
+            if ended {
+                return None;
+            }
+            // SAFETY: a device path is a chain of nodes, each with its length in its header,
+            // until the end node (10.3.1), and nothing is read past that one.
+            let [kind, sub_type, low, high] = unsafe { *node };
+            let len = u16::from_le_bytes([low, high]);
+            ended = kind == device_path::END_TYPE || len < 4;
+            node = node.wrapping_byte_add(usize::from(len));
+            Some((kind, sub_type))
+        });
+        device_path::is_usb_drive(nodes.take(MAX_NODES)).then_some(UsbDrive(*self))
+    }
+
+    /// Physical address of the ACPI 2.0 root pointer, or 0.
+    pub fn acpi_root(&self) -> u64 {
+        // SAFETY: the firmware provides `table_count` entries (4.6).
+        (0..self.system.table_count)
+            .map(|i| unsafe { &*self.system.tables.add(i) })
+            .find(|t| t.guid == ACPI_20_TABLE)
+            .map_or(0, |t| t.table as u64)
     }
 
     /// The screen, in the mode the firmware chose. `None` if it cannot be drawn on directly.
@@ -244,10 +309,84 @@ impl<'a> Firmware<'a> {
         unsafe { (self.services.exit_boot_services)(self.image, map_key) }.ok()
     }
 
+    /// Shows `request` and waits until the user presses a key, for as long as it takes.
+    pub fn ask_for_key(&mut self, request: &str) {
+        let keyboard = self.system.console_in;
+        if keyboard.is_null() {
+            return self.pause(30);
+        }
+        // SAFETY: calls as in 7.5.1 and 12.3. Without the first one the firmware would
+        // restart the computer after 5 minutes. The second one forgets the keys pressed
+        // until now, but must not forget a quick answer.
+        unsafe {
+            let _ = (self.services.set_watchdog_timer)(0, 0, 0, core::ptr::null());
+            let _ = ((*keyboard).reset)(keyboard, false);
+            let _ = writeln!(self, "{request}");
+            while ((*keyboard).read_key)(keyboard, &mut [0; 2]) == Status::NOT_READY {
+                let _ = (self.services.stall)(20_000);
+            }
+        }
+    }
+
     /// Leaves time to read a message before the firmware tries the next boot option.
     pub fn pause(&self, seconds: usize) {
         // SAFETY: plain service call.
         let _ = unsafe { (self.services.stall)(seconds * 1_000_000) };
+    }
+}
+
+/// The right to write on the drive the loader was started from. [`Firmware::usb_drive`]
+/// only gives it for USB drives: internal disks are never written.
+#[derive(Clone, Copy)]
+pub struct UsbDrive<'a>(Firmware<'a>);
+
+impl UsbDrive<'_> {
+    pub fn exists(&self, path: impl fmt::Display) -> Result<bool, Status> {
+        match self.0.open(path, FILE_MODE_READ) {
+            Ok(file) => {
+                // SAFETY: just opened, and not used again.
+                let _ = unsafe { ((*file).close)(file) };
+                Ok(true)
+            }
+            Err(Status::NOT_FOUND) => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Creates a file, which must not exist, with `parts` one after another.
+    pub fn create(&self, path: impl fmt::Display, parts: &[&[u8]]) -> Result<(), Status> {
+        let file = self.0.open(path, FILE_MODE_READ | FILE_MODE_WRITE | FILE_MODE_CREATE)?;
+        // SAFETY: `file` is open until the last line, and `size` is the size of `part`.
+        unsafe {
+            let write = |part: &&[u8]| {
+                let mut size = part.len();
+                ((*file).write)(file, &mut size, part.as_ptr().cast()).ok()?;
+                if size == part.len() { Ok(()) } else { Err(Status::VOLUME_FULL) }
+            };
+            let written = parts.iter().try_for_each(write).and_then(|()| ((*file).flush)(file).ok());
+            // Half a file is worse than none. It is ours: it did not exist.
+            let _ = if written.is_ok() { ((*file).close)(file) } else { ((*file).delete)(file) };
+            written
+        }
+    }
+}
+
+/// A path as the firmware wants it: UTF-16 and ending in zero.
+struct FileName {
+    units: [u16; 64],
+    len: usize,
+}
+
+impl Write for FileName {
+    fn write_str(&mut self, text: &str) -> fmt::Result {
+        for unit in text.encode_utf16() {
+            if self.len + 1 == self.units.len() {
+                return Err(fmt::Error);
+            }
+            self.units[self.len] = unit;
+            self.len += 1;
+        }
+        Ok(())
     }
 }
 

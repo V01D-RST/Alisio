@@ -11,7 +11,7 @@ use alisio_arch::{cpu, qemu};
 use alisio_kcore::exception::Exception;
 
 use crate::console::{self, println};
-use crate::stack;
+use crate::{restart, stack};
 
 /// From here on, a CPU exception ends in a report instead of a silent reset.
 ///
@@ -51,7 +51,17 @@ fn stop(report: fmt::Arguments) -> ! {
         // SAFETY: this function does not return, so the interrupted code never continues.
         unsafe { console::begin_report() };
         println!("KERNEL PANIC: {report}");
+        // What follows is for the user, not for the report.
+        let sealed = console::seal_log();
         println!("Take a photo of this screen to report the problem.");
+        if let Some(restart) = restart::prepared().filter(|_| sealed) {
+            // The firmware may prefer another disk, and we do not write its variables.
+            println!("The computer restarts in {} s.", restart.delay_s);
+            println!("Start it from the USB drive again, and this report will be saved there.");
+            qemu::exit(EXIT_FAILURE);
+            restart.after_delay();
+            println!("It did not restart.");
+        }
         println!("Hold the power button for 10 seconds to turn the computer off.");
     }
     qemu::exit(EXIT_FAILURE);

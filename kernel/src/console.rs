@@ -1,9 +1,12 @@
-//! Kernel log output: the serial port and the screen, whichever exist.
+//! Kernel log output: the serial port and the screen, whichever exist, and a copy in RAM
+//! that survives a restart.
 
 use core::fmt::{self, Write};
 use core::sync::atomic::{AtomicBool, Ordering};
 
-use alisio_abi::boot::{FRAMEBUFFER_BASE, Framebuffer};
+use alisio_abi::boot::{DIRECT_MAP_BASE, FRAMEBUFFER_BASE, Framebuffer, PhysSlice};
+use alisio_abi::crash_log::CrashLog;
+use alisio_arch::cpu;
 use alisio_arch::port::CpuPorts;
 use alisio_arch::serial::{COM1, Uart};
 use alisio_kcore::terminal::{Canvas, Cell, Color, Style, Terminal};
@@ -13,6 +16,9 @@ use crate::lock::Lock;
 static SERIAL_PRESENT: AtomicBool = AtomicBool::new(false);
 pub static SCREEN: Lock<Option<Terminal<'static, Screen>>> = Lock::new(None);
 
+/// The copy for the loader.
+static SAVED_LOG: Lock<Option<CrashLog<'static>>> = Lock::new(None);
+
 fn serial() -> Uart<CpuPorts> {
     // SAFETY: the kernel runs in ring 0 and nothing else drives COM1.
     Uart::new(COM1, unsafe { CpuPorts::new() })
@@ -21,6 +27,28 @@ fn serial() -> Uart<CpuPorts> {
 pub fn init() {
     // The target laptops have no serial port; they only get the screen.
     SERIAL_PRESENT.store(serial().init().is_ok(), Ordering::Relaxed);
+}
+
+/// Keeps a copy of the log there from now on.
+///
+/// # Safety
+/// Must be called only once, with the memory that the loader reserved for this.
+pub unsafe fn save_log_in(memory: PhysSlice) {
+    if memory.len > 0
+        && let Some(mut log) = SAVED_LOG.try_lock()
+    {
+        let start = (DIRECT_MAP_BASE + memory.addr) as *mut u8;
+        // SAFETY: RAM in the direct map, for this use only, and this runs once.
+        *log = CrashLog::new(unsafe { core::slice::from_raw_parts_mut(start, memory.len as usize) });
+    }
+}
+
+/// Closes the copy of the log, as the report of a crash. Returns whether there was one.
+pub fn seal_log() -> bool {
+    let Some(log) = SAVED_LOG.try_lock().and_then(|mut log| log.take()) else { return false };
+    log.seal();
+    cpu::write_back_caches();
+    true
 }
 
 /// Clears the screen and shows the log there from now on.
@@ -47,7 +75,11 @@ pub unsafe fn attach_screen(framebuffer: Framebuffer) {
 pub unsafe fn begin_report() {
     // SAFETY: promised by the caller. A half-finished write leaves, at worst, a wrong
     // character on screen: indices are checked on every use.
-    unsafe { SCREEN.break_open() };
+    // `CrashLog` only counts what is completely written.
+    unsafe {
+        SCREEN.break_open();
+        SAVED_LOG.break_open();
+    }
     if let Some(screen) = &mut *SCREEN.try_lock().expect("just opened") {
         screen.set_style(Style::Alert);
     }
@@ -85,6 +117,11 @@ impl Write for Console {
                 }
                 serial.send(byte);
             }
+        }
+        if let Some(mut log) = SAVED_LOG.try_lock()
+            && let Some(log) = &mut *log
+        {
+            log.append(text.as_bytes());
         }
         // Busy only if this interrupted another message; then the serial port has to do.
         if let Some(mut screen) = SCREEN.try_lock()
