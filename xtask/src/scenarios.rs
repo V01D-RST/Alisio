@@ -162,6 +162,22 @@ const SCENARIOS: &[Scenario] = &[
         output: &["self-test: used and freed", "boot complete"],
         ..BOOT
     },
+    Scenario {
+        name: "the kernel lets go of what the loader mapped for the switch",
+        cmdline: "test=lower-half",
+        output: &["self-test: the lower half is empty", "boot complete"],
+        ..BOOT
+    },
+    crash(
+        "kernel code cannot be changed through the direct map",
+        "test=code-alias",
+        &["PANIC: write to unmapped memory at 0xffff8000"],
+    ),
+    crash(
+        "every emergency stack has a guard page",
+        "test=emergency-guard",
+        &["PANIC: write to unmapped memory at 0xffffffff80"],
+    ),
     crash(
         "the stack has a guard page",
         "test=stack-guard",

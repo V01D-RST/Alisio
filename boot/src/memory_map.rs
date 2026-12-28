@@ -1,6 +1,6 @@
 //! From the UEFI memory map to the one the kernel receives.
 
-use alisio_abi::boot::{MemoryKind, MemoryRegion};
+use alisio_abi::boot::{MemoryKind, MemoryRegion, ram_ranges};
 
 /// Meaning of an `EFI_MEMORY_TYPE` once boot services have ended
 /// (UEFI 2.10, table 7.6). Unknown types are never touched.
@@ -33,21 +33,6 @@ pub fn normalize(regions: &mut [MemoryRegion]) -> usize {
         }
     }
     kept
-}
-
-/// Physical `[start, end)` ranges of RAM in a normalized map, joining neighbours of
-/// different kinds. Device memory is left out, so that the direct map never gives a
-/// cacheable alias to a device.
-pub fn ram_ranges(regions: &[MemoryRegion]) -> impl Iterator<Item = (u64, u64)> + '_ {
-    let mut ram = regions.iter().filter(|r| r.kind.is_ram()).peekable();
-    core::iter::from_fn(move || {
-        let first = ram.next()?;
-        let mut end = first.end();
-        while let Some(next) = ram.next_if(|r| r.start == end) {
-            end = next.end();
-        }
-        Some((first.start, end))
-    })
 }
 
 /// Whether any RAM lies in `[start, end)`.
@@ -93,7 +78,7 @@ mod tests {
     }
 
     #[test]
-    fn ram_ranges_join_kinds_but_skip_devices_and_holes() {
+    fn overlaps_with_ram_are_found() {
         let map = [
             MemoryRegion::new(0, 3, U),
             MemoryRegion::new(0x3000, 2, B),
@@ -101,8 +86,6 @@ mod tests {
             MemoryRegion::new(0x6000, 1, U),
             MemoryRegion::new(0x9000, 1, B),
         ];
-        let ranges: Vec<_> = ram_ranges(&map).collect();
-        assert_eq!(ranges, [(0, 0x5000), (0x6000, 0x7000), (0x9000, 0xa000)]);
         assert!(!overlaps_ram(&map, 0x5000, 0x6000) && !overlaps_ram(&map, 0x7000, 0x9000));
         assert!(!overlaps_ram(&map, 0xa000, 0xb000));
         assert!(overlaps_ram(&map, 0x5000, 0x6001) && overlaps_ram(&map, 0x4fff, 0x6000));

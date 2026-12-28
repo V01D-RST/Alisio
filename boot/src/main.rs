@@ -15,12 +15,12 @@ use core::convert::Infallible;
 use core::fmt::{self, Write};
 
 use alisio_abi::boot::{
-    BootInfo, DIRECT_MAP_BASE, FRAMEBUFFER_BASE, Framebuffer, MemoryRegion, PAGE_SIZE, PhysSlice,
+    BootInfo, DIRECT_MAP_BASE, FRAMEBUFFER_BASE, Framebuffer, MemoryRegion, PAGE_SIZE, PhysSlice, ram_ranges,
 };
 use alisio_boot::image::{self, ImageError, Span};
-use alisio_boot::memory_map::{kind_after_boot, normalize, overlaps_ram, ram_ranges};
-use alisio_boot::paging::{Access, FrameSource, MapError, PageTables};
+use alisio_boot::memory_map::{kind_after_boot, normalize, overlaps_ram};
 use alisio_elf::{Elf, ElfError};
+use alisio_paging::{Access, FrameSource, MapError, PageTables};
 
 use firmware::{Firmware, MemoryMap, Pages};
 use uefi::{Handle, Status, SystemTable};
@@ -85,7 +85,7 @@ fn load(mut firmware: Firmware) -> Result<Infallible, LoadError> {
         firmware.read_file(KERNEL_PATH).map_err(doing("read the kernel"))?.ok_or(LoadError::KernelMissing)?;
     let elf = Elf::parse(file.bytes()).map_err(LoadError::KernelCorrupt)?;
     let span = image::check(&elf).map_err(LoadError::KernelRefused)?;
-    let mut tables = PageTables::new(FirmwareFrames(firmware))?;
+    let mut tables = PageTables::new(FirmwareFrames(firmware), false)?;
     let kernel = place_kernel(firmware, &elf, span, &mut tables)?;
     let entry = elf.entry();
     firmware.free(file);
@@ -213,6 +213,11 @@ struct FirmwareFrames<'a>(Firmware<'a>);
 unsafe impl FrameSource for FirmwareFrames<'_> {
     fn zeroed_frame(&mut self) -> Option<u64> {
         self.0.allocate(1).ok().map(|pages| pages.address)
+    }
+
+    /// The same address (UEFI 2.10, 2.3.4).
+    fn pointer(&self, frame: u64) -> *mut u64 {
+        frame as *mut u64
     }
 }
 

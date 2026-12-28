@@ -1,23 +1,25 @@
 //! Checks requested with `test=<name>` on the command line of test builds.
 //!
-//! Most are deliberate failures. They prove that the test runner notices failures, that memory protection set up by the
-//! loader really works, and that the kernel can report each kind of crash. Reaching the
-//! end of [`run`] means that something forbidden went through.
+//! Most are deliberate failures. They prove that the test runner notices failures, that
+//! memory protection really works, and that the kernel can report each kind of crash.
+//! Reaching the end of [`run`] means that something forbidden went through.
 
 use core::arch::{asm, naked_asm};
 
-use alisio_abi::boot::{DIRECT_MAP_BASE, PAGE_SIZE};
+use alisio_abi::boot::{BootInfo, DIRECT_MAP_BASE, PAGE_SIZE};
+use alisio_arch::cpu;
 use alisio_kcore::cmdline;
 use alisio_kcore::page_allocator::PageAllocator;
 
 use crate::console::{self, println};
 use crate::stack;
 
-pub fn run(line: &str, pages: &mut PageAllocator) {
+pub fn run(line: &str, info: &BootInfo, pages: &mut PageAllocator) {
     let Some(test) = cmdline::value(line, "test") else { return };
     println!("self-test: {test}");
     match test {
         "all-memory" => return use_all_memory(pages),
+        "lower-half" => return check_lower_half(),
         "panic" => panic!("requested on the command line"),
         "stack-guard" => write_to(stack::bottom().wrapping_sub(1)),
         "busy-screen" => {
@@ -34,6 +36,8 @@ pub fn run(line: &str, pages: &mut PageAllocator) {
         // SAFETY: as above.
         "machine-check" => unsafe { asm!("xor esp, esp", "int 18", options(noreturn)) },
         "write-code" => write_to(crate::kernel_main as *const () as *mut u8),
+        "code-alias" => write_to((DIRECT_MAP_BASE + info.kernel_image.addr) as *mut u8),
+        "emergency-guard" => write_to(stack::emergency_bottoms()[1].wrapping_sub(1)),
         "write-constant" => write_to(test_constant()),
         "null" => write_to(core::ptr::null_mut()),
         "execute-data" => {
@@ -83,6 +87,16 @@ fn use_all_memory(pages: &mut PageAllocator) {
     }
     assert_eq!((count, pages.free_pages()), (total, total));
     println!("self-test: used and freed {count} pages");
+}
+
+/// Programs will live there. Nothing of the kernel's or the loader's may be left.
+fn check_lower_half() {
+    let root = (DIRECT_MAP_BASE + cpu::page_tables()) as *const [u64; 256];
+    // SAFETY: the CPU is using this table, which is in the direct map. Its first half, 256
+    // entries, is for the lower half of the addresses (Intel SDM vol. 3A, 5.5.4).
+    let entries = unsafe { root.read_volatile() };
+    assert_eq!(entries, [0; 256]);
+    println!("self-test: the lower half is empty");
 }
 
 fn write_to(address: *mut u8) {

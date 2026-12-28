@@ -7,6 +7,7 @@
 mod console;
 mod crash;
 mod lock;
+mod memory;
 mod restart;
 #[cfg(feature = "qemu")]
 mod selftest;
@@ -15,8 +16,8 @@ mod stack;
 use alisio_abi::boot::{BootInfo, DIRECT_MAP_BASE, MemoryRegion, PAGE_SIZE, PhysSlice};
 use alisio_abi::qemu::EXIT_SUCCESS;
 use alisio_arch::{cpu, qemu};
-use alisio_kcore::page_allocator::{Layout, PageAllocator};
-use alisio_kcore::{cmdline, memory};
+use alisio_kcore::cmdline;
+use alisio_kcore::memory::usable_bytes;
 
 use console::println;
 
@@ -50,7 +51,7 @@ extern "sysv64" fn kernel_main(boot_info: *const BootInfo) -> ! {
     // SAFETY: `info` is valid, so it describes arrays the loader placed in RAM.
     let (regions, cmdline) =
         unsafe { (from_loader::<MemoryRegion>(info.memory_map), from_loader::<u8>(info.cmdline)) };
-    let usable = memory::usable_bytes(regions).expect("the loader must provide a sane memory map");
+    let usable = usable_bytes(regions).expect("the loader must provide a sane memory map");
     println!("memory: {} MiB usable in {} regions", usable >> 20, regions.len());
     println!("kernel: {} KiB at physical {:#x}", info.kernel_image.len >> 10, info.kernel_image.addr);
 
@@ -67,12 +68,12 @@ extern "sysv64" fn kernel_main(boot_info: *const BootInfo) -> ! {
             _ => "only on screen, there is nowhere to save them",
         }
     );
-    // SAFETY: the map comes from the loader and was checked. The kernel starts using free
-    // memory here, and only through this allocator.
-    let mut pages = unsafe { take_free_memory(regions) };
+    // SAFETY: this only happens once, and `usable_bytes` has checked the map. From here on,
+    // the kernel uses free memory only through this allocator.
+    let mut pages = unsafe { memory::take_over(info, regions) };
     println!("free memory: {} MiB", (pages.free_pages() * PAGE_SIZE) >> 20);
     #[cfg(feature = "qemu")]
-    selftest::run(cmdline, &mut pages);
+    selftest::run(cmdline, info, &mut pages);
     #[cfg(not(feature = "qemu"))]
     let _ = &mut pages; // nobody needs memory yet
 
@@ -80,17 +81,6 @@ extern "sysv64" fn kernel_main(boot_info: *const BootInfo) -> ! {
     qemu::exit(EXIT_SUCCESS);
     println!("Hold the power button for 10 seconds to turn the computer off.");
     cpu::halt_forever()
-}
-
-/// # Safety
-/// `regions` must be true, and nothing else may be using the memory they call usable.
-unsafe fn take_free_memory(regions: &[MemoryRegion]) -> PageAllocator<'static> {
-    let layout = Layout::new(regions).expect("there must be room to keep track of the memory");
-    let storage = (DIRECT_MAP_BASE + layout.address) as *mut u64;
-    // SAFETY: `layout` is in usable memory, which is in the direct map and, as the caller
-    // promises, has no other use. The allocator never hands it out.
-    let storage = unsafe { core::slice::from_raw_parts_mut(storage, layout.words()) };
-    PageAllocator::new(regions, &layout, storage)
 }
 
 /// # Safety

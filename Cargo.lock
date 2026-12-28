@@ -19,6 +19,7 @@ version = "0.0.1"
 dependencies = [
  "alisio-abi",
  "alisio-elf",
+ "alisio-paging",
 ]
 
 [[package]]
@@ -39,6 +40,14 @@ dependencies = [
  "alisio-abi",
  "alisio-arch",
  "alisio-kcore",
+ "alisio-paging",
+]
+
+[[package]]
+name = "alisio-paging"
+version = "0.0.1"
+dependencies = [
+ "alisio-abi",
 ]
 
 [[package]]

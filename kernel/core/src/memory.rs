@@ -1,6 +1,6 @@
 //! Reasoning about the physical memory map.
 
-use alisio_abi::boot::{MemoryKind, MemoryRegion, PAGE_SIZE};
+use alisio_abi::boot::{MemoryKind, MemoryRegion, PAGE_SIZE, ram_ranges};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MapError {
@@ -30,17 +30,17 @@ pub fn usable_bytes(regions: &[MemoryRegion]) -> Result<u64, MapError> {
     if usable == 0 { Err(MapError::NoUsableMemory) } else { Ok(usable) }
 }
 
-/// Whether all of `[start, start + len)` is RAM, and therefore in the direct map.
+/// Whether all of `[start, start + len)` is RAM, and therefore in the direct map, unless it
+/// is the kernel itself.
 /// `regions` must have passed [`usable_bytes`].
 pub fn is_ram(regions: &[MemoryRegion], start: u64, len: u64) -> bool {
     let Some(end) = start.checked_add(len) else { return false };
-    let mut reached = start;
-    for region in regions.iter().filter(|r| r.kind.is_ram()) {
-        if region.start <= reached && reached < region.end() {
-            reached = region.end();
-        }
-    }
-    start < reached && end <= reached
+    ram_ranges(regions).any(|(first, last)| first <= start && start < last && end <= last)
+}
+
+/// The parts of `[start, end)` before and after `hole`. Either can be empty.
+pub fn without((start, end): (u64, u64), hole: (u64, u64)) -> [(u64, u64); 2] {
+    [(start, hole.0.clamp(start, end)), (hole.1.clamp(start, end), end)]
 }
 
 #[cfg(test)]
@@ -57,6 +57,23 @@ mod tests {
             MemoryRegion::new(0x10_4000, 2, USABLE),
         ];
         assert_eq!(usable_bytes(&map), Ok(18 * 4096));
+    }
+
+    #[test]
+    fn a_hole_splits_a_range_in_two() {
+        let parts = |start, end, hole| without((start, end), hole).into_iter().filter(|(s, e)| s < e);
+        assert!(parts(10, 20, (13, 15)).eq([(10, 13), (15, 20)]));
+        assert!(parts(10, 20, (10, 15)).eq([(15, 20)]));
+        assert!(parts(10, 20, (13, 20)).eq([(10, 13)]));
+        assert!(parts(10, 20, (5, 12)).eq([(12, 20)]));
+        assert!(parts(10, 20, (18, 30)).eq([(10, 18)]));
+        assert!(parts(10, 20, (5, 25)).eq([]));
+        for elsewhere in [(0, 5), (0, 10), (20, 25), (30, 40)] {
+            assert!(parts(10, 20, elsewhere).eq([(10, 20)]), "{elsewhere:?}");
+        }
+        for (start, end) in without((10, 20), (30, 40)).into_iter().chain(without((10, 20), (0, 5))) {
+            assert!(start <= end, "sizes must not be negative");
+        }
     }
 
     #[test]
