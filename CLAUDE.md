@@ -27,7 +27,8 @@ Sistema operativo de escritorio x86_64 con kernel propio. Especificación comple
 tools/setup-dev.sh      # una vez por sesión en la nube: QEMU, OVMF y utilidades
 cargo xtask check       # formato, avisos, pruebas unitarias y escenarios de QEMU; lo mismo que CI
 cargo xtask test        # igual, sin formato ni avisos
-cargo xtask run         # arranca una vez y muestra el puerto serie
+cargo xtask boot        # solo los escenarios de QEMU
+cargo xtask run         # arranca una vez y muestra el puerto serie; `run test=null` provoca un fallo
 cargo fmt --all
 pwsh -NoProfile -File tools/hwinfo/tests/Test-HardwareInventory.ps1
 ```

@@ -1,6 +1,11 @@
 # Estado del proyecto
 
-Fase actual: **0, base**. A falta de fusionar su pull request. Siguiente: fase 1.
+Fase actual: **1, kernel**. La fase 0 está cerrada y fusionada.
+
+| Tarea | Estado |
+|---|---|
+| 1. Excepciones de CPU | Hecha, a falta de fusionar |
+| 2 a 17 | Sin empezar, ver [la lista](fase-1-tareas.md) |
 
 ## Funciona
 
@@ -11,6 +16,8 @@ Todo en QEMU y **sin probar en hardware real**.
   cede el control. Explica en pantalla por qué no puede arrancar.
 - **Kernel:** valida lo que recibe, informa por el puerto serie y termina con código de éxito. Un `panic` termina con código
   de error.
+- **Informe de fallos:** cualquier excepción de CPU termina con la causa, la dirección y los registros, en vez de reiniciar.
+  Funciona también con la pila agotada o inservible, porque los fallos más graves usan pilas de emergencia propias.
 - **Protección de memoria comprobada:** no se puede escribir en código ni en constantes, ni ejecutar datos, ni usar la
   dirección cero; la pila tiene página de guarda.
 - **Imagen:** GPT y FAT32 generados por `xtask`, aceptados por `sgdisk`, `fsck.fat` y `mtools`.
@@ -19,7 +26,10 @@ Todo en QEMU y **sin probar en hardware real**.
 
 ## Límites conocidos
 
-- Sin tablas de interrupciones: cualquier excepción de CPU reinicia la máquina (fase 1, tarea 1).
+- Toda excepción detiene el sistema, también una NMI. Las interrupciones de dispositivos siguen apagadas (tarea 8).
+- El aviso de error de hardware (*machine check*) tiene su informe, probado con una interrupción simulada. El kernel aún
+  no comprueba que el firmware lo haya activado en la CPU; sin activar, un error así reiniciaría el equipo (tarea 7).
+- Las tres pilas de emergencia comparten una sola página de guarda, hasta que el kernel gestione su memoria (tarea 5).
 - **En un portátil no se vería nada del kernel**, solo los mensajes del cargador: aún no escribe en pantalla (tarea 2). La
   imagen de `cargo xtask image` no está pensada para grabarse todavía.
 - Solo se usa un núcleo y no hay asignador de memoria.
@@ -27,9 +37,8 @@ Todo en QEMU y **sin probar en hardware real**.
 
 ## Siguiente paso
 
-1. Que el usuario revise y fusione la pull request de la fase 0.
-2. Que apruebe [las tareas de la fase 1](fase-1-tareas.md), para crear el milestone y las issues.
-3. Empezar por la tarea 1: excepciones de CPU.
+1. Que el usuario revise y fusione la pull request de la tarea 1.
+2. Tarea 2: texto en pantalla y pantalla de error.
 
 ## Pendiente del usuario
 
