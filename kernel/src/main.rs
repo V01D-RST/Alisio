@@ -11,6 +11,7 @@ mod crash;
 mod heap;
 mod lock;
 mod memory;
+mod processor;
 mod restart;
 #[cfg(feature = "qemu")]
 mod selftest;
@@ -18,7 +19,7 @@ mod stack;
 
 use alisio_abi::boot::{BootInfo, DIRECT_MAP_BASE, MemoryRegion, PhysSlice};
 use alisio_abi::qemu::EXIT_SUCCESS;
-use alisio_arch::{cpu, qemu};
+use alisio_arch::{cpu, machine_check, qemu};
 use alisio_kcore::cmdline;
 use alisio_kcore::memory::usable_bytes;
 
@@ -57,6 +58,13 @@ extern "sysv64" fn kernel_main(boot_info: *const BootInfo) -> ! {
     let usable = usable_bytes(regions).expect("the loader must provide a sane memory map");
     println!("memory: {} MiB usable in {} regions", usable >> 20, regions.len());
     println!("kernel: {} KiB at physical {:#x}", info.kernel_image.len >> 10, info.kernel_image.addr);
+    let processor = processor::identify();
+    println!("{processor}");
+    // SAFETY: `catch_exceptions` has installed the handler.
+    match unsafe { machine_check::enable(|error| println!("hardware error before starting: {error}")) } {
+        Some(banks) => println!("hardware errors: reported, from {banks} banks"),
+        None => println!("hardware errors: this CPU does not report them"),
+    }
 
     let cmdline = core::str::from_utf8(cmdline).expect("the command line must be UTF-8");
     println!("command line: {:?}", cmdline.trim());
@@ -73,7 +81,7 @@ extern "sysv64" fn kernel_main(boot_info: *const BootInfo) -> ! {
     );
     // SAFETY: this only happens once, and `usable_bytes` has checked the map. From here on,
     // the kernel uses free memory only through this allocator.
-    unsafe { memory::take_over(info, regions) };
+    unsafe { memory::take_over(info, regions, &processor) };
     #[cfg(feature = "qemu")]
     selftest::run(cmdline, info);
 

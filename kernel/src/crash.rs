@@ -6,6 +6,7 @@ use core::sync::atomic::{AtomicBool, Ordering};
 
 use alisio_abi::qemu::EXIT_FAILURE;
 use alisio_arch::exceptions::{Frame, Handler, Idt};
+use alisio_arch::machine_check;
 use alisio_arch::segments::CpuTables;
 use alisio_arch::{cpu, qemu};
 use alisio_kcore::exception::Exception;
@@ -35,7 +36,16 @@ impl Handler for Report {
     fn handle(frame: &Frame, fault_address: u64) -> ! {
         let &Frame { vector, error_code, .. } = frame;
         let cause = Exception { vector, error_code, fault_address, stack_guard: stack::guard_page() };
-        stop(format_args!("{cause}\n{frame}"))
+        stop(format_args!("{cause}\n{HardwareErrors}{frame}"))
+    }
+}
+
+/// What the hardware itself has found wrong: it may explain other failures too.
+struct HardwareErrors;
+
+impl fmt::Display for HardwareErrors {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        machine_check::errors().try_for_each(|error| writeln!(f, "hardware error: {error}"))
     }
 }
 
