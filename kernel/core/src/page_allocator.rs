@@ -89,7 +89,8 @@ impl<'a> PageAllocator<'a> {
                     }
                 }
                 MemoryKind::BOOT_DATA | MemoryKind::ACPI_TABLES => {
-                    for (word, mask) in masks(page(region.start), region.pages as usize) {
+                    let (start, end) = (page(usable_start(region)), page(region.end()));
+                    for (word, mask) in masks(start, end.saturating_sub(start)) {
                         new.allocated[word] |= mask;
                     }
                 }
@@ -560,6 +561,19 @@ mod tests {
         assert_eq!(pages.free_pages(), before + 256);
         assert_eq!(pages.free(0x90_0000, 8), Err(NotAllocated));
         assert_eq!(pages.free(0xa0_0000, 8), Err(NotAllocated));
+    }
+
+    #[test]
+    fn the_first_megabyte_stays_out_even_if_the_loader_used_it() {
+        let map = [MemoryRegion::new(0x9_0000, 128, B), MemoryRegion::new(0x20_0000, 64, U)];
+        let layout = Layout::new(&map).unwrap();
+        let mut storage = vec![0; layout.words()];
+        let mut pages = PageAllocator::new(&map, &layout, &mut storage);
+        let before = pages.free_pages();
+        assert_eq!(pages.free(0xf_f000, 0), Err(NotAllocated));
+        assert_eq!(pages.free_pages(), before);
+        pages.free(0x10_0000, 0).unwrap();
+        assert_eq!(pages.free_pages(), before + 1);
     }
 
     #[test]
