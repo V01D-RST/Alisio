@@ -1,0 +1,33 @@
+[workspace]
+resolver = "3"
+members = ["abi", "boot", "kernel", "kernel/arch/x86_64", "kernel/core", "libs/elf", "xtask"]
+# The kernel and the loader only build for their own targets; use `cargo xtask`.
+default-members = ["xtask"]
+
+[workspace.package]
+version = "0.0.1"
+edition = "2024"
+publish = false
+
+# Rule from docs/SPEC.md: no external crates here. Path dependencies only.
+[workspace.dependencies]
+alisio-abi = { path = "abi" }
+alisio-arch = { path = "kernel/arch/x86_64" }
+alisio-elf = { path = "libs/elf" }
+alisio-kcore = { path = "kernel/core" }
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+missing_debug_implementations = "allow"
+
+[workspace.lints.clippy]
+undocumented_unsafe_blocks = "deny"
+multiple_unsafe_ops_per_block = "allow"
+
+[profile.dev]
+panic = "abort"
+
+[profile.release]
+panic = "abort"
+# A wrapped integer in a kernel is a security bug; pay for the checks until measured.
+overflow-checks = true

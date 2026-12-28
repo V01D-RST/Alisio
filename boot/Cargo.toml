@@ -1,0 +1,17 @@
+[package]
+name = "alisio-boot"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+alisio-abi.workspace = true
+alisio-elf.workspace = true
+
+[[bin]]
+name = "bootx64"
+path = "src/main.rs"
+test = false

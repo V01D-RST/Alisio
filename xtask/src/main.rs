@@ -1,0 +1,33 @@
+//! Builds, runs and tests Alisio: `cargo xtask <command>`. Standard library only.
+
+mod build;
+mod image;
+mod qemu;
+mod scenarios;
+
+use std::process::ExitCode;
+
+const USAGE: &str = "\
+Usage: cargo xtask <command>
+  test    unit tests, then build and boot every QEMU scenario (the one command to rule them all)
+  run     boot once in QEMU and show the serial output
+  check   formatting and lints, then everything in `test`; what CI runs
+  image   build the disk image only (target/alisio/alisio.img)";
+
+fn main() -> ExitCode {
+    let command = std::env::args().nth(1).unwrap_or_default();
+    let result = match command.as_str() {
+        "test" => build::unit_tests().and_then(|()| scenarios::run_all()),
+        "check" => build::lints().and_then(|()| build::unit_tests()).and_then(|()| scenarios::run_all()),
+        "run" => scenarios::run_interactive(),
+        "image" => scenarios::write_release_image(),
+        _ => Err(USAGE.into()),
+    };
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(message) => {
+            eprintln!("{message}");
+            ExitCode::FAILURE
+        }
+    }
+}

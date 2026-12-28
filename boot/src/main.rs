@@ -1,0 +1,192 @@
+//! Alisio UEFI loader: `\EFI\BOOT\BOOTX64.EFI`.
+//!
+//! Reads the kernel from its own partition, maps it and all RAM, ends boot services
+//! and jumps. It never writes to disk or to firmware variables.
+#![no_std]
+#![no_main]
+
+mod cpu;
+mod firmware;
+mod uefi;
+
+use core::convert::Infallible;
+use core::fmt::{self, Write};
+
+use alisio_abi::boot::{BootInfo, DIRECT_MAP_BASE, MemoryRegion, PAGE_SIZE, PhysSlice};
+use alisio_boot::image::{self, ImageError, Span};
+use alisio_boot::memory_map::{kind_after_boot, normalize, ram_ranges};
+use alisio_boot::paging::{Access, FrameSource, MapError, PageTables};
+use alisio_elf::{Elf, ElfError};
+
+use firmware::{Firmware, MemoryMap, Pages};
+use uefi::{Handle, Status, SystemTable};
+
+const KERNEL_PATH: &str = "\\ALISIO\\KERNEL.ELF";
+const CMDLINE_PATH: &str = "\\ALISIO\\CMDLINE.TXT";
+
+enum LoadError {
+    Firmware(&'static str, Status),
+    Unsupported(&'static str),
+    KernelMissing,
+    KernelCorrupt(ElfError),
+    KernelRefused(ImageError),
+    Mapping(MapError),
+}
+
+impl fmt::Display for LoadError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Firmware(what, status) => write!(f, "cannot {what}: {status}"),
+            Self::Unsupported(why) => write!(f, "this computer is not supported: {why}"),
+            Self::KernelMissing => write!(f, "{KERNEL_PATH} is missing"),
+            Self::KernelCorrupt(e) => write!(f, "{KERNEL_PATH} is not a valid kernel: {e:?}"),
+            Self::KernelRefused(e) => write!(f, "{KERNEL_PATH} is not safe to load: {e:?}"),
+            Self::Mapping(e) => write!(f, "cannot build page tables: {e:?}"),
+        }
+    }
+}
+
+impl From<MapError> for LoadError {
+    fn from(e: MapError) -> Self {
+        Self::Mapping(e)
+    }
+}
+
+/// Turns a firmware status into an error that says what the loader was doing.
+fn doing(what: &'static str) -> impl FnOnce(Status) -> LoadError {
+    move |status| LoadError::Firmware(what, status)
+}
+
+#[unsafe(no_mangle)]
+extern "efiapi" fn efi_main(image: Handle, system_table: *const SystemTable) -> Status {
+    // SAFETY: these are the entry point arguments. `load` only returns while boot services
+    // are still running, so every use below is within their lifetime.
+    let Some(mut firmware) = (unsafe { Firmware::new(image, system_table) }) else {
+        return Status::LOAD_ERROR;
+    };
+    let _ = writeln!(firmware, "Alisio loader {}", env!("CARGO_PKG_VERSION"));
+    let Err(error) = load(firmware);
+    let _ = writeln!(firmware, "ALISIO CANNOT START: {error}\nNothing on this computer was changed.");
+    firmware.pause(30);
+    Status::LOAD_ERROR
+}
+
+/// Only returns on failure, and only before boot services have ended.
+fn load(mut firmware: Firmware) -> Result<Infallible, LoadError> {
+    cpu::check().map_err(LoadError::Unsupported)?;
+
+    let file =
+        firmware.read_file(KERNEL_PATH).map_err(doing("read the kernel"))?.ok_or(LoadError::KernelMissing)?;
+    let elf = Elf::parse(file.bytes()).map_err(LoadError::KernelCorrupt)?;
+    let span = image::check(&elf).map_err(LoadError::KernelRefused)?;
+    let mut tables = PageTables::new(FirmwareFrames(firmware))?;
+    let kernel = place_kernel(firmware, &elf, span, &mut tables)?;
+    let entry = elf.entry();
+    firmware.free(file);
+
+    let cmdline = firmware.read_file(CMDLINE_PATH).map_err(doing("read the command line"))?;
+    let cmdline = cmdline.as_ref().map_or(PhysSlice { addr: 0, len: 0 }, |c| {
+        let bytes = c.bytes();
+        PhysSlice { addr: bytes.as_ptr() as u64, len: bytes.len() as u64 }
+    });
+
+    // Allocated before the final memory map is taken, so that they appear in it.
+    let raw_size = firmware.memory_map_size().map_err(doing("size the memory map"))?;
+    let allocate = |bytes: usize| {
+        firmware.allocate(bytes.div_ceil(PAGE_SIZE as usize)).map_err(doing("allocate memory"))
+    };
+    let raw_map = allocate(raw_size)?;
+    let regions = allocate(raw_size)?; // our entries are smaller than the firmware's
+    let info = allocate(size_of::<BootInfo>())?;
+
+    let map = firmware.memory_map(raw_map).map_err(doing("read the memory map"))?;
+    for (start, end) in ram_ranges(convert(&map, raw_map, regions)) {
+        let access = Access { writable: true, executable: false };
+        tables.map(DIRECT_MAP_BASE + start, start, end - start, access)?;
+    }
+    // `enter_kernel` keeps running for a few instructions after switching tables.
+    let switch_page = cpu::enter_kernel as *const () as u64 / PAGE_SIZE * PAGE_SIZE;
+    tables.map(switch_page, switch_page, 2 * PAGE_SIZE, Access { writable: false, executable: true })?;
+
+    let _ = writeln!(firmware, "Starting the kernel");
+    let mut map = firmware.memory_map(raw_map).map_err(doing("read the memory map"))?;
+    // SAFETY: `firmware` is not used after success. The first attempt may legitimately
+    // fail if an event changed the map; then only the memory map is read again (7.4.6).
+    unsafe {
+        if firmware.exit(map.key).is_err() {
+            match firmware.memory_map(raw_map) {
+                Ok(again) if firmware.exit(again.key).is_ok() => map = again,
+                // Too late to print or to return to the firmware.
+                _ => cpu::halt_forever(),
+            }
+        }
+    }
+
+    // From here on there is no firmware.
+    let count = convert(&map, raw_map, regions).len() as u64;
+    let boot_info = BootInfo::new(PhysSlice { addr: regions.address, len: count }, cmdline, kernel);
+    // SAFETY: `info` is our own page, large and aligned enough. The tables map the kernel,
+    // all RAM and the switch page, and `entry` was checked to be in executable code.
+    unsafe {
+        info.as_ptr::<BootInfo>().write(boot_info);
+        cpu::enable_page_protection();
+        cpu::enter_kernel(tables.root(), DIRECT_MAP_BASE + info.address, entry)
+    }
+}
+
+/// Copies the kernel into fresh memory and maps each segment with its own permissions.
+/// Pages between segments stay unmapped: the kernel relies on that for its guard page.
+fn place_kernel(
+    firmware: Firmware,
+    elf: &Elf,
+    span: Span,
+    tables: &mut PageTables<FirmwareFrames>,
+) -> Result<PhysSlice, LoadError> {
+    let size = span.end - span.start;
+    let memory =
+        firmware.allocate((size / PAGE_SIZE) as usize).map_err(doing("allocate memory for the kernel"))?;
+    for segment in elf.segments().filter(|s| s.mem_size > 0) {
+        let offset = segment.vaddr - span.start;
+        // SAFETY: `image::check` proved that every segment lies inside `span`, and the
+        // parser that `data` is no longer than the segment. The memory is already zeroed.
+        unsafe {
+            let target = memory.as_ptr::<u8>().add(offset as usize);
+            core::ptr::copy_nonoverlapping(segment.data.as_ptr(), target, segment.data.len());
+        }
+        let access = Access { writable: segment.writable, executable: segment.executable };
+        let mapped = segment.mem_size.next_multiple_of(PAGE_SIZE);
+        tables.map(segment.vaddr, memory.address + offset, mapped, access)?;
+    }
+    Ok(PhysSlice { addr: memory.address, len: size })
+}
+
+/// Rewrites the firmware's map in the kernel's format, into `out`.
+fn convert(map: &MemoryMap, raw: Pages, out: Pages) -> &'static [MemoryRegion] {
+    let capacity = out.size() / size_of::<MemoryRegion>();
+    // SAFETY: `out` is a zeroed allocation that is never freed, aligned to a page, and all
+    // bit patterns are valid regions. Callers drop the previous result before calling again.
+    let regions = unsafe { core::slice::from_raw_parts_mut(out.as_ptr::<MemoryRegion>(), capacity) };
+    let mut count = 0;
+    for (slot, d) in regions.iter_mut().zip(map.descriptors(raw)) {
+        *slot = MemoryRegion::new(d.physical_start, d.pages, kind_after_boot(d.kind, d.attributes));
+        count += 1;
+    }
+    let kept = normalize(&mut regions[..count]);
+    &regions[..kept]
+}
+
+struct FirmwareFrames<'a>(Firmware<'a>);
+
+// SAFETY: `allocate` returns fresh, zeroed, page-aligned and identity-mapped memory.
+unsafe impl FrameSource for FirmwareFrames<'_> {
+    fn zeroed_frame(&mut self) -> Option<u64> {
+        self.0.allocate(1).ok().map(|pages| pages.address)
+    }
+}
+
+/// A panic here is a loader bug. It may happen after boot services have ended, so the
+/// console cannot be trusted; stopping is the only safe reaction.
+#[panic_handler]
+fn panic(_: &core::panic::PanicInfo) -> ! {
+    cpu::halt_forever()
+}

@@ -1,0 +1,6 @@
+//! Hardware-independent kernel logic, unit-tested on the development machine.
+#![no_std]
+#![forbid(unsafe_code)]
+
+pub mod cmdline;
+pub mod memory;
