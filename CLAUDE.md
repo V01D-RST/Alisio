@@ -38,5 +38,7 @@ pwsh -NoProfile -File tools/hwinfo/tests/Test-HardwareInventory.ps1
 - `abi/src/boot.rs`: contrato entre cargador y kernel. Al cambiarlo, subir `VERSION`.
 - `boot/`: lógica probada en `lib.rs`; lo que toca el firmware, en `main.rs`, `firmware.rs` y `uefi.rs`.
 - `kernel/core/`: lógica sin hardware, con pruebas. `kernel/arch/x86_64/`: instrucciones y puertos.
+- `kernel/core/src/font.txt`: la fuente del kernel, dibujada a mano. `xtask` la usa para leer las capturas de pantalla, que
+  quedan en `target/alisio/*.ppm`.
 - `xtask/src/scenarios.rs`: qué debe pasar en cada arranque. Un fallo corregido añade aquí su escenario.
 - El código solo para pruebas va tras la opción `qemu` del kernel y no llega a la imagen publicada.

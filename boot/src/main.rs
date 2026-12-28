@@ -12,9 +12,11 @@ mod uefi;
 use core::convert::Infallible;
 use core::fmt::{self, Write};
 
-use alisio_abi::boot::{BootInfo, DIRECT_MAP_BASE, MemoryRegion, PAGE_SIZE, PhysSlice};
+use alisio_abi::boot::{
+    BootInfo, DIRECT_MAP_BASE, FRAMEBUFFER_BASE, Framebuffer, MemoryRegion, PAGE_SIZE, PhysSlice,
+};
 use alisio_boot::image::{self, ImageError, Span};
-use alisio_boot::memory_map::{kind_after_boot, normalize, ram_ranges};
+use alisio_boot::memory_map::{kind_after_boot, normalize, overlaps_ram, ram_ranges};
 use alisio_boot::paging::{Access, FrameSource, MapError, PageTables};
 use alisio_elf::{Elf, ElfError};
 
@@ -100,13 +102,27 @@ fn load(mut firmware: Firmware) -> Result<Infallible, LoadError> {
     let info = allocate(size_of::<BootInfo>())?;
 
     let map = firmware.memory_map(raw_map).map_err(doing("read the memory map"))?;
-    for (start, end) in ram_ranges(convert(&map, raw_map, regions)) {
-        let access = Access { writable: true, executable: false };
-        tables.map(DIRECT_MAP_BASE + start, start, end - start, access)?;
+    let known = convert(&map, raw_map, regions);
+    let data = Access { writable: true, executable: false, write_combining: false };
+    for (start, end) in ram_ranges(known) {
+        tables.map(DIRECT_MAP_BASE + start, start, end - start, data)?;
     }
+    let screen = match firmware.screen() {
+        // The same memory must never be mapped both cacheable and write-combining.
+        Some(s) if !overlaps_ram(known, s.addr, s.addr + s.size_in_bytes()) => {
+            let size = s.size_in_bytes().next_multiple_of(PAGE_SIZE);
+            tables.map(FRAMEBUFFER_BASE, s.addr, size, Access { write_combining: true, ..data })?;
+            s
+        }
+        _ => {
+            let _ = writeln!(firmware, "There is no screen the kernel can use");
+            Framebuffer::NONE
+        }
+    };
     // `enter_kernel` keeps running for a few instructions after switching tables.
     let switch_page = cpu::enter_kernel as *const () as u64 / PAGE_SIZE * PAGE_SIZE;
-    tables.map(switch_page, switch_page, 2 * PAGE_SIZE, Access { writable: false, executable: true })?;
+    let code = Access { writable: false, executable: true, write_combining: false };
+    tables.map(switch_page, switch_page, 2 * PAGE_SIZE, code)?;
 
     let _ = writeln!(firmware, "Starting the kernel");
     let mut map = firmware.memory_map(raw_map).map_err(doing("read the memory map"))?;
@@ -124,12 +140,13 @@ fn load(mut firmware: Firmware) -> Result<Infallible, LoadError> {
 
     // From here on there is no firmware.
     let count = convert(&map, raw_map, regions).len() as u64;
-    let boot_info = BootInfo::new(PhysSlice { addr: regions.address, len: count }, cmdline, kernel);
+    let boot_info = BootInfo::new(PhysSlice { addr: regions.address, len: count }, cmdline, kernel, screen);
     // SAFETY: `info` is our own page, large and aligned enough. The tables map the kernel,
     // all RAM and the switch page, and `entry` was checked to be in executable code.
     unsafe {
         info.as_ptr::<BootInfo>().write(boot_info);
         cpu::enable_page_protection();
+        cpu::enable_write_combining();
         cpu::enter_kernel(tables.root(), DIRECT_MAP_BASE + info.address, entry)
     }
 }
@@ -153,7 +170,8 @@ fn place_kernel(
             let target = memory.as_ptr::<u8>().add(offset as usize);
             core::ptr::copy_nonoverlapping(segment.data.as_ptr(), target, segment.data.len());
         }
-        let access = Access { writable: segment.writable, executable: segment.executable };
+        let access =
+            Access { writable: segment.writable, executable: segment.executable, write_combining: false };
         let mapped = segment.mem_size.next_multiple_of(PAGE_SIZE);
         tables.map(segment.vaddr, memory.address + offset, mapped, access)?;
     }

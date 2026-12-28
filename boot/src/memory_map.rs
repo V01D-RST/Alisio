@@ -50,6 +50,11 @@ pub fn ram_ranges(regions: &[MemoryRegion]) -> impl Iterator<Item = (u64, u64)> 
     })
 }
 
+/// Whether any RAM lies in `[start, end)`.
+pub fn overlaps_ram(regions: &[MemoryRegion], start: u64, end: u64) -> bool {
+    ram_ranges(regions).any(|(first, last)| first < end && start < last)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -98,5 +103,9 @@ mod tests {
         ];
         let ranges: Vec<_> = ram_ranges(&map).collect();
         assert_eq!(ranges, [(0, 0x5000), (0x6000, 0x7000), (0x9000, 0xa000)]);
+        assert!(!overlaps_ram(&map, 0x5000, 0x6000) && !overlaps_ram(&map, 0x7000, 0x9000));
+        assert!(!overlaps_ram(&map, 0xa000, 0xb000));
+        assert!(overlaps_ram(&map, 0x5000, 0x6001) && overlaps_ram(&map, 0x4fff, 0x6000));
+        assert!(overlaps_ram(&map, 0, u64::MAX));
     }
 }

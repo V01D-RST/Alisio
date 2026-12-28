@@ -4,6 +4,7 @@ mod build;
 mod image;
 mod qemu;
 mod scenarios;
+mod screen;
 
 use std::process::ExitCode;
 

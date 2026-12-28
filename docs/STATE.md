@@ -4,8 +4,9 @@ Fase actual: **1, kernel**. La fase 0 está cerrada y fusionada.
 
 | Tarea | Estado |
 |---|---|
-| 1. Excepciones de CPU | Hecha, a falta de fusionar |
-| 2 a 17 | Sin empezar, ver [la lista](fase-1-tareas.md) |
+| 1. Excepciones de CPU | Hecha |
+| 2. Texto en pantalla | Hecha, a falta de fusionar |
+| 3 a 17 | Sin empezar, ver [la lista](fase-1-tareas.md) |
 
 ## Funciona
 
@@ -14,8 +15,10 @@ Todo en QEMU y **sin probar en hardware real**.
 - `cargo xtask test` compila, crea la imagen y la arranca desde un USB emulado. Sale con error si algo falla.
 - **Cargador UEFI:** lee el kernel, comprueba que es válido, lo mapea con los permisos de cada sección, mapea la RAM y
   cede el control. Explica en pantalla por qué no puede arrancar.
-- **Kernel:** valida lo que recibe, informa por el puerto serie y termina con código de éxito. Un `panic` termina con código
-  de error.
+- **Kernel:** valida lo que recibe, informa por el puerto serie y en pantalla, y termina con código de éxito. Un `panic`
+  termina con código de error.
+- **Pantalla:** texto con fuente propia, en la resolución que deja el firmware, sin cambiar de modo. Los fallos salen en un
+  panel rojo. Las pruebas leen el texto de una captura de QEMU, a 1280x800 y a 1920x1080, sin puerto serie.
 - **Informe de fallos:** cualquier excepción de CPU termina con la causa, la dirección y los registros, en vez de reiniciar.
   Funciona también con la pila agotada o inservible, porque los fallos más graves usan pilas de emergencia propias.
 - **Protección de memoria comprobada:** no se puede escribir en código ni en constantes, ni ejecutar datos, ni usar la
@@ -30,15 +33,18 @@ Todo en QEMU y **sin probar en hardware real**.
 - El aviso de error de hardware (*machine check*) tiene su informe, probado con una interrupción simulada. El kernel aún
   no comprueba que el firmware lo haya activado en la CPU; sin activar, un error así reiniciaría el equipo (tarea 7).
 - Las tres pilas de emergencia comparten una sola página de guarda, hasta que el kernel gestione su memoria (tarea 5).
-- **En un portátil no se vería nada del kernel**, solo los mensajes del cargador: aún no escribe en pantalla (tarea 2). La
-  imagen de `cargo xtask image` no está pensada para grabarse todavía.
+- La fuente solo tiene caracteres ASCII: el resto sale como un recuadro. Los mensajes del kernel están en inglés.
+- Las pantallas con un formato de color poco habitual, o a las que el firmware no da acceso directo, no se usan. El cargador
+  lo avisa.
+- El modo de escritura rápida en pantalla (*write-combining*) no se nota en QEMU: su efecto solo se verá en los portátiles.
+- La imagen de `cargo xtask image` ya muestra el registro en pantalla, pero la primera prueba en el HP es la tarea 17.
 - Solo se usa un núcleo y no hay asignador de memoria.
 - No hay sustitutos temporales (`STUB`).
 
 ## Siguiente paso
 
-1. Que el usuario revise y fusione la pull request de la tarea 1.
-2. Tarea 2: texto en pantalla y pantalla de error.
+1. Que el usuario revise y fusione la pull request de la tarea 2.
+2. Tarea 3: guardar el registro de fallos en el USB.
 
 ## Pendiente del usuario
 

@@ -1,13 +1,16 @@
 //! Runs one virtual machine with a time limit and reports how it ended.
 
 use std::fs::OpenOptions;
-use std::io::Read;
+use std::io::{Read, Write};
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc::{RecvTimeoutError, channel};
 use std::time::{Duration, Instant};
 
 use alisio_abi::qemu::{EXIT_FAILURE, EXIT_PORT, EXIT_SUCCESS, process_status};
+
+use crate::screen;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum End {
@@ -86,6 +89,82 @@ pub fn supervise(mut command: Command, stop_at: Option<&str>, limit: Duration, e
     (end, String::from_utf8_lossy(&output).into_owned())
 }
 
+/// Runs a [`machine`] that only has its screen to talk to us, until every text in
+/// `expected` is visible at once. Leaves the last picture in `picture`.
+pub fn watch_screen(
+    mut machine: Command,
+    picture: &Path,
+    expected: &[&str],
+    limit: Duration,
+) -> (End, String) {
+    let deadline = Instant::now() + limit;
+    // Not next to the picture: socket paths are limited to about 100 bytes.
+    let name = format!("alisio-{}-{:?}.sock", std::process::id(), std::thread::current().id());
+    let socket = std::env::temp_dir().join(name.replace(['(', ')'], ""));
+    let _ = std::fs::remove_file(&socket); // left by a run that was killed
+    machine
+        .args(["-serial", "none", "-monitor"])
+        .arg(format!("unix:{},server=on,wait=off", socket.display()));
+    let mut child = match machine.stdin(Stdio::null()).spawn() {
+        Ok(child) => child,
+        Err(e) => return (End::Broken(format!("{:?}: {e}", machine.get_program())), String::new()),
+    };
+    let mut monitor = None;
+    let mut text = String::new();
+    let end = loop {
+        if let Ok(Some(status)) = child.try_wait() {
+            break End::from_status(status.code());
+        }
+        if Instant::now() >= deadline {
+            break End::TimedOut;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+        if monitor.is_none() {
+            monitor = Monitor::connect(&socket);
+        }
+        let taken =
+            monitor.as_mut().is_some_and(|m| m.run(&format!("screendump {}", picture.display())).is_ok());
+        if let Some(seen) = std::fs::read(picture).ok().filter(|_| taken).and_then(|p| screen::read(&p)) {
+            text = seen;
+            if expected.iter().all(|e| text.contains(e)) {
+                break End::TextSeen;
+            }
+        }
+    };
+    let _ = child.kill(); // harmless if it already ended
+    let _ = child.wait();
+    let _ = std::fs::remove_file(&socket);
+    (end, text)
+}
+
+/// QEMU's command prompt.
+struct Monitor(UnixStream);
+
+impl Monitor {
+    fn connect(socket: &Path) -> Option<Self> {
+        let stream = UnixStream::connect(socket).ok()?;
+        stream.set_read_timeout(Some(Duration::from_secs(5))).ok()?;
+        let mut monitor = Self(stream);
+        monitor.wait_for_prompt().ok()?;
+        Some(monitor)
+    }
+
+    fn run(&mut self, command: &str) -> std::io::Result<()> {
+        writeln!(self.0, "{command}")?;
+        self.wait_for_prompt()
+    }
+
+    fn wait_for_prompt(&mut self) -> std::io::Result<()> {
+        let mut byte = [0];
+        let mut seen = Vec::new();
+        while !seen.ends_with(b"(qemu) ") {
+            self.0.read_exact(&mut byte)?;
+            seen.push(byte[0]);
+        }
+        Ok(())
+    }
+}
+
 /// UEFI firmware for QEMU, as packaged by common distributions.
 fn firmware() -> Result<(PathBuf, PathBuf), String> {
     let known = [
@@ -105,24 +184,46 @@ pub fn accelerator() -> &'static str {
     if usable { "kvm" } else { "tcg" }
 }
 
-/// A PC that boots `image` from a USB stick, like the target laptops will.
+#[derive(Clone, Copy)]
+pub enum Display {
+    None,
+    /// Whatever the firmware prefers.
+    Default,
+    /// 1920x1080, like the laptops.
+    FullHd,
+}
+
+/// A PC that boots `image` from a USB stick, like the target laptops will. Use it with
+/// [`with_serial`] and [`supervise`], or with [`watch_screen`].
 /// `variables` is a private scratch copy of the firmware's variable store.
-pub fn machine(image: &Path, variables: &Path, memory_mib: u32) -> Result<Command, String> {
+pub fn machine(image: &Path, variables: &Path, memory_mib: u32, display: Display) -> Result<Command, String> {
     let (code, blank_variables) = firmware()?;
     std::fs::copy(blank_variables, variables).map_err(|e| format!("{}: {e}", variables.display()))?;
     let mut qemu = Command::new("qemu-system-x86_64");
     qemu.args(["-machine", "q35", "-cpu", "max", "-smp", "4", "-accel", accelerator()])
         .args(["-m", &memory_mib.to_string()])
-        .args(["-display", "none", "-monitor", "none", "-serial", "stdio", "-nic", "none", "-no-reboot"])
+        .args(["-display", "none", "-nic", "none", "-no-reboot", "-vga", "none"])
         .arg("-drive")
         .arg(format!("if=pflash,format=raw,readonly=on,file={}", code.display()))
         .arg("-drive")
         .arg(format!("if=pflash,format=raw,file={}", variables.display()))
         .arg("-drive")
         .arg(format!("if=none,id=stick,format=raw,file={}", image.display()))
-        .args(["-device", "qemu-xhci", "-device", "usb-storage,drive=stick,removable=on,bootindex=0"])
-        .args(["-device", &format!("isa-debug-exit,iobase={EXIT_PORT:#x},iosize=4")]);
+        .args(["-device", "qemu-xhci", "-device", "usb-storage,drive=stick,removable=on,bootindex=0"]);
+    match display {
+        Display::None => &mut qemu,
+        Display::Default => qemu.args(["-device", "VGA"]),
+        Display::FullHd => qemu.args(["-device", "VGA,edid=on,xres=1920,yres=1080"]),
+    };
     Ok(qemu)
+}
+
+/// Adds a serial port on standard output, and the device that lets the kernel give a verdict.
+pub fn with_serial(mut machine: Command) -> Command {
+    machine
+        .args(["-monitor", "none", "-serial", "stdio"])
+        .args(["-device", &format!("isa-debug-exit,iobase={EXIT_PORT:#x},iosize=4")]);
+    machine
 }
 
 #[cfg(test)]

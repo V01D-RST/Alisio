@@ -6,18 +6,22 @@ use std::time::{Duration, Instant};
 
 use crate::build::{self, Artifacts};
 use crate::image;
-use crate::qemu::{self, End};
+use crate::qemu::{self, Display, End};
 
 /// Generous: software emulation on a busy CI machine is slow.
-const TIME_LIMIT: Duration = Duration::from_secs(90);
+const TIME_LIMIT: Duration = Duration::from_secs(60);
 
 struct Scenario {
     name: &'static str,
     cmdline: &'static str,
     memory_mib: u32,
+    display: Display,
+    /// Watch the screen, on a machine without serial port, instead of the serial port.
+    on_screen: bool,
     kernel: Kernel,
     end: End,
-    /// Must appear in the output. With [`End::TextSeen`] the first one stops the machine.
+    /// Must appear in the output. With [`End::TextSeen`] the first one stops the machine;
+    /// on screen, all of them at once do.
     output: &'static [&'static str],
 }
 
@@ -35,6 +39,8 @@ const BOOT: Scenario = Scenario {
     name: "boots and reports success",
     cmdline: "",
     memory_mib: 512,
+    display: Display::Default,
+    on_screen: false,
     kernel: Kernel::Intact,
     end: End::Success,
     output: &["Alisio loader", "Alisio kernel", "MiB usable", "boot complete"],
@@ -60,6 +66,43 @@ const SCENARIOS: &[Scenario] = &[
         kernel: Kernel::Release,
         end: End::TextSeen,
         output: &["boot complete", "Alisio kernel"],
+        ..BOOT
+    },
+    Scenario {
+        name: "the log can be read on screen",
+        kernel: Kernel::Release,
+        on_screen: true,
+        end: End::TextSeen,
+        output: &["Alisio kernel", "MiB usable", "boot complete"],
+        ..BOOT
+    },
+    Scenario {
+        name: "a crash can be read on a laptop screen",
+        cmdline: "test=stack-overflow",
+        display: Display::FullHd,
+        on_screen: true,
+        end: End::TextSeen,
+        output: &[
+            "Alisio kernel",
+            "screen: 1920x1080",
+            "KERNEL PANIC: kernel stack overflow at 0xffffffff8",
+            "vector 8",
+            "Take a photo of this screen",
+        ],
+        ..BOOT
+    },
+    Scenario {
+        name: "a crash while writing on screen is still shown",
+        cmdline: "test=busy-screen",
+        on_screen: true,
+        end: End::TextSeen,
+        output: &["KERNEL PANIC", "while the screen was in use", "Take a photo of this screen"],
+        ..BOOT
+    },
+    Scenario {
+        name: "boots without a screen",
+        display: Display::None,
+        output: &["There is no screen the kernel can use", "Alisio kernel", "boot complete"],
         ..BOOT
     },
     crash(
@@ -166,9 +209,13 @@ fn run(scenario: &Scenario, artifacts: &Artifacts, release: &Artifacts) -> Resul
         Kernel::Missing => None,
     };
     write_image(&disk, &artifacts.loader, kernel, scenario.cmdline)?;
-    let machine = qemu::machine(&disk, &variables, scenario.memory_mib)?;
-    let stop_at = if scenario.end == End::TextSeen { scenario.output.first().copied() } else { None };
-    let (end, output) = qemu::supervise(machine, stop_at, TIME_LIMIT, false);
+    let machine = qemu::machine(&disk, &variables, scenario.memory_mib, scenario.display)?;
+    let (end, output) = if scenario.on_screen {
+        qemu::watch_screen(machine, &dir.join(format!("{id}.ppm")), scenario.output, TIME_LIMIT)
+    } else {
+        let stop_at = if scenario.end == End::TextSeen { scenario.output.first().copied() } else { None };
+        qemu::supervise(qemu::with_serial(machine), stop_at, TIME_LIMIT, false)
+    };
     let _ = std::fs::remove_file(&disk);
     let _ = std::fs::remove_file(&variables);
 
@@ -208,8 +255,8 @@ pub fn run_interactive(cmdline: &str) -> Result<(), String> {
     let dir = build::output_dir()?;
     let disk = dir.join("run.img");
     write_image(&disk, &artifacts.loader, Some(&artifacts.kernel), cmdline)?;
-    let machine = qemu::machine(&disk, &dir.join("run.vars"), 2048)?;
-    let (end, _) = qemu::supervise(machine, None, TIME_LIMIT, true);
+    let machine = qemu::machine(&disk, &dir.join("run.vars"), 2048, Display::Default)?;
+    let (end, _) = qemu::supervise(qemu::with_serial(machine), None, TIME_LIMIT, true);
     println!("\n== machine ended: {end:?} ({})", qemu::accelerator());
     if end == End::Success { Ok(()) } else { Err("the kernel did not report success".into()) }
 }

@@ -12,10 +12,19 @@ const EFER_NO_EXECUTE_ENABLE: u32 = 1 << 11;
 const CR0_WRITE_PROTECT: u64 = 1 << 16;
 const CR4_LA57: u64 = 1 << 12;
 
+const CR4_GLOBAL_PAGES: u64 = 1 << 7;
+const EDX_PAGE_ATTRIBUTE_TABLE: u32 = 1 << 16;
+/// `IA32_PAT`, vol. 3A, 14.12.2.
+const PAGE_ATTRIBUTE_TABLE: u32 = 0x277;
+const WRITE_COMBINING: u32 = 1;
+
 /// Checks what our page tables rely on.
 pub fn check() -> Result<(), &'static str> {
     if __cpuid(0x8000_0000).eax < EXTENDED_FEATURES || __cpuid(EXTENDED_FEATURES).edx & EDX_NO_EXECUTE == 0 {
         return Err("the CPU cannot mark memory as not executable");
+    }
+    if __cpuid(1).edx & EDX_PAGE_ATTRIBUTE_TABLE == 0 {
+        return Err("the CPU has no page attribute table");
     }
     let cr4: u64;
     // SAFETY: UEFI applications run in ring 0; reading CR4 has no side effects.
@@ -38,6 +47,24 @@ pub unsafe fn enable_page_protection() {
             in("ecx") EFER, out("eax") _, out("edx") _, options(nomem, nostack));
         asm!("mov {t}, cr0", "or {t}, {wp}", "mov cr0, {t}", wp = const CR0_WRITE_PROTECT,
             t = out(reg) _, options(nomem, nostack));
+    }
+}
+
+/// Redefines entry 1 of the page attribute table, write-through until now, as
+/// write-combining, and disables global pages, which forgets the firmware's.
+///
+/// # Safety
+/// Boot services must have ended: the firmware may use that entry for its own devices.
+pub unsafe fn enable_write_combining() {
+    // SAFETY: ring 0, and `check` confirmed that the table exists. The steps are those of
+    // vol. 3A, 14.12.4: change the entry, flush the TLB (toggling CR4.PGE also flushes
+    // global entries, 5.10.4.1) and flush the caches.
+    unsafe {
+        asm!("rdmsr", "and eax, {keep}", "or eax, {entry_1}", "wrmsr",
+            keep = const !0xff00_u32, entry_1 = const WRITE_COMBINING << 8,
+            in("ecx") PAGE_ATTRIBUTE_TABLE, out("eax") _, out("edx") _, options(nostack));
+        asm!("mov {t}, cr4", "and {t}, {without_global}", "mov cr4, {t}", "mov {t}, cr3", "mov cr3, {t}",
+            "wbinvd", without_global = const !(CR4_GLOBAL_PAGES as i64), t = out(reg) _, options(nostack));
     }
 }
 

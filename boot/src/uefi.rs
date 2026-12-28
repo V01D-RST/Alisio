@@ -45,6 +45,10 @@ pub const SIMPLE_FILE_SYSTEM_PROTOCOL: Guid =
 pub const FILE_INFO: Guid =
     Guid(0x09576e92, 0x6d3f, 0x11d2, [0x8e, 0x39, 0x00, 0xa0, 0xc9, 0x69, 0x72, 0x3b]);
 
+/// 12.9.2
+pub const GRAPHICS_OUTPUT_PROTOCOL: Guid =
+    Guid(0x9042a9de, 0x23dc, 0x4a38, [0x96, 0xfb, 0x7a, 0xde, 0xd0, 0x80, 0x51, 0x6a]);
+
 /// 4.2.1
 #[repr(C)]
 struct TableHeader {
@@ -62,7 +66,7 @@ pub struct SystemTable {
     _firmware_vendor: *const u16,
     _firmware_revision: u32,
     _console_in: [usize; 2],
-    _console_out_handle: Handle,
+    pub console_out_handle: Handle,
     pub console_out: *mut TextOutput,
     _standard_error: [usize; 2],
     _runtime_services: *const c_void,
@@ -94,7 +98,15 @@ pub struct BootServices {
     _events: [usize; 6],
     _install_protocol: [usize; 3],
     pub handle_protocol: unsafe extern "efiapi" fn(Handle, *const Guid, *mut *mut c_void) -> Status,
-    _protocols_and_images: [usize; 9],
+    _reserved_and_notify: [usize; 2],
+    pub locate_handle: unsafe extern "efiapi" fn(
+        search_type: u32,
+        protocol: *const Guid,
+        search_key: *const c_void,
+        buffer_size: *mut usize,
+        buffer: *mut Handle,
+    ) -> Status,
+    _protocols_and_images: [usize; 6],
     pub exit_boot_services: unsafe extern "efiapi" fn(image: Handle, map_key: usize) -> Status,
     _monotonic_count: usize,
     pub stall: unsafe extern "efiapi" fn(microseconds: usize) -> Status,
@@ -107,6 +119,7 @@ const _: () = {
     assert!(offset_of!(BootServices, allocate_pages) == 24 + 8 * 2);
     assert!(offset_of!(BootServices, get_memory_map) == 24 + 8 * 4);
     assert!(offset_of!(BootServices, handle_protocol) == 24 + 8 * 16);
+    assert!(offset_of!(BootServices, locate_handle) == 24 + 8 * 19);
     assert!(offset_of!(BootServices, exit_boot_services) == 24 + 8 * 26);
     assert!(offset_of!(BootServices, stall) == 24 + 8 * 28);
 };
@@ -114,6 +127,9 @@ const _: () = {
 /// `AllocateAnyPages` and `EfiLoaderData` (7.2.1).
 pub const ALLOCATE_ANY_PAGES: u32 = 0;
 pub const LOADER_DATA: u32 = 2;
+
+/// `ByProtocol` (7.3.6).
+pub const SEARCH_BY_PROTOCOL: u32 = 2;
 
 /// 7.2.3. The firmware may use a larger stride than this structure.
 #[derive(Clone, Copy)]
@@ -131,6 +147,33 @@ pub struct MemoryDescriptor {
 pub struct TextOutput {
     _reset: usize,
     pub output_string: unsafe extern "efiapi" fn(*mut TextOutput, *const u16) -> Status,
+}
+
+/// 12.9.2, as are the next two.
+#[repr(C)]
+pub struct GraphicsOutput {
+    _functions: [usize; 3],
+    pub mode: *const GraphicsMode,
+}
+
+#[repr(C)]
+pub struct GraphicsMode {
+    _max_mode: u32,
+    _mode: u32,
+    pub info: *const GraphicsModeInformation,
+    _size_of_info: usize,
+    pub frame_buffer_base: u64,
+    pub frame_buffer_size: usize,
+}
+
+#[repr(C)]
+pub struct GraphicsModeInformation {
+    _version: u32,
+    pub horizontal_resolution: u32,
+    pub vertical_resolution: u32,
+    pub pixel_format: u32,
+    _pixel_information: [u32; 4],
+    pub pixels_per_scan_line: u32,
 }
 
 /// 9.1.1, up to the only field used.
