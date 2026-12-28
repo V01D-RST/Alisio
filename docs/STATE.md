@@ -7,8 +7,9 @@ Fase actual: **1, kernel**. La fase 0 está cerrada y fusionada.
 | 1. Excepciones de CPU | Hecha |
 | 2. Texto en pantalla | Hecha |
 | 3. Registro de fallos en el USB | Hecha |
-| 4. Asignador de páginas físicas | Hecha, a falta de fusionar |
-| 5 a 17 | Sin empezar, ver [la lista](fase-1-tareas.md) |
+| 4. Asignador de páginas físicas | Hecha |
+| 5. Memoria virtual del kernel | Hecha, a falta de fusionar |
+| 6 a 17 | Sin empezar, ver [la lista](fase-1-tareas.md) |
 
 ## Funciona
 
@@ -31,8 +32,11 @@ Todo en QEMU y **sin probar en hardware real**.
 - **Memoria física:** el kernel reparte bloques de 4 KiB a 2 MiB, los vuelve a unir al liberarlos y rechaza liberar algo que
   no esté repartido. Probado con mapas reales y aleatorios, y usando todas las páginas libres en QEMU. El primer MiB no se
   reparte nunca, porque hay firmware que escribe en él.
-- **Protección de memoria comprobada:** no se puede escribir en código ni en constantes, ni ejecutar datos, ni usar la
-  dirección cero; la pila tiene página de guarda.
+- **Memoria virtual:** el kernel arranca con las tablas del cargador, construye las suyas, cambia a ellas y libera las
+  anteriores. La mitad baja de las direcciones queda vacía, reservada para los programas. Usa páginas de 1 GiB si la CPU las
+  tiene.
+- **Protección de memoria comprobada**, con las tablas del kernel: no se puede escribir en código ni en constantes, tampoco
+  por el mapa directo de la RAM, ni ejecutar datos, ni usar la dirección cero. Cada pila tiene su página de guarda.
 - **Imagen:** GPT y FAT32 generados por `xtask`, aceptados por `sgdisk`, `fsck.fat` y `mtools`.
 - **Script de inventario:** 41 pruebas con datos simulados, y una ejecución real en Windows (máquina virtual, PowerShell
   5.1) en cada cambio. Batería, panel táctil y NVIDIA, solo con datos simulados.
@@ -42,7 +46,8 @@ Todo en QEMU y **sin probar en hardware real**.
 - Toda excepción detiene el sistema, también una NMI. Las interrupciones de dispositivos siguen apagadas (tarea 8).
 - El aviso de error de hardware (*machine check*) tiene su informe, probado con una interrupción simulada. El kernel aún
   no comprueba que el firmware lo haya activado en la CPU; sin activar, un error así reiniciaría el equipo (tarea 7).
-- Las tres pilas de emergencia comparten una sola página de guarda, hasta que el kernel gestione su memoria (tarea 5).
+- Si las tablas nuevas del kernel fueran erróneas, el equipo se reiniciaría sin informe: durante el cambio no hay forma de
+  avisar. En QEMU lo cubren los arranques de prueba.
 - La fuente solo tiene caracteres ASCII: el resto sale como un recuadro. Los mensajes del kernel están en inglés.
 - Las pantallas con un formato de color poco habitual, o a las que el firmware no da acceso directo, no se usan. El cargador
   lo avisa.
@@ -59,8 +64,8 @@ Todo en QEMU y **sin probar en hardware real**.
 
 ## Siguiente paso
 
-1. Que el usuario revise y fusione la pull request de la tarea 4.
-2. Tarea 5: memoria virtual del kernel.
+1. Que el usuario revise y fusione la pull request de la tarea 5.
+2. Tarea 6: montón del kernel.
 
 ## Pendiente del usuario
 
