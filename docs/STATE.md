@@ -7,7 +7,7 @@ Fase actual: **1, kernel**. La fase 0 está cerrada y fusionada.
 | 1. Excepciones de CPU | Hecha |
 | 2. Texto en pantalla | Hecha |
 | 3. Registro de fallos en el USB | Hecha |
-| 4. Asignador de páginas físicas | Hecha, a falta de fusionar |
+| 4. Asignador de páginas físicas | Hecha |
 | 5 a 17 | Sin empezar, ver [la lista](fase-1-tareas.md) |
 
 ## Funciona
@@ -59,11 +59,17 @@ Todo en QEMU y **sin probar en hardware real**.
 
 ## Siguiente paso
 
-1. Que el usuario revise y fusione la pull request de la tarea 4.
-2. Tarea 5: memoria virtual del kernel.
+Tarea 5: memoria virtual del kernel.
+
+## Propuesta visual
+
+Hay una [propuesta del escritorio final](https://claude.ai/artifact/LUyRaBmdZJwPnBKwyFk9da), privada del usuario. Es solo un
+diseño: **nada de la interfaz está programado** y no hay decisiones aprobadas. Los programas, estados y cifras que muestra son
+de ejemplo.
 
 ## Pendiente del usuario
 
+- Decir qué cambiaría de la propuesta visual y si sirve de base para el escritorio.
 - Ejecutar el [script de inventario](../tools/hwinfo/README.md) en el Lenovo y el MSI, cuando pueda. El del HP está en
   [`HARDWARE.md`](HARDWARE.md).
 
