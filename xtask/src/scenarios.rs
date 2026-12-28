@@ -68,7 +68,7 @@ const SAVED_REPORT: &[&str] = &[
     "MiB usable",
     "KERNEL PANIC: kernel stack overflow at 0xffffffff80",
     "vector 8",
-    "r13 ffff",
+    "r15 ", // the end of the report
 ];
 
 const SCENARIOS: &[Scenario] = &[
@@ -154,6 +154,12 @@ const SCENARIOS: &[Scenario] = &[
         name: "boots without a screen",
         display: Display::None,
         output: &["There is no screen the kernel can use", "Alisio kernel", "boot complete"],
+        ..BOOT
+    },
+    Scenario {
+        name: "every free page can be used",
+        cmdline: "test=all-memory",
+        output: &["self-test: used and freed", "boot complete"],
         ..BOOT
     },
     crash(

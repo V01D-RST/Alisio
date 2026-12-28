@@ -1,20 +1,23 @@
-//! Deliberate failures, requested with `test=<name>` on the command line of test builds.
+//! Checks requested with `test=<name>` on the command line of test builds.
 //!
-//! They prove that the test runner notices failures, that memory protection set up by the
+//! Most are deliberate failures. They prove that the test runner notices failures, that memory protection set up by the
 //! loader really works, and that the kernel can report each kind of crash. Reaching the
 //! end of [`run`] means that something forbidden went through.
 
 use core::arch::{asm, naked_asm};
 
+use alisio_abi::boot::{DIRECT_MAP_BASE, PAGE_SIZE};
 use alisio_kcore::cmdline;
+use alisio_kcore::page_allocator::PageAllocator;
 
 use crate::console::{self, println};
 use crate::stack;
 
-pub fn run(line: &str) {
+pub fn run(line: &str, pages: &mut PageAllocator) {
     let Some(test) = cmdline::value(line, "test") else { return };
     println!("self-test: {test}");
     match test {
+        "all-memory" => return use_all_memory(pages),
         "panic" => panic!("requested on the command line"),
         "stack-guard" => write_to(stack::bottom().wrapping_sub(1)),
         "busy-screen" => {
@@ -45,6 +48,41 @@ pub fn run(line: &str) {
         _ => panic!("unknown self-test {test:?}"),
     }
     panic!("memory protection is missing: {test}");
+}
+
+/// Takes every free page and writes its own address on it, at both ends, and the address of
+/// the page before. If any page were handed out twice, or were not really memory, the way
+/// back would not lead through all of them.
+fn use_all_memory(pages: &mut PageAllocator) {
+    const LAST_WORD: usize = PAGE_SIZE as usize / 8 - 1;
+    let page_at = |address: u64| (DIRECT_MAP_BASE + address) as *mut u64;
+    let total = pages.free_pages();
+    let mut previous = 0;
+    while let Some(address) = pages.allocate(0) {
+        let page = page_at(address);
+        // SAFETY: the page is RAM, in the direct map, and has just been given to us.
+        unsafe {
+            page.write_volatile(address);
+            page.add(1).write_volatile(previous);
+            page.add(LAST_WORD).write_volatile(!address);
+        }
+        previous = address;
+    }
+    assert_eq!(pages.free_pages(), 0);
+    let mut count = 0;
+    while previous != 0 {
+        let page = page_at(previous);
+        // SAFETY: as above; it is not freed until it has been read.
+        let (first, next, last) = unsafe {
+            (page.read_volatile(), page.add(1).read_volatile(), page.add(LAST_WORD).read_volatile())
+        };
+        assert_eq!((first, last), (previous, !previous), "the page at {previous:#x} changed");
+        pages.free(previous, 0).expect("it was allocated");
+        previous = next;
+        count += 1;
+    }
+    assert_eq!((count, pages.free_pages()), (total, total));
+    println!("self-test: used and freed {count} pages");
 }
 
 fn write_to(address: *mut u8) {

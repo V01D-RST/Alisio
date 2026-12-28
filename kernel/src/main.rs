@@ -12,9 +12,10 @@ mod restart;
 mod selftest;
 mod stack;
 
-use alisio_abi::boot::{BootInfo, DIRECT_MAP_BASE, MemoryRegion, PhysSlice};
+use alisio_abi::boot::{BootInfo, DIRECT_MAP_BASE, MemoryRegion, PAGE_SIZE, PhysSlice};
 use alisio_abi::qemu::EXIT_SUCCESS;
 use alisio_arch::{cpu, qemu};
+use alisio_kcore::page_allocator::{Layout, PageAllocator};
 use alisio_kcore::{cmdline, memory};
 
 use console::println;
@@ -66,13 +67,30 @@ extern "sysv64" fn kernel_main(boot_info: *const BootInfo) -> ! {
             _ => "only on screen, there is nowhere to save them",
         }
     );
+    // SAFETY: the map comes from the loader and was checked. The kernel starts using free
+    // memory here, and only through this allocator.
+    let mut pages = unsafe { take_free_memory(regions) };
+    println!("free memory: {} MiB", (pages.free_pages() * PAGE_SIZE) >> 20);
     #[cfg(feature = "qemu")]
-    selftest::run(cmdline);
+    selftest::run(cmdline, &mut pages);
+    #[cfg(not(feature = "qemu"))]
+    let _ = &mut pages; // nobody needs memory yet
 
     println!("boot complete, nothing else to do yet");
     qemu::exit(EXIT_SUCCESS);
     println!("Hold the power button for 10 seconds to turn the computer off.");
     cpu::halt_forever()
+}
+
+/// # Safety
+/// `regions` must be true, and nothing else may be using the memory they call usable.
+unsafe fn take_free_memory(regions: &[MemoryRegion]) -> PageAllocator<'static> {
+    let layout = Layout::new(regions).expect("there must be room to keep track of the memory");
+    let storage = (DIRECT_MAP_BASE + layout.address) as *mut u64;
+    // SAFETY: `layout` is in usable memory, which is in the direct map and, as the caller
+    // promises, has no other use. The allocator never hands it out.
+    let storage = unsafe { core::slice::from_raw_parts_mut(storage, layout.words()) };
+    PageAllocator::new(regions, &layout, storage)
 }
 
 /// # Safety
