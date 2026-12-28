@@ -2,7 +2,9 @@
 
 Vas a diseñar y programar conmigo un sistema operativo de escritorio completo para x86_64: cargador, kernel, drivers, sistema de archivos, escritorio y capas de compatibilidad. Actúa como arquitecto principal y programador. Es un proyecto largo, repartido en muchas sesiones: prefiero avanzar poco a poco con cosas que arrancan y funcionan de verdad antes que tener mucho código sin probar.
 
-**Nombre:** propónme tres y elijo yo. Hasta entonces, usa `miso` como nombre en clave.
+**Nombre:** Alisio.
+
+> Este documento es el encargo original con los cambios aprobados después ya incorporados. La [sección 14](#14-cambios-aprobados) los enumera.
 
 ## 1. Qué quiero
 
@@ -140,17 +142,18 @@ No pases de fase sin cumplir su criterio de salida y sin enseñarme la prueba.
 | Fase | Contenido | Criterio de salida |
 |---|---|---|
 | **0. Base** | Inventario de hardware, decisiones de arquitectura, herramientas, pruebas en QEMU | Un solo comando compila y arranca una imagen mínima en QEMU |
-| **1. Kernel** | Cargador UEFI, memoria, interrupciones, varios núcleos, planificador, llamadas al sistema, procesos aislados | Dos procesos de usuario se comunican, y si uno falla no arrastra al kernel |
+| **1. Kernel** | Cargador UEFI, memoria, interrupciones, varios núcleos, planificador, llamadas al sistema, procesos aislados | Dos procesos de usuario se comunican, y si uno falla no arrastra al kernel. El HP arranca desde USB y muestra texto en pantalla, sin acceder al disco interno |
 | **2. Sistema base** | ACPI, PCIe, NVMe, USB, sistema de archivos, red, biblioteca de C, consola | Consola usable; los archivos sobreviven a reinicios y a cortes de energía simulados |
 | **3. Escritorio** | Compositor (primero por software), ventanas, barra, inicio, explorador, terminal | Sesión de una hora en QEMU sin fallos |
-| **4. Hardware real** | Arranque desde USB, primero en el HP, luego en el Lenovo y después en el MSI: teclado, panel táctil, red, audio, batería, suspensión | Escritorio funcionando en los tres, con gráficos por software |
+| **4. Hardware real** | Arranque desde USB, primero en el HP, luego en el Lenovo y después en el MSI: teclado, panel táctil, red, audio, batería, suspensión S3 donde exista | Escritorio funcionando en los tres, con gráficos por software |
+| **7a. Linux, consola** | Base de la personalidad Linux: ELF, hilos, futex, señales, epoll. Va antes que los lenguajes | 10 programas de consola elegidos entre los dos, probados |
 | **5. Lenguajes** | C++, Rust, Python, Node.js, Java | Cada uno compila o ejecuta un proyecto real y pasa una parte definida de sus propios tests |
-| **6a. Gráficos Intel** | Pantalla y aceleración, empezando por el HP | Escritorio acelerado en los tres y una demo de Vulkan en el HP |
-| **6b. Gráficos NVIDIA** | RTX 4050 y 4060, reparto de trabajo con la gráfica Intel, apagado en reposo | Una demo de Vulkan en cada RTX y la NVIDIA apagada con el escritorio en reposo |
-| **7. Linux** | Personalidad Linux | 20 programas elegidos entre los dos, probados |
+| **6a. Gráficos Intel** | Pantalla y aceleración, empezando por el HP; brillo y fluidez a la frecuencia nativa | Escritorio acelerado en los tres y una demo de Vulkan en el HP |
+| **6b. Gráficos NVIDIA** | RTX 4050 y 4060, reparto de trabajo con la gráfica Intel, apagado en reposo; suspensión moderna (S0) y objetivo de batería | Una demo de Vulkan en cada RTX y la NVIDIA apagada con el escritorio en reposo |
+| **7b. Linux, aplicaciones gráficas** | Resto de la personalidad Linux, con un navegador web | 10 programas gráficos elegidos entre los dos, probados, incluido Firefox |
 | **8. Windows** | Wine y DirectX | 20 programas en los tres equipos y 3 juegos en los que tienen NVIDIA, elegidos entre los dos |
 | **9. Android** | AOSP, binder, traducción ARM64 | 10 apps de código abierto probadas |
-| **10. macOS** | Mach-O, consola y después interfaz | 10 herramientas de consola y 1 app gráfica |
+| **10. macOS (opcional)** | Mach-O, solo consola. Se decide si se hace al terminar la fase 8 | 10 herramientas de consola |
 | **11. iOS** | Investigación | Informe de viabilidad y una app propia sencilla en marcha |
 | **12. Instalación** | Instalador, actualizaciones A/B, recuperación | Instalación y vuelta atrás probadas en disco virtual y, con mi permiso, en un equipo |
 
@@ -207,3 +210,15 @@ En esta primera sesión haz solo la fase 0:
 4. Propón la estructura del repositorio y las cinco decisiones de arquitectura más importantes. **Espera mi aprobación.**
 5. Una vez aprobadas, crea en una rama la estructura, la integración continua, el cargador mínimo y un kernel que arranque en QEMU, escriba un mensaje por el puerto serie y se cierre con código de éxito, todo con un solo comando.
 6. Termina con una pull request con la integración continua en verde, `docs/STATE.md` al día y una propuesta de issues para la fase 1.
+
+## 14. Cambios aprobados
+
+**2026-12-28**, a partir de la [propuesta de la fase 0](propuesta-fase-0.md):
+
+1. **Nombre:** Alisio.
+2. **Arquitectura:** las cinco decisiones de [`docs/adr/`](adr/README.md) y la estructura del repositorio.
+3. **Orden de fases:** la fase 7 se parte en dos, con 10 programas en cada parte. La 7a (consola de Linux) pasa delante de la 5, y la 7b (aplicaciones gráficas, con navegador web) se queda en su sitio.
+4. **Primera prueba en el HP** al cerrar la fase 1, sin acceder al disco interno.
+5. **Objetivos que cambian de fase:** brillo y fluidez se exigen desde la 6a. En la fase 4 basta la suspensión S3 donde exista; la suspensión moderna (S0) y el objetivo de batería se exigen al cerrar la 6b.
+6. **macOS** pasa a ser opcional y solo de consola.
+7. **Dependencias indirectas:** lo que arrastren los proyectos de la lista de la capa 2 queda permitido, siempre fuera del kernel y anotado en `DEPENDENCIES.md`. El resto sigue necesitando permiso.

@@ -1,0 +1,12 @@
+# Decisiones de arquitectura
+
+| N.º | Decisión | Estado |
+|---|---|---|
+| [0001](0001-kernel-hibrido.md) | Kernel híbrido, con los drivers fuera por defecto | Aceptada |
+| [0002](0002-linux-como-base.md) | La personalidad Linux es la base común de la compatibilidad | Aceptada |
+| [0003](0003-objetos-y-anillos.md) | Objetos con permisos, canales y anillos | Aceptada |
+| [0004](0004-arranque-y-diagnostico.md) | Arranque propio, diagnóstico sin puerto serie y discos protegidos | Aceptada |
+| [0005](0005-rust-y-pruebas.md) | Rust estable, cero dependencias y pruebas fuera de QEMU | Aceptada |
+
+Cada una recoge opciones, elección, motivo y qué nos haría cambiar de idea. Una decisión no se borra: se marca
+como sustituida y se enlaza la nueva.

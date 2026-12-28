@@ -1,33 +1,42 @@
 # Estado del proyecto
 
-Fase actual: **0, base**. Pendiente de que se apruebe [la propuesta](propuesta-fase-0.md).
+Fase actual: **0, base**. A falta de fusionar su pull request. Siguiente: fase 1.
 
 ## Funciona
 
-- `tools/hwinfo/Get-HardwareInventory.ps1`: 41 pruebas pasan con datos simulados (PowerShell 7 en Linux).
-  **Sin probar en Windows ni en los portátiles.**
+Todo en QEMU y **sin probar en hardware real**.
 
-## No existe todavía
+- `cargo xtask test` compila, crea la imagen y la arranca desde un USB emulado. Sale con error si algo falla.
+- **Cargador UEFI:** lee el kernel, comprueba que es válido, lo mapea con los permisos de cada sección, mapea la RAM y
+  cede el control. Explica en pantalla por qué no puede arrancar.
+- **Kernel:** valida lo que recibe, informa por el puerto serie y termina con código de éxito. Un `panic` termina con código
+  de error.
+- **Protección de memoria comprobada:** no se puede escribir en código ni en constantes, ni ejecutar datos, ni usar la
+  dirección cero; la pila tiene página de guarda.
+- **Imagen:** GPT y FAT32 generados por `xtask`, aceptados por `sgdisk`, `fsck.fat` y `mtools`.
+- **Script de inventario:** 41 pruebas con datos simulados, y una ejecución real en Windows en cada cambio.
 
-- Cargador, kernel, `xtask` e integración continua. No se empiezan sin aprobar la propuesta.
+## Límites conocidos
+
+- Sin tablas de interrupciones: cualquier excepción de CPU reinicia la máquina (fase 1, tarea 1).
+- **En un portátil no se vería nada del kernel**, solo los mensajes del cargador: aún no escribe en pantalla (tarea 2). La
+  imagen de `cargo xtask image` no está pensada para grabarse todavía.
+- Solo se usa un núcleo y no hay asignador de memoria.
+- No hay sustitutos temporales (`STUB`).
 
 ## Siguiente paso
 
-1. Recibir la aprobación de D1 a D5, la estructura, el orden de fases, la regla de dependencias indirectas y
-   el nombre.
-2. Convertir cada decisión en un ADR y actualizar `SPEC.md` solo con los cambios aprobados.
-3. Crear la estructura, la integración continua, el cargador mínimo y el kernel que saluda por el puerto
-   serie. Abrir la pull request y proponer las issues de la fase 1.
+1. Que el usuario revise y fusione la pull request de la fase 0.
+2. Que apruebe [las tareas de la fase 1](fase-1-tareas.md), para crear el milestone y las issues.
+3. Empezar por la tarea 1: excepciones de CPU.
 
 ## Pendiente del usuario
 
-- Ejecutar el script de inventario en los tres portátiles y devolver los JSON.
+- Ejecutar el [script de inventario](../tools/hwinfo/README.md) en los tres portátiles y devolver los JSON.
 
 ## Datos del entorno en la nube
 
-- Sin KVM. QEMU 8.2.2 (TCG) no emula PCID, INVPCID, x2APIC, TSC-deadline ni núcleos P/E.
-- Cada sesión empieza sin QEMU. Se instala con:
-  `apt-get update && apt-get install -y --no-install-recommends qemu-system-x86 ovmf mtools`
-  y `rustup target add x86_64-unknown-uefi x86_64-unknown-none`.
-- PowerShell se descarga de `packages.microsoft.com` (paquete `powershell`); GitHub Releases y PowerShell
-  Gallery están bloqueados.
+- Cada sesión empieza sin QEMU: ejecutar `tools/setup-dev.sh`.
+- No hay KVM, así que QEMU emula: sin PCID, INVPCID, x2APIC, TSC-deadline ni núcleos P/E. GitHub Actions sí tiene KVM.
+- Las cifras de tiempo de la nube y de CI no sirven como rendimiento.
+- PowerShell se descarga de `packages.microsoft.com` (paquete `powershell`).

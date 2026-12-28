@@ -1,4 +1,4 @@
-# miso (nombre en clave)
+# Alisio
 
 Sistema operativo de escritorio x86_64 con kernel propio. Especificación completa: [docs/SPEC.md](docs/SPEC.md).
 
@@ -19,10 +19,23 @@ Sistema operativo de escritorio x86_64 con kernel propio. Especificación comple
 - Una rama por tarea y pull request; fusiona solo el usuario. No reescribir `main` ni cambiar los ajustes o la
   visibilidad del repositorio. No subir secretos, números de serie, imágenes de disco ni binarios grandes.
 
+- Las decisiones de arquitectura están en [docs/adr/](docs/adr/README.md). Cambiar una exige un ADR nuevo.
+
 ## Comandos
 
 ```sh
-pwsh -NoProfile -File tools/hwinfo/tests/Test-HardwareInventory.ps1   # pruebas del script de inventario
+tools/setup-dev.sh      # una vez por sesión en la nube: QEMU, OVMF y utilidades
+cargo xtask check       # formato, avisos, pruebas unitarias y escenarios de QEMU; lo mismo que CI
+cargo xtask test        # igual, sin formato ni avisos
+cargo xtask run         # arranca una vez y muestra el puerto serie
+cargo fmt --all
+pwsh -NoProfile -File tools/hwinfo/tests/Test-HardwareInventory.ps1
 ```
 
-El resto (compilar, imagen, QEMU) se añadirá al crear `xtask`.
+## Dónde está cada cosa
+
+- `abi/src/boot.rs`: contrato entre cargador y kernel. Al cambiarlo, subir `VERSION`.
+- `boot/`: lógica probada en `lib.rs`; lo que toca el firmware, en `main.rs`, `firmware.rs` y `uefi.rs`.
+- `kernel/core/`: lógica sin hardware, con pruebas. `kernel/arch/x86_64/`: instrucciones y puertos.
+- `xtask/src/scenarios.rs`: qué debe pasar en cada arranque. Un fallo corregido añade aquí su escenario.
+- El código solo para pruebas va tras la opción `qemu` del kernel y no llega a la imagen publicada.
