@@ -18,7 +18,7 @@ Aceptada el 2026-12-28.
 - Rechaza un kernel con memoria escribible y ejecutable a la vez, y lo mapea con los permisos de cada sección.
 - El contrato entre cargador y kernel está en `abi/src/boot.rs` y lleva número de versión.
 
-**Diagnóstico en los portátiles** (fase 1, sin hacer todavía)
+**Diagnóstico en los portátiles** (el estado de cada parte está en [`STATE.md`](../STATE.md))
 - Pantalla de error legible y registro en una zona de RAM reservada. Tras un reinicio en caliente, el cargador la guarda
   en el USB antes de seguir.
 - Hay que comprobar en cada equipo que el firmware conserva esa memoria. Si la borra, queda la pantalla de error con un
