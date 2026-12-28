@@ -19,6 +19,15 @@ impl CpuPorts {
     pub const unsafe fn new() -> Self {
         Self(())
     }
+
+    pub fn read_u32(&self, port: u16) -> u32 {
+        let value;
+        // SAFETY: as in `read_u8`.
+        unsafe {
+            asm!("in eax, dx", in("dx") port, out("eax") value, options(nomem, nostack, preserves_flags))
+        };
+        value
+    }
 }
 
 impl PortIo for CpuPorts {

@@ -6,6 +6,7 @@
 use std::fs::File;
 use std::io::{Seek, SeekFrom, Write};
 use std::path::Path;
+use std::process::Command;
 
 pub const IMAGE_SIZE: u64 = 64 * 1024 * 1024;
 
@@ -39,6 +40,76 @@ pub fn write(path: &Path, files: &[(&str, &[u8])]) -> Result<(), String> {
         file.write_all(&tail)
     };
     store().map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// Checks what a machine did to a disk that held `before`: `added` lists the files that must
+/// have appeared, with texts they must contain. Anything else must be as it was.
+pub fn check_changes(disk: &Path, before: &[u8], added: &[(&str, &[&str])]) -> Result<(), String> {
+    let after = std::fs::read(disk).map_err(|e| format!("{}: {e}", disk.display()))?;
+    if added.is_empty() {
+        return if after == before { Ok(()) } else { Err("the disk was changed".into()) };
+    }
+    let partition = PARTITION_START as usize * SECTOR..PARTITION_END as usize * SECTOR;
+    if after.len() != before.len()
+        || after[..partition.start] != before[..partition.start]
+        || after[partition.end..] != before[partition.end..]
+    {
+        return Err("the disk was changed outside its partition".into());
+    }
+    let (old, new) = (disk.with_extension("old"), disk.with_extension("new"));
+    let store = |path: &Path, bytes: &[u8]| std::fs::write(path, bytes).map_err(|e| e.to_string());
+    store(&old, &before[partition.clone()])?;
+    store(&new, &after[partition])?;
+    let result = check_files(&old, &new, added);
+    let _ = std::fs::remove_file(&old);
+    let _ = std::fs::remove_file(&new);
+    result
+}
+
+fn check_files(old: &Path, new: &Path, added: &[(&str, &[&str])]) -> Result<(), String> {
+    tool("fsck.fat", &["-n".as_ref(), new.as_ref()])?;
+    let list = |partition: &Path| -> Result<Vec<String>, String> {
+        let names = tool("mdir", &["-/".as_ref(), "-b".as_ref(), "-i".as_ref(), partition.as_ref()])?;
+        let mut names: Vec<_> = String::from_utf8_lossy(&names).lines().map(String::from).collect();
+        names.sort();
+        Ok(names)
+    };
+    let read =
+        |partition: &Path, name: &str| tool("mtype", &["-i".as_ref(), partition.as_ref(), name.as_ref()]);
+    let kept = list(old)?;
+    let mut expected = kept.clone();
+    expected.extend(added.iter().map(|(name, _)| format!("::{name}")));
+    expected.sort();
+    let found = list(new)?;
+    if found != expected {
+        return Err(format!("files on the disk: {found:?}, expected {expected:?}"));
+    }
+    for name in kept.iter().filter(|name| !name.ends_with('/')) {
+        if read(old, name)? != read(new, name)? {
+            return Err(format!("{name} was changed"));
+        }
+    }
+    for (name, texts) in added {
+        let contents = read(new, &format!("::{name}"))?;
+        let contents = String::from_utf8_lossy(&contents);
+        if let Some(text) = texts.iter().find(|t| !contents.contains(**t)) {
+            return Err(format!("{name} does not contain {text:?}:\n{contents}"));
+        }
+    }
+    Ok(())
+}
+
+/// Output of an independent tool that reads our disks.
+fn tool(program: &str, args: &[&std::ffi::OsStr]) -> Result<Vec<u8>, String> {
+    let out = Command::new(program)
+        .args(args)
+        .output()
+        .map_err(|e| format!("{program}: {e}. Install dosfstools, gdisk and mtools."))?;
+    if out.status.success() {
+        return Ok(out.stdout);
+    }
+    let text = [out.stdout, out.stderr].concat();
+    Err(format!("{program}: {}", String::from_utf8_lossy(&text).trim()))
 }
 
 fn put(buffer: &mut [u8], at: usize, bytes: &[u8]) {
@@ -280,7 +351,6 @@ fn short_name(name: &str) -> Result<[u8; 11], String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::process::Command;
 
     #[test]
     fn crc32_matches_the_published_check_value() {

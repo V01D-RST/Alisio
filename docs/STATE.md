@@ -5,8 +5,9 @@ Fase actual: **1, kernel**. La fase 0 está cerrada y fusionada.
 | Tarea | Estado |
 |---|---|
 | 1. Excepciones de CPU | Hecha |
-| 2. Texto en pantalla | Hecha, a falta de fusionar |
-| 3 a 17 | Sin empezar, ver [la lista](fase-1-tareas.md) |
+| 2. Texto en pantalla | Hecha |
+| 3. Registro de fallos en el USB | Hecha, a falta de fusionar |
+| 4 a 17 | Sin empezar, ver [la lista](fase-1-tareas.md) |
 
 ## Funciona
 
@@ -21,6 +22,11 @@ Todo en QEMU y **sin probar en hardware real**.
   panel rojo. Las pruebas leen el texto de una captura de QEMU, a 1280x800 y a 1920x1080, sin puerto serie.
 - **Informe de fallos:** cualquier excepción de CPU termina con la causa, la dirección y los registros, en vez de reiniciar.
   Funciona también con la pila agotada o inservible, porque los fallos más graves usan pilas de emergencia propias.
+- **Informe guardado en el USB:** tras un fallo, el kernel espera 60 segundos y reinicia en caliente. El cargador guarda el
+  registro en `\ALISIO\CRASH01.TXT` (hasta 99, sin sobrescribir) y espera una tecla antes de volver a arrancar.
+  `crash-delay=` en `CMDLINE.TXT` cambia la espera.
+- **Solo se escribe en el USB:** el cargador no puede escribir si el firmware no indica que arrancó desde un USB. En cada
+  arranque de prueba se comprueba que el disco queda idéntico byte a byte, salvo por los informes esperados.
 - **Protección de memoria comprobada:** no se puede escribir en código ni en constantes, ni ejecutar datos, ni usar la
   dirección cero; la pila tiene página de guarda.
 - **Imagen:** GPT y FAT32 generados por `xtask`, aceptados por `sgdisk`, `fsck.fat` y `mtools`.
@@ -38,13 +44,19 @@ Todo en QEMU y **sin probar en hardware real**.
   lo avisa.
 - El modo de escritura rápida en pantalla (*write-combining*) no se nota en QEMU: su efecto solo se verá en los portátiles.
 - La imagen de `cargo xtask image` ya muestra el registro en pantalla, pero la primera prueba en el HP es la tarea 17.
+- **Informe en el USB:** hay que comprobar en cada portátil que el firmware conserva la RAM al reiniciar. En QEMU tampoco se
+  puede comprobar que los datos salen de la caché de la CPU a la RAM antes de reiniciar.
+- Tras un fallo hay que volver a elegir el USB en el menú de arranque si el equipo no lo hace solo. No se puede fijar sin
+  escribir variables UEFI, que está prohibido.
+- El reinicio usa el registro que indican las tablas ACPI, solo si es un puerto de E/S. Si no, el informe queda en pantalla.
+- Si el equipo se reinicia sin que el kernel detecte el fallo, no hay informe.
 - Solo se usa un núcleo y no hay asignador de memoria.
 - No hay sustitutos temporales (`STUB`).
 
 ## Siguiente paso
 
-1. Que el usuario revise y fusione la pull request de la tarea 2.
-2. Tarea 3: guardar el registro de fallos en el USB.
+1. Que el usuario revise y fusione la pull request de la tarea 3.
+2. Tarea 4: asignador de páginas físicas.
 
 ## Pendiente del usuario
 

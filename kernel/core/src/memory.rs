@@ -30,6 +30,19 @@ pub fn usable_bytes(regions: &[MemoryRegion]) -> Result<u64, MapError> {
     if usable == 0 { Err(MapError::NoUsableMemory) } else { Ok(usable) }
 }
 
+/// Whether all of `[start, start + len)` is RAM, and therefore in the direct map.
+/// `regions` must have passed [`usable_bytes`].
+pub fn is_ram(regions: &[MemoryRegion], start: u64, len: u64) -> bool {
+    let Some(end) = start.checked_add(len) else { return false };
+    let mut reached = start;
+    for region in regions.iter().filter(|r| r.kind.is_ram()) {
+        if region.start <= reached && reached < region.end() {
+            reached = region.end();
+        }
+    }
+    start < reached && end <= reached
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -44,6 +57,22 @@ mod tests {
             MemoryRegion::new(0x10_4000, 2, USABLE),
         ];
         assert_eq!(usable_bytes(&map), Ok(18 * 4096));
+    }
+
+    #[test]
+    fn knows_what_is_ram() {
+        let map = [
+            MemoryRegion::new(0x1000, 1, USABLE),
+            MemoryRegion::new(0x2000, 1, MemoryKind::ACPI_TABLES),
+            MemoryRegion::new(0x3000, 1, MemoryKind::RESERVED),
+            MemoryRegion::new(0x5000, 1, USABLE),
+        ];
+        assert!(is_ram(&map, 0x1000, 0x1000) && is_ram(&map, 0x1ffc, 8) && is_ram(&map, 0x2fff, 1));
+        assert!(is_ram(&map, 0x5000, 0x1000));
+        for (start, len) in [(0xfff, 2), (0x2ff8, 16), (0x3000, 1), (0x4ff8, 16), (0x5ff8, 9), (0x9000, 1)] {
+            assert!(!is_ram(&map, start, len), "{start:#x} + {len}");
+        }
+        assert!(!is_ram(&map, u64::MAX, 2) && !is_ram(&map, 0x1000, u64::MAX) && !is_ram(&[], 0, 1));
     }
 
     #[test]

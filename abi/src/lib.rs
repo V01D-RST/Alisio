@@ -1,6 +1,8 @@
-//! Types shared by separately built parts of Alisio. No dependencies, no logic beyond validation.
+//! Types shared by separately built parts of Alisio. No dependencies, no logic beyond validation and
+//! the format of what they exchange.
 #![no_std]
 #![forbid(unsafe_code)]
 
 pub mod boot;
+pub mod crash_log;
 pub mod qemu;

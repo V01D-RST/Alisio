@@ -11,18 +11,19 @@ use std::process::ExitCode;
 const USAGE: &str = "\
 Usage: cargo xtask <command>
   test    unit tests, then build and boot every QEMU scenario (the one command to rule them all)
-  boot    only the QEMU scenarios
+  boot    only the QEMU scenarios; more words select those with that text in their name
   run     boot once in QEMU and show the serial output; more words go to the kernel command line
   check   formatting and lints, then everything in `test`; what CI runs
   image   build the disk image only (target/alisio/alisio.img)";
 
 fn main() -> ExitCode {
     let command = std::env::args().nth(1).unwrap_or_default();
+    let words = std::env::args().skip(2).collect::<Vec<_>>().join(" ");
     let result = match command.as_str() {
-        "test" => build::unit_tests().and_then(|()| scenarios::run_all()),
-        "check" => build::lints().and_then(|()| build::unit_tests()).and_then(|()| scenarios::run_all()),
-        "boot" => scenarios::run_all(),
-        "run" => scenarios::run_interactive(&std::env::args().skip(2).collect::<Vec<_>>().join(" ")),
+        "test" => build::unit_tests().and_then(|()| scenarios::run_all("")),
+        "check" => build::lints().and_then(|()| build::unit_tests()).and_then(|()| scenarios::run_all("")),
+        "boot" => scenarios::run_all(&words),
+        "run" => scenarios::run_interactive(&words),
         "image" => scenarios::write_release_image(),
         _ => Err(USAGE.into()),
     };

@@ -1,11 +1,13 @@
 //! Alisio UEFI loader: `\EFI\BOOT\BOOTX64.EFI`.
 //!
 //! Reads the kernel from its own partition, maps it and all RAM, ends boot services
-//! and jumps. It never writes to disk or to firmware variables.
+//! and jumps. The only thing it ever writes is the report of a crash, as a new file next
+//! to the kernel, and only on a USB drive. It never writes firmware variables.
 #![no_std]
 #![no_main]
 
 mod cpu;
+mod crash_report;
 mod firmware;
 mod uefi;
 
@@ -75,6 +77,8 @@ extern "efiapi" fn efi_main(image: Handle, system_table: *const SystemTable) -> 
 
 /// Only returns on failure, and only before boot services have ended.
 fn load(mut firmware: Firmware) -> Result<Infallible, LoadError> {
+    // Before anything else takes the memory it is in.
+    let crash_log = firmware.usb_drive().and_then(|drive| crash_report::recover(firmware, drive));
     cpu::check().map_err(LoadError::Unsupported)?;
 
     let file =
@@ -87,7 +91,7 @@ fn load(mut firmware: Firmware) -> Result<Infallible, LoadError> {
     firmware.free(file);
 
     let cmdline = firmware.read_file(CMDLINE_PATH).map_err(doing("read the command line"))?;
-    let cmdline = cmdline.as_ref().map_or(PhysSlice { addr: 0, len: 0 }, |c| {
+    let cmdline = cmdline.as_ref().map_or(PhysSlice::EMPTY, |c| {
         let bytes = c.bytes();
         PhysSlice { addr: bytes.as_ptr() as u64, len: bytes.len() as u64 }
     });
@@ -124,6 +128,7 @@ fn load(mut firmware: Firmware) -> Result<Infallible, LoadError> {
     let code = Access { writable: false, executable: true, write_combining: false };
     tables.map(switch_page, switch_page, 2 * PAGE_SIZE, code)?;
 
+    let acpi_root = firmware.acpi_root();
     let _ = writeln!(firmware, "Starting the kernel");
     let mut map = firmware.memory_map(raw_map).map_err(doing("read the memory map"))?;
     // SAFETY: `firmware` is not used after success. The first attempt may legitimately
@@ -140,7 +145,16 @@ fn load(mut firmware: Firmware) -> Result<Infallible, LoadError> {
 
     // From here on there is no firmware.
     let count = convert(&map, raw_map, regions).len() as u64;
-    let boot_info = BootInfo::new(PhysSlice { addr: regions.address, len: count }, cmdline, kernel, screen);
+    let boot_info = BootInfo {
+        memory_map: PhysSlice { addr: regions.address, len: count },
+        cmdline,
+        kernel_image: kernel,
+        framebuffer: screen,
+        crash_log: crash_log
+            .map_or(PhysSlice::EMPTY, |log| PhysSlice { addr: log.address, len: log.size() as u64 }),
+        acpi_root,
+        ..BootInfo::EMPTY
+    };
     // SAFETY: `info` is our own page, large and aligned enough. The tables map the kernel,
     // all RAM and the switch page, and `entry` was checked to be in executable code.
     unsafe {

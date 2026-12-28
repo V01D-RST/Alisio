@@ -41,13 +41,26 @@ impl End {
     }
 }
 
-/// Runs `command`, collecting its output, until it ends, prints `stop_at` or runs out of time.
-pub fn supervise(mut command: Command, stop_at: Option<&str>, limit: Duration, echo: bool) -> (End, String) {
+/// What to do with the output of a machine while it runs.
+#[derive(Default)]
+pub struct Watch<'a> {
+    /// Stop the machine when this text appears.
+    pub stop_at: Option<&'a str>,
+    /// Press a key every time this text appears.
+    pub press_key_at: Option<&'a str>,
+    /// Show the output as it comes.
+    pub echo: bool,
+}
+
+/// Runs `command`, collecting its output, until it ends, `watch` says so or runs out of time.
+pub fn supervise(mut command: Command, watch: Watch, limit: Duration) -> (End, String) {
     let deadline = Instant::now() + limit;
-    let mut child = match command.stdin(Stdio::null()).stdout(Stdio::piped()).spawn() {
+    let mut child = match command.stdin(Stdio::piped()).stdout(Stdio::piped()).spawn() {
         Ok(child) => child,
         Err(e) => return (End::Broken(format!("{:?}: {e}", command.get_program())), String::new()),
     };
+    let mut keyboard = child.stdin.take().expect("stdin is piped");
+    let mut keys_pressed = 0;
     let mut stdout = child.stdout.take().expect("stdout is piped");
     let (sender, receiver) = channel();
     std::thread::spawn(move || {
@@ -62,12 +75,17 @@ pub fn supervise(mut command: Command, stop_at: Option<&str>, limit: Duration, e
     let stopped = loop {
         match receiver.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
             Ok(bytes) => {
-                if echo {
+                if watch.echo {
                     print!("{}", String::from_utf8_lossy(&bytes));
                 }
                 output.extend(bytes);
-                if stop_at.is_some_and(|text| String::from_utf8_lossy(&output).contains(text)) {
+                let text = String::from_utf8_lossy(&output);
+                if watch.stop_at.is_some_and(|t| text.contains(t)) {
                     break Some(End::TextSeen);
+                }
+                if watch.press_key_at.is_some_and(|t| text.matches(t).count() > keys_pressed) {
+                    keys_pressed += 1;
+                    let _ = keyboard.write_all(b"\r"); // fails only if the machine has just ended
                 }
             }
             Err(RecvTimeoutError::Timeout) => break Some(End::TimedOut),
@@ -193,24 +211,63 @@ pub enum Display {
     FullHd,
 }
 
-/// A PC that boots `image` from a USB stick, like the target laptops will. Use it with
-/// [`with_serial`] and [`supervise`], or with [`watch_screen`].
-/// `variables` is a private scratch copy of the firmware's variable store.
-pub fn machine(image: &Path, variables: &Path, memory_mib: u32, display: Display) -> Result<Command, String> {
+/// How the disk with the system is connected.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Drive {
+    /// A USB stick, as in the target laptops.
+    Usb,
+    WriteProtectedUsb,
+    /// A SATA disk inside the computer.
+    Internal,
+}
+
+pub struct Hardware<'a> {
+    pub memory_mib: u32,
+    pub display: Display,
+    pub drive: Drive,
+    /// An NVMe disk to leave alone.
+    pub other_disk: Option<&'a Path>,
+    /// Whether the machine may restart; otherwise that ends it.
+    pub restarts: bool,
+}
+
+/// A PC that boots `image`. Use it with [`with_serial`] and [`supervise`], or with
+/// [`watch_screen`]. `variables` is a private scratch copy of the firmware's variable store.
+pub fn machine(image: &Path, variables: &Path, hardware: &Hardware) -> Result<Command, String> {
     let (code, blank_variables) = firmware()?;
     std::fs::copy(blank_variables, variables).map_err(|e| format!("{}: {e}", variables.display()))?;
     let mut qemu = Command::new("qemu-system-x86_64");
     qemu.args(["-machine", "q35", "-cpu", "max", "-smp", "4", "-accel", accelerator()])
-        .args(["-m", &memory_mib.to_string()])
-        .args(["-display", "none", "-nic", "none", "-no-reboot", "-vga", "none"])
+        .args(["-m", &hardware.memory_mib.to_string()])
+        .args(["-display", "none", "-nic", "none", "-vga", "none"])
         .arg("-drive")
         .arg(format!("if=pflash,format=raw,readonly=on,file={}", code.display()))
         .arg("-drive")
         .arg(format!("if=pflash,format=raw,file={}", variables.display()))
         .arg("-drive")
-        .arg(format!("if=none,id=stick,format=raw,file={}", image.display()))
-        .args(["-device", "qemu-xhci", "-device", "usb-storage,drive=stick,removable=on,bootindex=0"]);
-    match display {
+        .arg(format!(
+            "if=none,id=system,format=raw,readonly={},file={}",
+            if hardware.drive == Drive::WriteProtectedUsb { "on" } else { "off" },
+            image.display()
+        ));
+    match hardware.drive {
+        Drive::Usb | Drive::WriteProtectedUsb => {
+            qemu.args(["-device", "qemu-xhci"])
+                .args(["-device", "usb-storage,drive=system,removable=on,bootindex=0"]);
+        }
+        Drive::Internal => {
+            qemu.args(["-device", "ide-hd,drive=system,bootindex=0"]);
+        }
+    }
+    if let Some(disk) = hardware.other_disk {
+        qemu.arg("-drive")
+            .arg(format!("if=none,id=other,format=raw,file={}", disk.display()))
+            .args(["-device", "nvme,drive=other,serial=other"]);
+    }
+    if !hardware.restarts {
+        qemu.arg("-no-reboot");
+    }
+    match hardware.display {
         Display::None => &mut qemu,
         Display::Default => qemu.args(["-device", "VGA"]),
         Display::FullHd => qemu.args(["-device", "VGA,edid=on,xres=1920,yres=1080"]),
@@ -218,11 +275,15 @@ pub fn machine(image: &Path, variables: &Path, memory_mib: u32, display: Display
     Ok(qemu)
 }
 
-/// Adds a serial port on standard output, and the device that lets the kernel give a verdict.
+/// Adds a serial port on standard input and output.
 pub fn with_serial(mut machine: Command) -> Command {
+    machine.args(["-monitor", "none", "-serial", "stdio"]);
     machine
-        .args(["-monitor", "none", "-serial", "stdio"])
-        .args(["-device", &format!("isa-debug-exit,iobase={EXIT_PORT:#x},iosize=4")]);
+}
+
+/// Adds the device that lets the kernel end the machine with a verdict.
+pub fn with_verdict(mut machine: Command) -> Command {
+    machine.args(["-device", &format!("isa-debug-exit,iobase={EXIT_PORT:#x},iosize=4")]);
     machine
 }
 
@@ -233,7 +294,7 @@ mod tests {
     fn shell(script: &str, stop_at: Option<&str>, limit_ms: u64) -> (End, String) {
         let mut command = Command::new("sh");
         command.args(["-c", script]);
-        supervise(command, stop_at, Duration::from_millis(limit_ms), false)
+        supervise(command, Watch { stop_at, ..Watch::default() }, Duration::from_millis(limit_ms))
     }
 
     #[test]
@@ -262,8 +323,17 @@ mod tests {
     }
 
     #[test]
+    fn a_key_is_pressed_each_time_it_is_asked_for() {
+        let mut command = Command::new("sh");
+        command.args(["-c", "echo key?; head -c1 | od -c; echo key?; head -c1 | od -c; exit 33"]);
+        let watch = Watch { press_key_at: Some("key?"), ..Watch::default() };
+        let (end, output) = supervise(command, watch, Duration::from_secs(10));
+        assert_eq!((end, output.matches("\\r").count()), (End::Success, 2), "{output}");
+    }
+
+    #[test]
     fn a_missing_program_is_reported() {
-        let (end, _) = supervise(Command::new("/nonexistent/qemu"), None, Duration::from_secs(1), false);
+        let (end, _) = supervise(Command::new("/nonexistent/qemu"), Watch::default(), Duration::from_secs(1));
         assert!(matches!(end, End::Broken(_)));
     }
 }

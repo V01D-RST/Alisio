@@ -24,7 +24,7 @@ pub const FRAMEBUFFER_BASE: u64 = 0xffff_c000_0000_0000;
 
 pub const MAGIC: u64 = u64::from_le_bytes(*b"ALISIOBT");
 /// Bumped on every incompatible change; loader and kernel must match exactly.
-pub const VERSION: u32 = 2;
+pub const VERSION: u32 = 3;
 
 /// `len` elements at physical address `addr`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -32,6 +32,10 @@ pub const VERSION: u32 = 2;
 pub struct PhysSlice {
     pub addr: u64,
     pub len: u64,
+}
+
+impl PhysSlice {
+    pub const EMPTY: Self = Self { addr: 0, len: 0 };
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -48,6 +52,11 @@ pub struct BootInfo {
     /// Bytes of physical memory holding the loaded kernel image.
     pub kernel_image: PhysSlice,
     pub framebuffer: Framebuffer,
+    /// Bytes of RAM for the kernel's [log](crate::crash_log). The next start saves it if it
+    /// is sealed. Empty if the loader could not save it.
+    pub crash_log: PhysSlice,
+    /// Physical address of the ACPI root pointer (RSDP), or 0.
+    pub acpi_root: u64,
 }
 
 /// Order of the colours in memory. The fourth byte of each pixel is ignored.
@@ -110,22 +119,18 @@ pub enum BootInfoError {
 }
 
 impl BootInfo {
-    pub const fn new(
-        memory_map: PhysSlice,
-        cmdline: PhysSlice,
-        kernel_image: PhysSlice,
-        framebuffer: Framebuffer,
-    ) -> Self {
-        Self {
-            magic: MAGIC,
-            version: VERSION,
-            size: size_of::<Self>() as u32,
-            memory_map,
-            cmdline,
-            kernel_image,
-            framebuffer,
-        }
-    }
+    /// Describes nothing yet; fill in the fields after `size`.
+    pub const EMPTY: Self = Self {
+        magic: MAGIC,
+        version: VERSION,
+        size: size_of::<Self>() as u32,
+        memory_map: PhysSlice::EMPTY,
+        cmdline: PhysSlice::EMPTY,
+        kernel_image: PhysSlice::EMPTY,
+        framebuffer: Framebuffer::NONE,
+        crash_log: PhysSlice::EMPTY,
+        acpi_root: 0,
+    };
 
     /// Must be called before trusting any other field.
     pub fn validate(&self) -> Result<(), BootInfoError> {
@@ -191,20 +196,18 @@ impl MemoryRegion {
 mod tests {
     use super::*;
 
-    const EMPTY: PhysSlice = PhysSlice { addr: 0, len: 0 };
-
     #[test]
     fn a_freshly_built_boot_info_is_valid() {
-        assert_eq!(BootInfo::new(EMPTY, EMPTY, EMPTY, Framebuffer::NONE).validate(), Ok(()));
+        assert_eq!(BootInfo::EMPTY.validate(), Ok(()));
     }
 
     #[test]
     fn a_loader_from_another_version_is_rejected() {
-        let info = BootInfo { version: 99, ..BootInfo::new(EMPTY, EMPTY, EMPTY, Framebuffer::NONE) };
+        let info = BootInfo { version: 99, ..BootInfo::EMPTY };
         assert_eq!(info.validate(), Err(BootInfoError::VersionMismatch { found: 99 }));
-        let info = BootInfo { size: 8, ..BootInfo::new(EMPTY, EMPTY, EMPTY, Framebuffer::NONE) };
+        let info = BootInfo { size: 8, ..BootInfo::EMPTY };
         assert_eq!(info.validate(), Err(BootInfoError::SizeMismatch { found: 8 }));
-        let info = BootInfo { magic: 0, ..BootInfo::new(EMPTY, EMPTY, EMPTY, Framebuffer::NONE) };
+        let info = BootInfo { magic: 0, ..BootInfo::EMPTY };
         assert_eq!(info.validate(), Err(BootInfoError::BadMagic));
     }
 

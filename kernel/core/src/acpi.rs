@@ -1,0 +1,282 @@
+//! ACPI tables. Section numbers refer to ACPI 6.5.
+//!
+//! The tables come from the firmware: every length and address in them is checked before use.
+
+/// Clock of the power management timer, in Hz (4.8.3.3).
+pub const TIMER_HZ: u32 = 3_579_545;
+
+/// Writing `value` to I/O port `port` restarts the computer (4.8.3.6).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ResetRegister {
+    pub port: u16,
+    pub value: u8,
+}
+
+/// The power management timer: a 32-bit I/O port that counts at [`TIMER_HZ`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Timer {
+    pub port: u16,
+    /// Counts 32 bits instead of 24.
+    pub wide: bool,
+}
+
+impl Timer {
+    /// Ticks from one reading to the next, if they are less than a full turn apart: at
+    /// least 4.6 seconds.
+    pub fn ticks_between(&self, earlier: u32, later: u32) -> u32 {
+        later.wrapping_sub(earlier) & if self.wide { u32::MAX } else { 0xff_ffff }
+    }
+}
+
+/// What the kernel uses of the fixed description table, FADT (5.2.9).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FixedDescription {
+    pub reset: Option<ResetRegister>,
+    pub timer: Option<Timer>,
+}
+
+/// Reads the fixed description table, starting from the root pointer at physical address
+/// `root`. `memory` returns the bytes at a physical address, if they are RAM.
+pub fn fixed_description<'a>(
+    root: u64,
+    memory: impl Fn(u64, usize) -> Option<&'a [u8]>,
+) -> Option<FixedDescription> {
+    find_table(root, b"FACP", memory).map(FixedDescription::parse)
+}
+
+impl FixedDescription {
+    /// Offsets from table 5.9; flags from table 5.10. Fields that the table is too short
+    /// to have read as zero, which always means "not supported".
+    fn parse(table: &[u8]) -> Self {
+        const TMR_VAL_EXT: u32 = 1 << 8;
+        const RESET_REG_SUP: u32 = 1 << 10;
+        const HW_REDUCED_ACPI: u32 = 1 << 20;
+        let flags = u32_at(table, 112);
+        let reset = port_register(table, 116, 8)
+            .filter(|_| flags & RESET_REG_SUP != 0 && table.len() > 128)
+            .map(|port| ResetRegister { port, value: table[128] });
+        let legacy_port = || {
+            let port = u16::try_from(u32_at(table, 76)).ok()?;
+            (port != 0 && table.get(91) == Some(&4)).then_some(port)
+        };
+        let timer = port_register(table, 208, 32)
+            .or_else(legacy_port)
+            .filter(|_| flags & HW_REDUCED_ACPI == 0)
+            .map(|port| Timer { port, wide: flags & TMR_VAL_EXT != 0 });
+        Self { reset, timer }
+    }
+}
+
+/// Port of the register that the generic address structure at `at` describes (5.2.3.2),
+/// if it is an I/O port and exactly `bits` wide.
+fn port_register(table: &[u8], at: usize, bits: u8) -> Option<u16> {
+    const SYSTEM_IO: u8 = 1;
+    let structure = table.get(at..at + 12)?;
+    let port = u16::try_from(u64_at(structure, 4)).ok()?;
+    (structure[..3] == [SYSTEM_IO, bits, 0] && port != 0).then_some(port)
+}
+
+/// Finds a table by its signature, through the extended list, XSDT (5.2.8).
+fn find_table<'a>(
+    root: u64,
+    signature: &[u8; 4],
+    memory: impl Fn(u64, usize) -> Option<&'a [u8]>,
+) -> Option<&'a [u8]> {
+    /// Up to the extended checksum (5.2.5.3). Revision 0 has no extended list.
+    const ROOT_LEN: usize = 36;
+    let pointer = memory(root, ROOT_LEN)?;
+    if &pointer[..8] != b"RSD PTR " || pointer[15] < 2 || u32_at(pointer, 20) as usize != ROOT_LEN {
+        return None;
+    }
+    let list = Some(pointer).filter(|p| sums_to_zero(p)).and_then(|p| table_at(u64_at(p, 24), &memory))?;
+    if &list[..4] != b"XSDT" {
+        return None;
+    }
+    let addresses = list[HEADER_LEN..].as_chunks().0.iter().map(|entry| u64::from_le_bytes(*entry));
+    addresses.filter_map(|address| table_at(address, &memory)).find(|table| &table[..4] == signature)
+}
+
+/// Length of the header that every table has (5.2.6).
+const HEADER_LEN: usize = 36;
+
+/// The whole table at `address`, if it is intact.
+fn table_at<'a>(address: u64, memory: impl Fn(u64, usize) -> Option<&'a [u8]>) -> Option<&'a [u8]> {
+    let len = u32_at(memory(address, HEADER_LEN)?, 4) as usize;
+    memory(address, len).filter(|table| len >= HEADER_LEN && sums_to_zero(table))
+}
+
+fn sums_to_zero(bytes: &[u8]) -> bool {
+    bytes.iter().fold(0u8, |sum, byte| sum.wrapping_add(*byte)) == 0
+}
+
+fn u32_at(bytes: &[u8], at: usize) -> u32 {
+    bytes.get(at..at + 4).map_or(0, |b| u32::from_le_bytes(b.try_into().expect("4 bytes")))
+}
+
+fn u64_at(bytes: &[u8], at: usize) -> u64 {
+    bytes.get(at..at + 8).map_or(0, |b| u64::from_le_bytes(b.try_into().expect("8 bytes")))
+}
+
+#[cfg(test)]
+mod tests {
+    extern crate std;
+    use super::*;
+    use std::vec::Vec;
+    use std::{format, vec};
+
+    const ROOT: usize = 0x20;
+    const LIST: usize = 0x100;
+    const OTHER: usize = 0x201; // tables need not be aligned
+    const FADT: usize = 0x300;
+    const SIZE: usize = 0x500;
+
+    /// Sums to zero over `[start, start + len)` by changing the byte at `at`.
+    fn fix_checksum(ram: &mut [u8], start: usize, len: usize, at: usize) {
+        ram[start + at] = 0;
+        let sum = ram[start..start + len].iter().fold(0u8, |a, b| a.wrapping_add(*b));
+        ram[start + at] = sum.wrapping_neg();
+    }
+
+    fn put(ram: &mut [u8], at: usize, bytes: &[u8]) {
+        ram[at..at + bytes.len()].copy_from_slice(bytes);
+    }
+
+    fn table(ram: &mut [u8], at: usize, signature: &[u8; 4], len: usize) {
+        put(ram, at, signature);
+        put(ram, at + 4, &(len as u32).to_le_bytes());
+        fix_checksum(ram, at, len, 9);
+    }
+
+    /// A computer like QEMU's: reset through port 0xcf9 and a 24-bit timer.
+    fn computer(change: impl Fn(&mut [u8])) -> Vec<u8> {
+        let mut ram = vec![0; SIZE];
+        put(&mut ram, FADT + 76, &0x608u32.to_le_bytes()); // PM_TMR_BLK
+        ram[FADT + 91] = 4; // PM_TMR_LEN
+        put(&mut ram, FADT + 112, &(1u32 << 10).to_le_bytes()); // RESET_REG_SUP
+        put(&mut ram, FADT + 116, &[1, 8, 0, 1, 0xf9, 0x0c, 0, 0, 0, 0, 0, 0]); // RESET_REG
+        ram[FADT + 128] = 0x0f; // RESET_VALUE
+        change(&mut ram[FADT..FADT + 276]);
+        table(&mut ram, FADT, b"FACP", 276);
+        table(&mut ram, OTHER, b"APIC", 44);
+        put(&mut ram, LIST + 36, &(OTHER as u64).to_le_bytes());
+        put(&mut ram, LIST + 44, &(FADT as u64).to_le_bytes());
+        table(&mut ram, LIST, b"XSDT", 52);
+        put(&mut ram, ROOT, b"RSD PTR ");
+        ram[ROOT + 15] = 2;
+        put(&mut ram, ROOT + 20, &36u32.to_le_bytes());
+        put(&mut ram, ROOT + 24, &(LIST as u64).to_le_bytes());
+        fix_checksum(&mut ram, ROOT, 20, 8);
+        fix_checksum(&mut ram, ROOT, 36, 32);
+        ram
+    }
+
+    fn parse(ram: &[u8]) -> Option<FixedDescription> {
+        fixed_description(ROOT as u64, |at, len| {
+            let at = usize::try_from(at).ok()?;
+            ram.get(at..at.checked_add(len)?)
+        })
+    }
+
+    #[test]
+    fn finds_how_to_restart_and_how_to_measure_time() {
+        let expected = FixedDescription {
+            reset: Some(ResetRegister { port: 0xcf9, value: 0x0f }),
+            timer: Some(Timer { port: 0x608, wide: false }),
+        };
+        assert_eq!(parse(&computer(|_| ())), Some(expected));
+    }
+
+    #[test]
+    fn a_reset_register_we_cannot_use_is_left_alone() {
+        let reset = |change: &dyn Fn(&mut [u8])| parse(&computer(change)).unwrap().reset;
+        assert_eq!(reset(&|t| t[113] = 0), None); // not supported
+        assert_eq!(reset(&|t| t[116] = 0), None); // in memory
+        assert_eq!(reset(&|t| t[116] = 2), None); // in PCI configuration space
+        assert_eq!(reset(&|t| t[117] = 16), None); // not 8 bits
+        assert_eq!(reset(&|t| t[118] = 1), None); // shifted
+        assert_eq!(reset(&|t| t[122] = 1), None); // beyond the last port
+        assert_eq!(reset(&|t| t[120..122].fill(0)), None); // no address
+    }
+
+    #[test]
+    fn the_extended_timer_address_wins() {
+        let timer = |change: &dyn Fn(&mut [u8])| parse(&computer(change)).unwrap().timer;
+        let extended = |space: u8, port: u16| {
+            move |t: &mut [u8]| {
+                put(t, 208, &[space, 32, 0, 3]);
+                put(t, 212, &u64::from(port).to_le_bytes());
+            }
+        };
+        assert_eq!(timer(&extended(1, 0x1808)), Some(Timer { port: 0x1808, wide: false }));
+        assert_eq!(timer(&extended(0, 0x1808)), Some(Timer { port: 0x608, wide: false }));
+        assert_eq!(timer(&|t| t[113] |= 1), Some(Timer { port: 0x608, wide: true })); // TMR_VAL_EXT
+        assert_eq!(timer(&|t| t[91] = 0), None);
+        assert_eq!(timer(&|t| t[76..80].fill(0)), None);
+        assert_eq!(timer(&|t| t[78] = 1), None); // beyond the last port
+        assert_eq!(timer(&|t| t[114] |= 1 << 4), None); // HW_REDUCED_ACPI
+    }
+
+    #[test]
+    fn a_short_table_from_an_old_version_is_enough() {
+        let mut ram = computer(|_| ());
+        table(&mut ram, FADT, b"FACP", 132);
+        assert_eq!(parse(&ram).unwrap().timer, Some(Timer { port: 0x608, wide: false }));
+        table(&mut ram, FADT, b"FACP", 116);
+        assert_eq!(parse(&ram).unwrap().reset, None);
+        assert!(parse(&ram).unwrap().timer.is_some());
+    }
+
+    #[test]
+    fn damaged_tables_are_not_trusted() {
+        let good = computer(|_| ());
+        assert!(parse(&good).is_some());
+        for (what, at) in [("root", ROOT + 24), ("list", LIST + 44), ("table", FADT + 120)] {
+            let mut ram = good.clone();
+            ram[at] ^= 1;
+            assert_eq!(parse(&ram), None, "{what}");
+        }
+        for (at, start, len, checksum) in [(ROOT, ROOT, 36, 32), (LIST, LIST, 52, 9), (FADT, FADT, 276, 9)] {
+            let mut ram = good.clone();
+            ram[at] ^= 1; // wrong signature, right checksum
+            fix_checksum(&mut ram, start, len, checksum);
+            assert_eq!(parse(&ram), None, "signature at {at:#x}");
+        }
+        for (at, len) in [(ROOT + 20, 0u32), (ROOT + 20, u32::MAX), (LIST + 4, 0), (LIST + 4, u32::MAX)] {
+            let mut ram = good.clone();
+            put(&mut ram, at, &len.to_le_bytes());
+            assert_eq!(parse(&ram), None, "length {len} at {at:#x}");
+        }
+        assert_eq!(parse(&good[..FADT + 100]), None);
+        assert_eq!(parse(&[]), None);
+        assert_eq!(fixed_description(u64::MAX, |_, _| None), None);
+    }
+
+    #[test]
+    fn garbage_never_panics() {
+        let good = computer(|_| ());
+        let mut seed = 1u32;
+        let mut random = || {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed >> 8) as usize
+        };
+        for round in 0..20_000 {
+            let mut ram = good.clone();
+            for _ in 0..1 + random() % 4 {
+                ram[random() % SIZE] = random() as u8;
+            }
+            // Valid checksums let the damage reach further in.
+            fix_checksum(&mut ram, FADT, 276, 9);
+            fix_checksum(&mut ram, LIST, 52, 9);
+            let _ = format!("{round} {:?}", parse(&ram));
+        }
+    }
+
+    #[test]
+    fn the_timer_may_wrap_between_readings() {
+        let narrow = Timer { port: 0, wide: false };
+        assert_eq!(narrow.ticks_between(100, 250), 150);
+        assert_eq!(narrow.ticks_between(0xff_fff0, 0x10), 0x20);
+        assert_eq!(narrow.ticks_between(0xabff_fff0, 0x10), 0x20); // reserved bits are ignored
+        assert_eq!(Timer { port: 0, wide: true }.ticks_between(0xffff_fff0, 0x10), 0x20);
+    }
+}
