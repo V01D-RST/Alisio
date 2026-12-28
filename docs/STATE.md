@@ -14,7 +14,8 @@ Todo en QEMU y **sin probar en hardware real**.
 - **Protección de memoria comprobada:** no se puede escribir en código ni en constantes, ni ejecutar datos, ni usar la
   dirección cero; la pila tiene página de guarda.
 - **Imagen:** GPT y FAT32 generados por `xtask`, aceptados por `sgdisk`, `fsck.fat` y `mtools`.
-- **Script de inventario:** 41 pruebas con datos simulados, y una ejecución real en Windows en cada cambio.
+- **Script de inventario:** 41 pruebas con datos simulados, y una ejecución real en Windows (máquina virtual, PowerShell
+  5.1) en cada cambio. Batería, panel táctil y NVIDIA, solo con datos simulados.
 
 ## Límites conocidos
 

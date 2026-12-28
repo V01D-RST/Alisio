@@ -4,7 +4,8 @@
 que escribe es su informe. No necesita permisos de administrador y no recoge números de serie, claves,
 direcciones MAC, nombres de usuario ni el nombre del equipo.
 
-**Estado:** probado con datos simulados en PowerShell 7 sobre Linux. Sin probar en Windows real.
+**Estado:** cada cambio se prueba con datos simulados y en un Windows real de GitHub, con PowerShell 5.1. Es una máquina
+virtual, sin batería, panel táctil ni NVIDIA: esas partes siguen sin probar en hardware real.
 
 ## Cómo usarlo
 

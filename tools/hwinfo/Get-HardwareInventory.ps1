@@ -43,6 +43,14 @@ function Invoke-Section([string]$Name, [scriptblock]$Body) {
     }
 }
 
+# Same, for a single value. A section that fails returns "nothing", which Windows
+# PowerShell 5.1 writes to JSON as {} instead of null.
+function Read-Value([string]$Name, [scriptblock]$Body) {
+    $value = Invoke-Section $Name $Body
+    if ($null -eq $value) { return $null }
+    $value
+}
+
 # Every query names its columns, so sensitive ones are never requested.
 function Read-Cim([string]$Query, [string]$Namespace = 'root\cimv2') {
     Get-CimInstance -Query $Query -Namespace $Namespace
@@ -92,7 +100,7 @@ function Get-Bus([string[]]$Prefixes) {
 
 $report = [ordered]@{ schema = 'alisio-hwinfo/1'; laptop = $Laptop; label = $Label }
 
-$report.system = Invoke-Section 'system' {
+$report.system = Read-Value 'system' {
     $cs = Read-Cim 'SELECT Manufacturer, Model, SystemFamily, SystemSKUNumber, HypervisorPresent FROM Win32_ComputerSystem'
     $bios = Read-Cim 'SELECT SMBIOSBIOSVersion, ReleaseDate FROM Win32_BIOS'
     $board = Read-Cim 'SELECT Product FROM Win32_BaseBoard'
@@ -106,7 +114,7 @@ $report.system = Invoke-Section 'system' {
     }
 }
 
-$report.cpu = Invoke-Section 'cpu' {
+$report.cpu = Read-Value 'cpu' {
     $cpu = @(Read-Cim ('SELECT Name, Description, NumberOfCores, NumberOfLogicalProcessors, L2CacheSize, L3CacheSize, ' +
             'VirtualizationFirmwareEnabled, SecondLevelAddressTranslationExtensions FROM Win32_Processor'))[0]
     # Derived, assuming P-cores have 2 threads and E-cores 1: 2P + E = threads, P + E = cores.
@@ -132,15 +140,15 @@ $report.memory = @(Invoke-Section 'memory' {
     })
 
 $firmware = [ordered]@{ type = $env:firmware_type; secureBoot = $null; dmaProtection = $null; bitLocker = $null }
-$firmware.secureBoot = Invoke-Section 'secureBoot' {
+$firmware.secureBoot = Read-Value 'secureBoot' {
     (Get-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\SecureBoot\State').UEFISecureBootEnabled -eq 1
 }
-$firmware.dmaProtection = Invoke-Section 'dmaProtection' {
+$firmware.dmaProtection = Read-Value 'dmaProtection' {
     # AvailableSecurityProperties value 3 = DMA protection (an IOMMU is present and usable).
     $dg = Read-Cim 'SELECT AvailableSecurityProperties FROM Win32_DeviceGuard' 'root\Microsoft\Windows\DeviceGuard'
     @($dg.AvailableSecurityProperties) -contains 3
 }
-$firmware.bitLocker = Invoke-Section 'bitlocker' {
+$firmware.bitLocker = Read-Value 'bitlocker' {
     # Shell property: 1 = on, 2 = off, anything else is reported as is. No key material is involved.
     $code = (New-Object -ComObject Shell.Application).NameSpace($env:SystemDrive).Self.ExtendedProperty('System.Volume.BitLockerProtection')
     switch ($code) { 1 { 'on' } 2 { 'off' } default { "code $code" } }
@@ -224,8 +232,8 @@ $report.touchpads = @(Invoke-Section 'touchpads' {
     })
 
 $report.battery = [ordered]@{
-    designedCapacity = Invoke-Section 'batteryDesign' { @(Read-Cim 'SELECT DesignedCapacity FROM BatteryStaticData' 'root\wmi')[0].DesignedCapacity }
-    fullCapacity     = Invoke-Section 'batteryFull' { @(Read-Cim 'SELECT FullChargedCapacity FROM BatteryFullChargedCapacity' 'root\wmi')[0].FullChargedCapacity }
+    designedCapacity = Read-Value 'batteryDesign' { @(Read-Cim 'SELECT DesignedCapacity FROM BatteryStaticData' 'root\wmi')[0].DesignedCapacity }
+    fullCapacity     = Read-Value 'batteryFull' { @(Read-Cim 'SELECT FullChargedCapacity FROM BatteryFullChargedCapacity' 'root\wmi')[0].FullChargedCapacity }
 }
 $report.sleep = @(Invoke-Section 'sleep' { powercfg.exe /a | ForEach-Object { "$_".Trim() } | Where-Object { $_ } })
 

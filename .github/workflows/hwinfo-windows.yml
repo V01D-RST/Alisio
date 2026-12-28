@@ -31,6 +31,7 @@ jobs:
           $report = $text | ConvertFrom-Json
           if ($report.cpu.name -notmatch 'Intel|AMD') { throw 'no CPU name' }
           if (@($report.pci).Count -lt 1 -and @($report.acpi).Count -lt 1) { throw 'no devices' }
+          if ($text -match '\{\s*\}') { throw 'a missing value was written as {} instead of null' }
           # Sections a virtual machine cannot answer may fail; these must not.
           $required = 'system', 'cpu', 'memory', 'pnp', 'disks', 'gpus', 'network', 'pci', 'usb', 'acpi', 'sleep'
           $broken = @($report.errors | Where-Object { $required -contains $_.section })
