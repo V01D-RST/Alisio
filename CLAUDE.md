@@ -27,7 +27,7 @@ Sistema operativo de escritorio x86_64 con kernel propio. Especificación comple
 tools/setup-dev.sh      # una vez por sesión en la nube: QEMU, OVMF y utilidades
 cargo xtask check       # formato, avisos, pruebas unitarias y escenarios de QEMU; lo mismo que CI
 cargo xtask test        # igual, sin formato ni avisos
-cargo xtask boot        # solo los escenarios de QEMU
+cargo xtask boot        # solo los escenarios de QEMU; `boot crash` elige los que tengan ese texto en el nombre
 cargo xtask run         # arranca una vez y muestra el puerto serie; `run test=null` provoca un fallo
 cargo fmt --all
 pwsh -NoProfile -File tools/hwinfo/tests/Test-HardwareInventory.ps1
@@ -36,6 +36,8 @@ pwsh -NoProfile -File tools/hwinfo/tests/Test-HardwareInventory.ps1
 ## Dónde está cada cosa
 
 - `abi/src/boot.rs`: contrato entre cargador y kernel. Al cambiarlo, subir `VERSION`.
+- `abi/src/crash_log.rs`: formato del registro que sobrevive al reinicio. Lo escribe el kernel y lo guarda
+  `boot/src/crash_report.rs`, el único código que escribe en un disco.
 - `boot/`: lógica probada en `lib.rs`; lo que toca el firmware, en `main.rs`, `firmware.rs` y `uefi.rs`.
 - `kernel/core/`: lógica sin hardware, con pruebas. `kernel/arch/x86_64/`: instrucciones y puertos.
 - `kernel/core/src/font.txt`: la fuente del kernel, dibujada a mano. `xtask` la usa para leer las capturas de pantalla, que
