@@ -2,14 +2,17 @@
 //! tables of the loader with the kernel's own.
 
 use core::ops::Range;
+use core::ptr::NonNull;
 
 use alisio_abi::boot::{BootInfo, DIRECT_MAP_BASE, FRAMEBUFFER_BASE, MemoryRegion, PAGE_SIZE, ram_ranges};
 use alisio_arch::cpu;
+use alisio_heap::PageSource;
 use alisio_kcore::memory::without;
 use alisio_kcore::page_allocator::{LOWEST, Layout, PageAllocator};
 use alisio_paging::{Access, FrameSource, MapError, PageTables, for_each_table};
 
 use crate::console::println;
+use crate::lock::Lock;
 use crate::stack;
 
 const DATA: Access = Access { writable: true, executable: false, write_combining: false };
@@ -17,10 +20,13 @@ const CONSTANTS: Access = Access { writable: false, ..DATA };
 const CODE: Access = Access { executable: true, ..CONSTANTS };
 const SCREEN: Access = Access { write_combining: true, ..DATA };
 
+/// All the memory that is free. `None` until [`take_over`].
+pub static PAGES: Lock<Option<PageAllocator<'static>>> = Lock::new(None);
+
 /// # Safety
 /// Only once, on the boot stack. `info` and `regions` must be what the loader left, already
 /// checked, and nothing else may be using the memory they call usable.
-pub unsafe fn take_over(info: &BootInfo, regions: &[MemoryRegion]) -> PageAllocator<'static> {
+pub unsafe fn take_over(info: &BootInfo, regions: &[MemoryRegion]) {
     // SAFETY: promised by the caller.
     let mut pages = unsafe { free_memory(regions) };
     let before = pages.free_pages();
@@ -42,7 +48,8 @@ pub unsafe fn take_over(info: &BootInfo, regions: &[MemoryRegion]) -> PageAlloca
     // Each one is freed after the last time it is read.
     unsafe { for_each_table(old_root, direct_map, &mut free) };
     println!("page tables: {} KiB, {} KiB from the loader freed", ours * 4, freed * 4);
-    pages
+    println!("free memory: {} MiB", (pages.free_pages() * PAGE_SIZE) >> 20);
+    *PAGES.try_lock().expect("nothing else runs yet") = Some(pages);
 }
 
 /// Where the kernel sees a physical address, if it is RAM.
@@ -107,6 +114,27 @@ fn kernel_parts() -> impl Iterator<Item = (Range<u64>, Access)> {
     [(text..rodata, CODE), (rodata..data, CONSTANTS), (data..end, DATA)]
         .into_iter()
         .chain(stack::all().map(|stack| (stack, DATA)))
+}
+
+/// [`PAGES`], as the heap needs them.
+pub struct KernelPages;
+
+// SAFETY: the allocator hands out each block of RAM once, aligned to its size, and all of
+// them are in the direct map.
+unsafe impl PageSource for KernelPages {
+    fn allocate(&mut self, order: usize) -> Option<NonNull<u8>> {
+        let block = PAGES.try_lock()?.as_mut()?.allocate(order)?;
+        NonNull::new(direct_map(block).cast())
+    }
+
+    unsafe fn free(&mut self, block: NonNull<u8>, order: usize) {
+        let address = block.as_ptr() as u64 - DIRECT_MAP_BASE;
+        if let Some(mut pages) = PAGES.try_lock()
+            && let Some(pages) = &mut *pages
+        {
+            pages.free(address, order).expect("memory freed twice");
+        }
+    }
 }
 
 struct Frames<'a, 'b>(&'a mut PageAllocator<'b>);

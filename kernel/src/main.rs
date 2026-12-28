@@ -4,8 +4,11 @@
 #![no_std]
 #![no_main]
 
+extern crate alloc;
+
 mod console;
 mod crash;
+mod heap;
 mod lock;
 mod memory;
 mod restart;
@@ -13,7 +16,7 @@ mod restart;
 mod selftest;
 mod stack;
 
-use alisio_abi::boot::{BootInfo, DIRECT_MAP_BASE, MemoryRegion, PAGE_SIZE, PhysSlice};
+use alisio_abi::boot::{BootInfo, DIRECT_MAP_BASE, MemoryRegion, PhysSlice};
 use alisio_abi::qemu::EXIT_SUCCESS;
 use alisio_arch::{cpu, qemu};
 use alisio_kcore::cmdline;
@@ -70,12 +73,9 @@ extern "sysv64" fn kernel_main(boot_info: *const BootInfo) -> ! {
     );
     // SAFETY: this only happens once, and `usable_bytes` has checked the map. From here on,
     // the kernel uses free memory only through this allocator.
-    let mut pages = unsafe { memory::take_over(info, regions) };
-    println!("free memory: {} MiB", (pages.free_pages() * PAGE_SIZE) >> 20);
+    unsafe { memory::take_over(info, regions) };
     #[cfg(feature = "qemu")]
-    selftest::run(cmdline, info, &mut pages);
-    #[cfg(not(feature = "qemu"))]
-    let _ = &mut pages; // nobody needs memory yet
+    selftest::run(cmdline, info);
 
     println!("boot complete, nothing else to do yet");
     qemu::exit(EXIT_SUCCESS);

@@ -163,6 +163,17 @@ const SCENARIOS: &[Scenario] = &[
         ..BOOT
     },
     Scenario {
+        name: "the heap works, also after running out of memory",
+        cmdline: "test=heap",
+        output: &["self-test: collections work", "self-test: ran out of memory", "boot complete"],
+        ..BOOT
+    },
+    crash(
+        "running out of memory where it cannot be handled is reported",
+        "test=out-of-memory",
+        &["KERNEL PANIC", "memory allocation of 1048576 bytes failed", "Take a photo of this screen"],
+    ),
+    Scenario {
         name: "the kernel lets go of what the loader mapped for the switch",
         cmdline: "test=lower-half",
         output: &["self-test: the lower half is empty", "boot complete"],
@@ -274,7 +285,8 @@ pub fn run_all(filter: &str) -> Result<(), String> {
 }
 
 fn run(scenario: &Scenario, artifacts: &Artifacts, release: &Artifacts) -> Result<(), String> {
-    let id = scenario.name.replace(' ', "-");
+    // QEMU gives a meaning to commas in file names.
+    let id = scenario.name.replace(|c: char| !c.is_ascii_alphanumeric(), "-");
     let dir = build::output_dir()?;
     let (disk, variables) = (dir.join(format!("{id}.img")), dir.join(format!("{id}.vars")));
     let kernel = match scenario.kernel {
