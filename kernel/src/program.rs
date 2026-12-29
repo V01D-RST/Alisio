@@ -1,23 +1,25 @@
-//! Runs programs. Each one is a thread of the kernel, that lets the program use the CPU and
-//! attends to whatever makes it stop.
+//! Loads the first program, and lets the threads of all of them use the CPU: see also
+//! `process`.
 
+use alloc::sync::Arc;
 use core::fmt;
+use core::ops::Range;
 use core::sync::atomic::Ordering;
 
 use alisio_abi::boot::PAGE_SIZE;
-use alisio_abi::program::{ADDRESSES, STACK_END, STACK_SIZE};
+use alisio_abi::program::{ADDRESSES, Error, Rights, STACK_END, STACK_SIZE};
 use alisio_arch::cpu;
 use alisio_arch::extended::ExtendedState;
-use alisio_arch::gateway::{self, CALL, Registers, Settings, Stop};
+use alisio_arch::gateway::{self, Registers, Settings, Stop};
 use alisio_elf::image::{self, ImageError};
 use alisio_elf::{Elf, ElfError};
 use alisio_kcore::cpu::Feature;
-use alisio_kcore::exception::Exception;
-use alisio_paging::MapError;
 
 use crate::console::println;
-use crate::space::{self, Space};
-use crate::{calls, cpus, interrupts, memory, threads};
+use crate::memory::Room;
+use crate::process::{Ending, Name, Process};
+use crate::space::{self, Memory, Space};
+use crate::{cpus, interrupts, memory};
 
 /// What the CPU must have. All those of the last ten years do.
 const NEEDED: [(Feature, &str); 2] = [(Feature::Xsave, "xsave"), (Feature::Fsgsbase, "fsgsbase")];
@@ -74,15 +76,39 @@ pub struct Presence {
     extended: ExtendedState,
     /// The CPU has `extended`, and may be changing it.
     is_loaded: bool,
+    /// Page tables of the program, and the number of its space.
+    program_root: u64,
+    space: u64,
     /// Page tables for the thread, while it is in the kernel.
     pub root: u64,
 }
 
 impl Presence {
+    /// For a thread that will only be in `space`.
+    pub fn new(space: &Space) -> Self {
+        let program_root = space.root();
+        let root = if space::is_kernel_hidden() { memory::kernel_root() } else { program_root };
+        Self { extended: ExtendedState::INITIAL, is_loaded: false, program_root, space: space.id(), root }
+    }
+
+    /// Before this CPU uses the page tables of the program, if another thread was here.
+    ///
+    /// # Safety
+    /// Interrupts must be off, on the CPU where the thread is going to run.
+    pub unsafe fn arrive(&self) {
+        let this = cpus::current();
+        // From here on, `Space::unmap` tells this CPU.
+        let is_another = this.last_space.swap(self.space, Ordering::SeqCst) != self.space;
+        if is_another && this.protection.get().is_some_and(|p| p.barrier) {
+            // SAFETY: ring 0, and the CPU has it.
+            unsafe { cpu::forget_jumps() };
+        }
+    }
+
     /// Before another thread uses the CPU.
     ///
     /// # Safety
-    /// Interrupts must be off, on the CPU where the thread is.
+    /// As [`Self::arrive`].
     pub unsafe fn leave(&mut self) {
         if core::mem::take(&mut self.is_loaded) {
             // SAFETY: promised by the caller, and only CPUs that are ready run programs.
@@ -93,12 +119,39 @@ impl Presence {
     /// Before the program runs.
     ///
     /// # Safety
-    /// As [`Self::leave`].
+    /// As [`Self::arrive`].
     unsafe fn enter(&mut self) {
         if !core::mem::replace(&mut self.is_loaded, true) {
             // SAFETY: as in `leave`.
             unsafe { self.extended.restore() };
         }
+    }
+
+    /// Lets the program run until it needs something. Returns what, and the address that it
+    /// could not use, if that was the reason. Interrupts have already been attended to.
+    ///
+    /// # Safety
+    /// Between `threads::enter_program`, with the same `presence`, and `threads::leave_program`.
+    /// The space must still exist.
+    pub unsafe fn resume(presence: *mut Self, registers: &mut Registers) -> (Stop, u64) {
+        // From here on, this thread stays on this CPU.
+        cpu::disable_interrupts();
+        // SAFETY: promised by the caller, and interrupts are off. The CPU has gone through
+        // `prepare_this_cpu`, or `start` would have stopped. The space only has memory for the
+        // program, and `space::prepare` has added what is necessary.
+        let (stop, fault_address) = unsafe {
+            (*presence).enter();
+            let roots = space::is_kernel_hidden().then(|| ((*presence).program_root, memory::kernel_root()));
+            let stop = gateway::run(registers, roots);
+            (stop, cpu::fault_address())
+        };
+        if interrupts::is_interrupt(stop.vector) {
+            // Another thread may run before this returns.
+            interrupts::handle(stop.vector as u8);
+        }
+        // SAFETY: they have handlers, and nothing is locked.
+        unsafe { cpu::enable_interrupts() };
+        (stop, fault_address)
     }
 }
 
@@ -120,38 +173,19 @@ impl fmt::Display for LoadError {
     }
 }
 
-impl From<MapError> for LoadError {
-    fn from(e: MapError) -> Self {
+impl From<Error> for LoadError {
+    fn from(e: Error) -> Self {
         // `image::check` rules out the other reasons.
-        assert_eq!(e, MapError::OutOfMemory);
+        assert_eq!(e, Error::OUT_OF_MEMORY);
         Self::OutOfMemory
     }
 }
 
-/// How a program ended.
-pub enum Ending {
-    /// By itself, with this code.
-    Exit(u64),
-    /// Because of a mistake.
-    Fault { cause: Exception, registers: Registers },
-}
-
-impl fmt::Display for Ending {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        match self {
-            Self::Exit(code) => write!(f, "ended with code {code}"),
-            Self::Fault { cause, registers } => {
-                let stop = Stop { vector: cause.vector, error_code: cause.error_code };
-                write!(f, "failed: {cause}\n{}", registers.frame(stop))
-            }
-        }
-    }
-}
-
+/// A program that has not started yet.
 pub struct Program {
-    /// For the log.
-    pub name: &'static str,
-    pub space: Space,
+    pub process: Arc<Process>,
+    pub space: Arc<Space>,
+    /// What its first thread starts with.
     pub registers: Registers,
 }
 
@@ -163,75 +197,36 @@ impl Program {
         // With a page in between that is never mapped.
         let allowed = ADDRESSES.start..stack.start - PAGE_SIZE;
         image::check(&elf, allowed).map_err(LoadError::Refused)?;
-        let mut space = Space::new()?;
+        let _room = Room::new(Room::SMALL).ok_or(LoadError::OutOfMemory)?;
+        let space = Space::new()?;
+        let add = |addresses: Range<u64>, contents: &[u8], rights| {
+            let mut memory = Memory::new(addresses.end - addresses.start)?;
+            memory.fill(contents);
+            space.map(addresses, &Arc::new(memory), 0, rights)
+        };
         for segment in elf.segments().filter(|s| s.mem_size > 0) {
             let end = (segment.vaddr + segment.mem_size).next_multiple_of(PAGE_SIZE);
-            space.add(segment.vaddr..end, segment.writable, segment.executable)?;
-            space.fill(segment.vaddr, segment.data).expect("it has just been added");
+            let mut rights = Rights::READ;
+            if segment.writable {
+                rights = rights.and(Rights::WRITE);
+            }
+            if segment.executable {
+                rights = rights.and(Rights::EXECUTE);
+            }
+            add(segment.vaddr..end, segment.data, rights)?;
         }
-        space.add(stack, true, false)?;
+        add(stack, &[], Rights::READ.and(Rights::WRITE))?;
         let registers = Registers { rip: elf.entry(), rsp: STACK_END, rdi: argument, ..Registers::default() };
-        Ok(Self { name, space, registers })
+        let space = Arc::new(space);
+        let process = Process::new(Name { family: name, number: 0 }, space.clone())?;
+        Ok(Self { process: Arc::new(process), space, registers })
     }
 
-    /// Runs the program in this thread until it ends.
-    pub fn run(mut self) -> Ending {
-        let is_hidden = space::is_kernel_hidden();
-        let root = if is_hidden { memory::kernel_root() } else { self.space.root() };
-        let mut presence = Presence { extended: ExtendedState::INITIAL, is_loaded: false, root };
-        let presence = &raw mut presence;
-        // SAFETY: it stays where it is until this thread says that it has gone, and nothing uses
-        // it in any other way. The tables have all of the kernel.
-        unsafe { threads::enter_program(presence) };
-        let ending = loop {
-            // SAFETY: as above.
-            let (stop, fault_address) = unsafe { self.resume(presence) };
-            match stop.vector {
-                CALL => {
-                    if let Some(ending) = calls::answer(&mut self) {
-                        break ending;
-                    }
-                }
-                vector if interrupts::is_interrupt(vector) => (),
-                vector => {
-                    let error_code = stop.error_code;
-                    let cause = Exception { vector, error_code, fault_address, stack_guard: 0..0 };
-                    break Ending::Fault { cause, registers: self.registers.clone() };
-                }
-            }
-        };
-        threads::leave_program();
-        ending
-    }
-
-    /// Lets the program run until it needs something. Returns what, and the address that it
-    /// could not use, if that was the reason. Interrupts have already been attended to.
-    ///
-    /// # Safety
-    /// Only from [`Self::run`].
-    unsafe fn resume(&mut self, presence: *mut Presence) -> (Stop, u64) {
-        // From here on, this thread stays on this CPU.
-        cpu::disable_interrupts();
-        let this = cpus::current();
-        let roots = space::is_kernel_hidden().then(|| (self.space.root(), memory::kernel_root()));
-        // SAFETY: promised by the caller, and interrupts are off. The CPU has gone through
-        // `prepare_this_cpu`, or `start` would have stopped. The space only has memory for the
-        // program, and `space::prepare` has added what is necessary.
-        let (stop, fault_address) = unsafe {
-            (*presence).enter();
-            let is_another = this.last_space.swap(self.space.id(), Ordering::Relaxed) != self.space.id();
-            if is_another && this.protection.get().is_some_and(|p| p.barrier) {
-                cpu::forget_jumps();
-            }
-            let stop = gateway::run(&mut self.registers, roots);
-            (stop, cpu::fault_address())
-        };
-        if interrupts::is_interrupt(stop.vector) {
-            // Another thread may run before this returns.
-            interrupts::handle(stop.vector as u8);
-        }
-        // SAFETY: they have handlers, and nothing is locked.
-        unsafe { cpu::enable_interrupts() };
-        (stop, fault_address)
+    /// Runs the program, with its first thread in this one, until it ends.
+    pub fn run(self) -> Ending {
+        let Self { process, space, registers } = self;
+        // So that its memory is free when it ends.
+        drop(space);
+        process.run_first(registers)
     }
 }

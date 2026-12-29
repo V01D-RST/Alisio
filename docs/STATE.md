@@ -16,7 +16,8 @@ Fase actual: **1, kernel**. La fase 0 está cerrada y fusionada.
 | 10. Hilos y planificador | Hecha |
 | 11. Interfaz nativa, solo diseño | Hecha: [decisión 0007](adr/0007-interfaz-nativa.md) |
 | 12. Entrada al sistema y espacios de memoria separados | Hecha |
-| 13 a 17 | Sin empezar, ver [la lista](fase-1-tareas.md) |
+| 13. Objetos con permisos | Hecha |
+| 14 a 17 | Sin empezar, ver [la lista](fase-1-tareas.md) |
 
 ## Funciona
 
@@ -55,10 +56,11 @@ Todo en QEMU y **sin probar en hardware real**.
   informe. Usa el modo moderno del controlador (x2APIC) si la CPU lo tiene.
 - **Reloj y temporizador:** el reloj es el contador de la CPU, con la frecuencia que ella declara o, si no la declara,
   medida con el reloj ACPI. El temporizador usa TSC-deadline si existe y, si no, la cuenta atrás del APIC. En cada arranque se
-  comprueba que funciona. Un temporizador de 1 ms cuenta bien durante medio segundo con los dos métodos y en los dos modos.
+  comprueba que funciona, sin confundir uno que llega tarde con uno parado. Un temporizador de 1 ms cuenta bien durante medio
+  segundo con los dos métodos y en los dos modos.
 - **Varios núcleos:** el kernel arranca todos los que el firmware da por activos, cada uno con sus pilas, sus datos y su
-  temporizador. Probado con 1, 4 y 8, y con números salteados. En las pruebas se reparten trabajo y usan a la vez el montón,
-  la memoria y el registro. Si uno no responde, el arranque sigue sin él y lo dice.
+  temporizador. Probado con 1, 4 y 8, con 16 y 24 GB, como el Lenovo, y con números salteados. En las pruebas se reparten trabajo
+  y usan a la vez el montón, la memoria y el registro. Si uno no responde, el arranque sigue sin él y lo dice.
 - **Mismo reloj en todos los núcleos:** al arrancar se compara el de cada uno con el del primero. Si difiere y la CPU lo
   permite, se corrige; si no, ese núcleo no se usa, porque el tiempo daría saltos al cambiar de núcleo.
 - **Fallos con varios núcleos:** el primero que falla detiene a los demás y hace el único informe, que dice en qué núcleo
@@ -69,11 +71,23 @@ Todo en QEMU y **sin probar en hardware real**.
 - **Planificador:** reparte las CPU según lo que cada hilo ha usado ([decisión 0006](adr/0006-planificador.md)). Probado
   durante un minuto en QEMU, con más hilos que CPU, y con simulaciones de los tres portátiles. Los hilos normales prefieren
   los núcleos P; los de segundo plano, los E.
-- **Programas:** el kernel ejecuta el primero, `\ALISIO\INIT.ELF`, que por ahora saluda y termina. Cada programa tiene su
-  memoria y su pila, y corre en un hilo que puede cambiar de CPU. Sus registros, también los SSE y AVX, se conservan. Probado
-  con 12 programas a la vez en 4 CPU, y sin memoria suficiente para otro.
-- **Llamadas al sistema:** con `SYSCALL`, como dice la decisión 0007. Hay dos: terminar y escribir en el registro. Un número
-  desconocido, una dirección que no es del programa o un texto erróneo devuelven un error.
+- **Programas:** el kernel ejecuta el primero, `\ALISIO\INIT.ELF`, que por ahora saluda y termina. Los demás los crea un
+  programa con llamadas: el de las pruebas lanza copias de sí mismo. Cada uno tiene su memoria y uno o varios hilos, que pueden
+  cambiar de CPU. Sus registros, también los SSE y AVX, se conservan. Probado con 12 programas a la vez en 4 CPU, y sin memoria
+  suficiente para otro.
+- **Llamadas al sistema:** con `SYSCALL`, como dice la decisión 0007. Hay 13. Un número desconocido, una dirección que no es del
+  programa o un argumento erróneo devuelven un error.
+- **Objetos con permisos:** proceso, hilo, memoria y espacio de memoria. Un programa solo puede usar los que le han dado, y cada
+  identificador dice para qué. Los permisos se quitan, nunca se añaden. Usar uno ajeno, cerrado, sin permiso o de otro tipo da el
+  error que toca, también con decenas de miles de llamadas al azar que la prueba compara con lo que debería pasar.
+- **Memoria compartida:** varios programas pueden ver la misma, cada uno con sus permisos. Nunca hay memoria en la que se pueda
+  escribir y ejecutar a la vez desde el mismo sitio.
+- **Quitar memoria a un programa:** cuando la llamada termina, ningún hilo puede usarla ya, en ninguna CPU. Probado con un hilo
+  que la usa sin parar mientras otro la quita, y con seis hilos que cambian el mismo espacio a la vez.
+- **Terminar un programa:** se puede en cualquier momento, aunque tenga varios hilos en medio de llamadas. Devuelve toda su
+  memoria, y quien tenga su proceso puede saber cómo acabó.
+- **Memoria reservada para el kernel:** los programas no pueden quedarse con los últimos 4 MiB. Probado con cinco que piden a la
+  vez toda la que pueden: reciben un error y el kernel sigue.
 - **Lo que un programa hace mal solo termina ese programa:** probado con 40 instrucciones prohibidas o erróneas y con
   accesos a memoria del kernel, a su propio código y a direcciones imposibles. El registro dice la causa y los registros.
 - **El kernel fuera del alcance de los programas:** en CPU con Meltdown, sus tablas solo tienen el código de entrada, la tabla
@@ -111,14 +125,20 @@ Todo en QEMU y **sin probar en hardware real**.
   - En CPU con Meltdown, durante unas pocas instrucciones un programa podría ver el registro RAX de otro que entra al kernel en
     otra CPU, y dónde estaba.
 - **Coste de las protecciones, sin medir:** en el HP cada llamada cambia de tablas dos veces y vacía la caché de direcciones.
-  Usar PCID lo evitaría en parte. Se medirá en las tareas 16 y 17, y solo entonces se decidirá.
+  Usar PCID lo evitaría en parte. Se medirá con la tarea 16 cuando el HP esté disponible, y solo entonces se decidirá.
 - Los programas se compilan sin SSE por ahora, aunque pueden usarlo. No se les ofrece AVX-512 ni otros registros más nuevos.
-  Cada uno tiene un solo hilo y siempre las mismas direcciones.
+  El primero siempre tiene las mismas direcciones.
+- **Objetos:**
+  - La memoria se reserva entera al crearla, no al usarla, y cada objeto tiene como mucho 1 GiB.
+  - Un programa puede dejar sin memoria a los demás, y los hijos siguen vivos si su padre termina. Los límites y el cierre en
+    grupo llegan con `Group`, en la fase 2.
+  - Un hilo que solo calcula tarda hasta 3 ms en enterarse de que su programa ha terminado.
+  - Las tablas de páginas de un espacio no se liberan hasta que se libera el espacio.
 - El kernel necesita `XSAVE` y `FSGSBASE` para ejecutar programas. Los tres portátiles los tienen; sin ellos, se detiene y lo
   explica.
 - Los datos de CPU de las pruebas salen del inventario del HP, de las tablas de Intel y de registros públicos de equipos
-  iguales o parecidos; los del Lenovo y el MSI están por confirmar. En QEMU no hay núcleos P y E: distinguirlos solo está
-  probado con datos simulados, y repartir hilos entre ellos, con CPU que fingen ser de cada tipo.
+  iguales o parecidos. Los inventarios del HP y el Lenovo confirman el modelo de CPU; falta el del MSI. En QEMU no hay núcleos
+  P y E: distinguirlos solo está probado con datos simulados, y repartir hilos entre ellos, con CPU que fingen ser de cada tipo.
 - **Planificador:** todavía no usa Intel Thread Director, que QEMU no imita. Una CPU ocupada recibe una interrupción cada
   3 ms aunque nadie más la quiera. La espera es con `hlt`; los estados que más batería ahorran llegarán con la gestión de
   energía.
@@ -135,7 +155,7 @@ Todo en QEMU y **sin probar en hardware real**.
 - Las pantallas con un formato de color poco habitual, o a las que el firmware no da acceso directo, no se usan. El cargador
   lo avisa.
 - El modo de escritura rápida en pantalla (*write-combining*) no se nota en QEMU: su efecto solo se verá en los portátiles.
-- La imagen de `cargo xtask image` ya muestra el registro en pantalla, pero la primera prueba en el HP es la tarea 17.
+- La imagen de `cargo xtask image` ya muestra el registro en pantalla, pero la primera prueba en un portátil es la tarea 17.
 - **Informe en el USB:** hay que comprobar en cada portátil que el firmware conserva la RAM al reiniciar. En QEMU tampoco se
   puede comprobar que los datos salen de la caché de la CPU a la RAM antes de reiniciar.
 - Tras un fallo hay que volver a elegir el USB en el menú de arranque si el equipo no lo hace solo. No se puede fijar sin
@@ -144,16 +164,21 @@ Todo en QEMU y **sin probar en hardware real**.
 - Si el equipo se reinicia sin que el kernel detecte el fallo, no hay informe.
 - No hay bloques contiguos de más de 2 MiB, así que una lista del kernel no puede pasar de ese tamaño.
 - **Sustitutos temporales (`STUB`):** la llamada `LOG`, con la que cualquier programa escribe en el registro del kernel. Desaparece
-  cuando un programa pueda recibir un canal para eso (tareas 13 a 15).
+  cuando un programa pueda recibir un canal para eso (tareas 14 y 15). En `probe`, que solo se usa en las pruebas, esperar a
+  otro programa gasta CPU hasta que existan las esperas (tarea 14).
 
 ## Siguiente paso
 
-Tarea 13: objetos con permisos.
+Tarea 14: canales, esperas y futex.
 
 ## Pendiente del usuario
 
-- Ejecutar el [script de inventario](../tools/hwinfo/README.md) en el Lenovo y el MSI, cuando pueda. El del HP está en
+- Probar en el HP cuando esté disponible. La fase 1 se cierra con el Lenovo ([`SPEC.md`](SPEC.md), sección 14). Hasta entonces
+  quedan sin comprobar el aislamiento contra Meltdown en una CPU que lo necesita y el coste de las llamadas, y sin decidir si usar
+  PCID.
+- Ejecutar el [script de inventario](../tools/hwinfo/README.md) en el MSI, cuando pueda. Los del HP y el Lenovo están en
   [`HARDWARE.md`](HARDWARE.md).
+- Antes de probar en el Lenovo: copia de seguridad, y mirar si el cifrado del dispositivo está activo y guardar su clave.
 
 ## Datos del entorno en la nube
 

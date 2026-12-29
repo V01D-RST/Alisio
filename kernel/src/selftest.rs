@@ -11,7 +11,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::arch::{asm, naked_asm};
 use core::hint::{black_box, spin_loop};
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use alisio_abi::boot::{BootInfo, DIRECT_MAP_BASE, PAGE_SIZE};
 use alisio_arch::apic::LocalApic;
@@ -127,6 +127,12 @@ pub fn run(info: &BootInfo, acpi_clock: Option<AcpiClock>) {
         },
         "lower-half" => return check_lower_half(),
         "timer" => return count_ticks(&acpi_clock.expect("QEMU has one")),
+        "late-timer" => {
+            // All CPUs have already checked theirs.
+            assert!(LATE.load(Ordering::Relaxed) >= 10 + 2 * (cpus::working().count() - 1));
+            println!("self-test: a late timer is not a broken one");
+            return;
+        }
         "interrupted-registers" => return keep_registers_through_interrupts(),
         "interrupted-heap" => return use_heap_from_interrupts(),
         "noisy-devices" => return silence_what_the_firmware_left(),
@@ -426,8 +432,19 @@ unsafe extern "sysv64" fn hold_registers() -> u64 {
 /// Whether [`on_tick`] uses the heap.
 static ALLOCATE: AtomicBool = AtomicBool::new(false);
 
+/// How many times the timer has been late on purpose.
+static LATE: AtomicUsize = AtomicUsize::new(0);
+
 /// Runs inside the interrupt of the timer.
 pub fn on_tick() {
+    // Not for long: on a real CPU, the next one would always be waiting, and nothing else would run.
+    if is_running("late-timer") && time::ticks() <= 10 {
+        LATE.fetch_add(1, Ordering::Relaxed);
+        time::wait(150_000);
+    }
+    if is_running("dead-timer") {
+        time::stop_ticks();
+    }
     if ALLOCATE.load(Ordering::Relaxed) {
         drop(black_box(Box::new([0u8; 100])));
     }

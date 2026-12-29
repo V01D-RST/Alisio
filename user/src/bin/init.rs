@@ -4,7 +4,7 @@
 
 system::entry!(main);
 
-fn main(_: u64) -> u64 {
+fn main(_: u64) -> u32 {
     system::log!("hello from outside the kernel");
     0
 }

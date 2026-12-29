@@ -43,8 +43,11 @@ pwsh -NoProfile -File tools/hwinfo/tests/Test-HardwareInventory.ps1
   `probe` (el de las pruebas). Los permisos de cualquier ejecutable los comprueba `libs/elf/src/image.rs`.
 - `kernel/arch/x86_64/src/gateway.rs`: entrada y salida de los programas. Lo que haya en `Gateway`, en la sección `.entry` y en la
   IDT lo puede leer un programa en CPU con Meltdown: nada secreto ni de otro programa.
-- `kernel/src/program.rs` ejecuta programas, `calls.rs` atiende sus llamadas y `space.rs` es su memoria. Una dirección que viene de
-  un programa nunca se usa directamente: `Space::read`.
+- `kernel/src/program.rs` carga el primer programa y `process.rs` los ejecuta todos. `calls.rs` atiende sus llamadas. Los
+  identificadores están en `kernel/core/src/handles.rs`. Soltar un objeto puede liberar mucho: nunca con un `Lock` retenido.
+- `kernel/src/space.rs` es la memoria de los programas, y `kernel/core/src/regions.rs`, qué hay en cada dirección. Una dirección que
+  viene de un programa nunca se usa directamente: `Space::read`. Al quitar memoria, avisar a las demás CPU antes de liberarla.
+- Lo que se reserva por cuenta de un programa va con un `memory::Room`, para que al kernel siempre le quede memoria.
 - `libs/paging/`: tablas de páginas, para el cargador y el kernel. `kernel/src/memory.rs`: qué mapea el kernel y dónde.
 - `kernel/heap/`: el montón; `kernel/src/heap.rs` lo conecta a `alloc`. Si un tamaño viene de fuera del kernel, reservar con
   `try_reserve` y devolver el error: `Vec::push` y `Box::new` detienen el sistema si falta memoria.

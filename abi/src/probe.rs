@@ -1,6 +1,8 @@
 //! Contract between the tests of the kernel and `user/src/bin/probe.rs`, the program that they
-//! run instead of the first one: what it does depends on the number that it starts with.
-//! There is another number, the detail, in `rsi`.
+//! run instead of the first one: what it does depends on the number that it starts with. The
+//! lowest [`DETAIL_SHIFT`] bits choose, and the rest are a detail.
+
+pub const DETAIL_SHIFT: u32 = 8;
 
 /// Says hello, and ends with the detail as its code.
 pub const HELLO: u64 = 0;
@@ -14,3 +16,25 @@ pub const REGISTERS: u64 = 2;
 pub const STACKS: u64 = 3;
 /// Asks for something from outside the machine, and never ends.
 pub const WAIT: u64 = 4;
+/// Uses objects well and badly, by itself and with other processes.
+pub const OBJECTS: u64 = 5;
+/// Makes thousands of calls with numbers that are right, almost right or anything, and checks
+/// that each one only does what it can. The detail is the seed.
+pub const RANDOM: u64 = 6;
+/// Keeps all the memory that it can get. The detail is how many do the same at once: each one
+/// adds 1 to the number at [`HOARDERS`], which they share, when it is ready to start and when it
+/// has finished.
+pub const HOARD: u64 = 7;
+pub const HOARDERS: u64 = 0x1234_5000;
+/// Several threads make calls with the same objects at once, until somebody ends it. The detail
+/// is the seed.
+pub const STORM: u64 = 9;
+/// Has as many handles as it can, and still nothing is lost.
+pub const FULL: u64 = 10;
+/// A thread uses memory at [`REMOVED`] while another one removes it, so it must end in a page
+/// fault. If it ends with a code, the thread could still use it.
+pub const REMOVE: u64 = 8;
+pub const REMOVED: u64 = 0x1234_5000;
+
+/// From here on, what the program does when it is a child of itself.
+pub const CHILDREN: u64 = 100;

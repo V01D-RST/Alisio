@@ -63,6 +63,62 @@ pub unsafe fn take_over(info: &BootInfo, regions: &[MemoryRegion], processor: &C
     *PAGES.lock() = Some(pages);
 }
 
+/// Pages that programs cannot have, so that the kernel can always go on: the parts of it that
+/// cannot do without memory stop the system.
+pub const ONLY_FOR_KERNEL: u64 = 4 * 1024 * 1024 / PAGE_SIZE;
+
+/// Pages that are still free, but that some [`Room`] has. It only grows with [`PAGES`] locked.
+static PROMISED: AtomicU64 = AtomicU64::new(0);
+
+fn has_room(pages: &PageAllocator, wanted: u64) -> bool {
+    let kept = ONLY_FOR_KERNEL + PROMISED.load(Ordering::Relaxed);
+    pages.free_pages().checked_sub(kept).is_some_and(|free| free >= wanted)
+}
+
+/// A promise that some pages will be there. Whatever is done for a program has one before it uses
+/// any memory: if everybody checked what is free and then took it, together they could leave
+/// nothing for the kernel.
+pub struct Room(u64);
+
+impl Room {
+    /// The most that a call needs for small things: the stack of a thread, page tables, objects,
+    /// and lists of up to 32 KiB. [`KernelPages`] looks after larger ones.
+    pub const SMALL: u64 = 32;
+
+    /// `None` if that would leave the kernel without what is only for it.
+    pub fn new(count: u64) -> Option<Self> {
+        let pages = PAGES.lock();
+        has_room(pages.as_ref()?, count).then(|| {
+            PROMISED.fetch_add(count, Ordering::Relaxed);
+            Self(count)
+        })
+    }
+
+    /// One of the pages, empty. There are always as many as were promised.
+    pub fn take_page(&mut self) -> u64 {
+        self.0 = self.0.checked_sub(1).expect("more pages than were promised");
+        let mut pages = PAGES.lock();
+        let page = pages.as_mut().and_then(|pages| pages.allocate(0)).expect("it was promised");
+        PROMISED.fetch_sub(1, Ordering::Relaxed);
+        drop(pages);
+        // SAFETY: it is RAM, in the direct map, and it has just been given to us.
+        unsafe { direct_map(page).cast::<u8>().write_bytes(0, PAGE_SIZE as usize) };
+        page
+    }
+}
+
+impl Drop for Room {
+    fn drop(&mut self) {
+        PROMISED.fetch_sub(self.0, Ordering::Relaxed);
+    }
+}
+
+/// Gives back a page from [`Room::take_page`], or a page table.
+pub fn free_page(page: u64) {
+    let mut pages = PAGES.lock();
+    pages.as_mut().expect("it came from there").free(page, 0).expect("it is not free");
+}
+
 type Change<'a> = &'a mut PageTables<Frames<'a, 'static>>;
 
 /// Runs `change` on the kernel's own tables, which are the same for all the CPUs. It may add to
@@ -234,12 +290,21 @@ fn kernel_parts() -> impl Iterator<Item = (Range<u64>, Access)> {
 /// [`PAGES`], as the heap needs them.
 pub struct KernelPages;
 
+/// Blocks of up to 32 KiB can use what is only for the kernel.
+const LARGEST_NEEDED: usize = 3;
+
 // SAFETY: the allocator hands out each block of RAM once, aligned to its size, and all of
 // them are in the direct map.
 unsafe impl PageSource for KernelPages {
     fn allocate(&mut self, order: usize) -> Option<NonNull<u8>> {
-        let block = PAGES.lock().as_mut()?.allocate(order)?;
-        NonNull::new(direct_map(block).cast())
+        let mut pages = PAGES.lock();
+        let pages = pages.as_mut()?;
+        // What needs so much is a list that depends on programs. Whoever asks for it can go on
+        // without it, unlike with smaller blocks.
+        if order > LARGEST_NEEDED && !has_room(pages, 1 << order) {
+            return None;
+        }
+        NonNull::new(direct_map(pages.allocate(order)?).cast())
     }
 
     unsafe fn free(&mut self, block: NonNull<u8>, order: usize) {

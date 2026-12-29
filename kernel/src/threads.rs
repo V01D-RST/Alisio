@@ -148,6 +148,12 @@ pub fn spawn<F: FnOnce() + Send + 'static>(importance: Importance, job: F) -> Re
     Ok(Handle(id))
 }
 
+/// How many stacks there have been at once, at most: they are kept for other threads.
+#[cfg(feature = "qemu")]
+pub fn stacks() -> usize {
+    lock().stacks
+}
+
 fn new_stack() -> Result<Range<u64>, OutOfMemory> {
     let mut threads = lock();
     if let Some(stack) = threads.free_stacks.pop() {
@@ -235,8 +241,14 @@ pub fn leave_program() {
 /// # Safety
 /// Those of `program` must have all of the kernel.
 unsafe fn use_tables_of(program: Option<ProgramThread>) {
-    // SAFETY: a thread keeps it while it runs a program.
-    let root = program.map_or(memory::kernel_root(), |program| unsafe { (*program.0).root });
+    let mut root = memory::kernel_root();
+    if let Some(program) = program {
+        // SAFETY: a thread keeps it while it runs a program.
+        unsafe {
+            (*program.0).arrive();
+            root = (*program.0).root;
+        }
+    }
     if root != cpu::page_tables() {
         // SAFETY: promised by the caller. The kernel does not use the lower half.
         unsafe { cpu::use_page_tables(root) };

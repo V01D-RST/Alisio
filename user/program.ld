@@ -14,11 +14,14 @@ SECTIONS {
     .text : { *(.text .text.*) } :text
 
     . = ALIGN(4096);
+    __rodata_start = .;
     .rodata : { *(.rodata .rodata.*) } :rodata
 
     . = ALIGN(4096);
+    __data_start = .;
     .data : { *(.data .data.*) *(.got .got.*) } :data
     .bss : { *(.bss .bss.*) *(COMMON) } :data
+    __end = .;
 
     /DISCARD/ : { *(.eh_frame .eh_frame_hdr .note.* .comment) }
 }

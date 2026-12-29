@@ -4,6 +4,7 @@
 #![cfg_attr(not(test), no_std)]
 
 use core::ops::Range;
+use core::sync::atomic::{AtomicU64, Ordering};
 
 use alisio_abi::boot::PAGE_SIZE;
 
@@ -142,14 +143,48 @@ impl<F: FrameSource> PageTables<F> {
             entry |= LARGE;
         }
         let slot = self.slot(table, virt >> last);
-        // SAFETY: `slot` points into a table owned by `self`.
-        unsafe {
-            if *slot & PRESENT != 0 {
-                return Err(MapError::Conflict);
+        if slot.load(Ordering::Relaxed) & PRESENT != 0 {
+            return Err(MapError::Conflict);
+        }
+        slot.store(entry, Ordering::Release);
+        Ok(())
+    }
+
+    /// Removes the pages of `[virt, virt + size)`, all of them of 4 KiB. It does not matter if
+    /// some are missing. The tables stay, because more pages may come.
+    ///
+    /// The CPUs may still remember those pages, and use them until they are told to forget them
+    /// (5.10.5).
+    pub fn unmap(&mut self, virt: u64, size: u64) -> Result<(), MapError> {
+        if !(virt | size).is_multiple_of(PAGE_SIZE) {
+            return Err(MapError::Unaligned);
+        }
+        let mut next = virt;
+        while next < virt + size {
+            match self.last_table(next)? {
+                Some(table) => {
+                    self.slot(table, next >> 12).store(0, Ordering::Relaxed);
+                    next += PAGE_SIZE;
+                }
+                // There is nothing in all that a table reaches.
+                None => next = (next + 1).next_multiple_of(LARGE_PAGE_SIZE),
             }
-            *slot = entry;
         }
         Ok(())
+    }
+
+    /// The table that has the entry of a 4 KiB page, if there is one.
+    fn last_table(&self, virt: u64) -> Result<Option<u64>, MapError> {
+        let mut table = self.root;
+        for shift in [39, 30, 21] {
+            let entry = self.slot(table, virt >> shift).load(Ordering::Relaxed);
+            match entry {
+                _ if entry & PRESENT == 0 => return Ok(None),
+                _ if entry & LARGE != 0 => return Err(MapError::Conflict),
+                _ => table = entry & ADDRESS,
+            }
+        }
+        Ok(Some(table))
     }
 
     /// Creates the tables that some entries of the root point to, those that are missing.
@@ -161,22 +196,22 @@ impl<F: FrameSource> PageTables<F> {
     /// everything, except that programs only get through those made for them; the last level
     /// carries the real permissions.
     fn next_table(&mut self, table: u64, index: u64, user: bool) -> Result<u64, MapError> {
-        let slot = self.slot(table, index);
-        // SAFETY: `slot` points into a table owned by `self`.
-        let entry = unsafe { *slot };
+        let entry = self.slot(table, index).load(Ordering::Relaxed);
         if entry & PRESENT == 0 {
             let frame = self.frames.zeroed_frame().ok_or(MapError::OutOfMemory)?;
-            // SAFETY: as above.
-            unsafe { *slot = frame | PRESENT | WRITABLE | if user { USER } else { 0 } };
+            let entry = frame | PRESENT | WRITABLE | if user { USER } else { 0 };
+            // A CPU that sees the entry must also see the zeros in the table.
+            self.slot(table, index).store(entry, Ordering::Release);
             return Ok(frame);
         }
         let is_closed = user && entry & USER == 0;
         if entry & LARGE != 0 || is_closed { Err(MapError::Conflict) } else { Ok(entry & ADDRESS) }
     }
 
-    /// Entry `index` (modulo 512) of a table.
-    fn slot(&self, table: u64, index: u64) -> *mut u64 {
-        self.frames.pointer(table).wrapping_add((index & 511) as usize)
+    /// Entry `index` (modulo 512) of a table, which CPUs can read at any time.
+    fn slot(&self, table: u64, index: u64) -> &AtomicU64 {
+        // SAFETY: the frame is a table owned by `self`, and only `self` changes it.
+        unsafe { AtomicU64::from_ptr(self.frames.pointer(table).add((index & 511) as usize)) }
     }
 }
 
@@ -547,5 +582,33 @@ mod tests {
         assert_eq!(t.map(1, 0, 0x1000, RW), Err(MapError::Unaligned));
         assert_eq!(t.map(0, 0, 0x10, RW), Err(MapError::Unaligned));
         assert_eq!(tables(1).map(0, 0, 0x1000, RW), Err(MapError::OutOfMemory));
+    }
+
+    #[test]
+    fn what_is_removed_can_be_replaced() {
+        let mut t = tables(64);
+        // The end of what one table reaches, and the start of the next.
+        let start = 0x3f_e000;
+        t.map(start, 0x10_0000, 0x4000, RW).unwrap();
+        t.unmap(start + 0x1000, 0x2000).unwrap();
+        assert_eq!(walk(&t, start), Some((0x10_0000, RW, 4096)));
+        assert_eq!([walk(&t, start + 0x1000), walk(&t, start + 0x2000)], [None, None]);
+        assert_eq!(walk(&t, start + 0x3000), Some((0x10_3000, RW, 4096)));
+        t.map(start + 0x1000, 0x20_0000, 0x1000, RX).unwrap();
+        assert_eq!(walk(&t, start + 0x1000), Some((0x20_0000, RX, 4096)));
+    }
+
+    #[test]
+    fn removing_goes_over_what_is_missing_but_not_over_large_pages() {
+        let mut t = tables(64);
+        t.map(0x1_0000, 0x10_0000, 0x1000, RW).unwrap();
+        t.map(0x80_0000, 0x40_0000, 0x1000, RW).unwrap();
+        t.map(0x4000_0000, 0x40_0000, 0x20_0000, RW).unwrap();
+        t.unmap(0x1000, 0x100_0000).unwrap();
+        assert_eq!([walk(&t, 0x1_0000), walk(&t, 0x80_0000)], [None, None]);
+        assert_eq!(t.unmap(0x4000_0000, 0x1000), Err(MapError::Conflict));
+        assert!(walk(&t, 0x4000_0000).is_some());
+        assert_eq!(t.unmap(0x1001, 0x1000), Err(MapError::Unaligned));
+        assert_eq!(t.unmap(0x1000, 0x1001), Err(MapError::Unaligned));
     }
 }

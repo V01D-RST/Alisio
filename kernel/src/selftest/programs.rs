@@ -1,24 +1,26 @@
 //! Tests of what programs can do, and above all of what they cannot. The program is
-//! `user/src/bin/probe.rs`, but some tests write their own code over it.
+//! `user/src/bin/probe`, but some tests write their own code over it.
 
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::arch::asm;
 use core::hint::black_box;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use alisio_abi::boot::{DIRECT_MAP_BASE, KERNEL_BASE, PAGE_SIZE};
-use alisio_abi::probe::{CALLS, HELLO, REGISTERS, STACKS, WAIT};
-use alisio_abi::program::{ADDRESSES, EXIT, STACK_END, STACK_SIZE};
+use alisio_abi::probe::*;
+use alisio_abi::program::{ADDRESSES, EXIT, Error, Rights, STACK_END, STACK_SIZE, Status};
 use alisio_arch::cpu;
 use alisio_kcore::cpu::Feature;
 use alisio_kcore::exception::Exception;
 use alisio_kcore::scheduler::Importance::Normal;
-use alisio_paging::{Page, find, for_each_page};
+use alisio_paging::{LARGE_PAGE_SIZE, Page, find, for_each_page};
 
 use crate::console::println;
-use crate::memory::{self, PAGES, direct_map};
-use crate::program::{Ending, LoadError, Program};
-use crate::space::{self, Space};
+use crate::memory::{self, ONLY_FOR_KERNEL, PAGES, Room, direct_map};
+use crate::process::Ending;
+use crate::program::{LoadError, Program};
+use crate::space::{self, Memory, Space};
 use crate::threads::{self, Handle};
 use crate::{cpus, crash, time};
 
@@ -32,6 +34,12 @@ pub fn run(test: &str, file: &'static [u8]) {
         "smap" => |file| touch(file, false),
         "smep" => |file| touch(file, true),
         "interrupted" => wait_for_the_hardware,
+        "objects" => objects,
+        "random" => random,
+        "remove" => remove,
+        "hoard" => hoard,
+        "storm" => storm,
+        "space" => space_at_once,
         _ => panic!("unknown self-test of programs {test:?}"),
     };
     test(file);
@@ -47,9 +55,8 @@ fn wait_for_the_hardware(file: &'static [u8]) {
 }
 
 fn load(file: &[u8], what: u64, detail: u64) -> Program {
-    let mut program = Program::load("probe", file, what).expect("there is memory, and the file is right");
-    program.registers.rsi = detail;
-    program
+    let number = what | detail << DETAIL_SHIFT;
+    Program::load("probe", file, number).expect("there is memory, and the file is right")
 }
 
 fn expect_success(ending: Ending) {
@@ -83,22 +90,23 @@ fn registers(file: &'static [u8]) {
     println!("self-test: the kernel never uses the stack of a program");
 }
 
-/// Runs machine code instead of the program, with a number in RSI. If it reaches the end, the
+/// Runs machine code instead of the program, with a number in RBX. If it reaches the end, the
 /// program ends with [`SURVIVED`].
 fn run_code(file: &[u8], code: &[u8], detail: u64) -> Ending {
     const END: [u8; 12] = [0xbf, SURVIVED as u8, 0, 0, 0, 0xb8, EXIT as u8, 0, 0, 0, 0x0f, 0x05]; // mov edi; mov eax; syscall
-    let mut program = load(file, HELLO, detail);
+    let mut program = load(file, HELLO, 0);
+    program.registers.rbx = detail;
     let start = program.registers.rip;
     program.space.fill(start, code).expect("the program has code there");
     program.space.fill(start + code.len() as u64, &END).expect("it is larger than this");
     program.run()
 }
 
-const SURVIVED: u64 = 77;
+const SURVIVED: u32 = 77;
 
-const READ: &[u8] = &[0x8a, 0x06]; // mov al, [rsi]
-const WRITE: &[u8] = &[0x88, 0x06]; // mov [rsi], al
-const JUMP: &[u8] = &[0xff, 0xe6]; // jmp rsi
+const READ: &[u8] = &[0x8a, 0x03]; // mov al, [rbx]
+const WRITE: &[u8] = &[0x88, 0x03]; // mov [rbx], al
+const JUMP: &[u8] = &[0xff, 0xe3]; // jmp rbx
 
 const INVALID: u64 = 6;
 const PROTECTION: u64 = 13;
@@ -178,7 +186,7 @@ fn faults(file: &'static [u8]) {
     let run = |code, detail| run_code(file, code, detail);
     let fails = |name: &str, code, detail| match run(code, detail) {
         Ending::Fault { cause, .. } => cause,
-        Ending::Exit(code) => panic!("{name} ended with code {code}"),
+        ending => panic!("{name} {ending}"),
     };
     assert!(matches!(run(&[], 0), Ending::Exit(SURVIVED)));
     for &(name, code, vector, error_code) in FORBIDDEN {
@@ -194,6 +202,7 @@ fn faults(file: &'static [u8]) {
     let is_right = match &sgdt {
         Ending::Fault { cause, .. } => hides_tables && cause.vector == PROTECTION,
         Ending::Exit(code) => !hides_tables && *code == SURVIVED,
+        Ending::Killed => false,
     };
     assert!(is_right, "sgdt {sgdt}");
 
@@ -243,7 +252,7 @@ fn faults(file: &'static [u8]) {
 
 /// The mistake that would let a program choose what the kernel does.
 fn touch(file: &[u8], run_it: bool) {
-    let mut program = load(file, HELLO, 0);
+    let program = load(file, HELLO, 0);
     let code = program.registers.rip;
     program.space.fill(code, &[0xc3]).expect("the program has code there"); // ret
     cpu::disable_interrupts();
@@ -315,7 +324,7 @@ fn memory(file: &'static [u8]) {
     static SUM: AtomicU64 = AtomicU64::new(0);
     let start = |detail| {
         let job = move || match load(file, HELLO, detail).run() {
-            Ending::Exit(code) => _ = SUM.fetch_add(code, Ordering::Relaxed),
+            Ending::Exit(code) => _ = SUM.fetch_add(code.into(), Ordering::Relaxed),
             ending => panic!("the program {ending}"),
         };
         threads::spawn(Normal, job).expect("there is memory")
@@ -352,20 +361,202 @@ fn memory(file: &'static [u8]) {
         give_one_back();
         left += 1;
     };
-    assert_eq!(free_pages(), 0, "it needed all of them");
+    let needed = left - free_pages();
+    assert!((ONLY_FOR_KERNEL..ONLY_FOR_KERNEL + 3 * Room::SMALL).contains(&free_pages()), "{left}, {needed}");
     expect_success(program.run());
     assert_eq!(free_pages(), left);
     while give_one_back() {}
     assert_eq!(free_pages(), before);
 
     // The memory of others is never seen: what is given is empty.
-    let mut space = Space::new().unwrap();
-    let range = ADDRESSES.start..ADDRESSES.start + 64 * PAGE_SIZE;
-    space.add(range.clone(), true, false).unwrap();
+    let memory = Arc::new(Memory::new(64 * PAGE_SIZE).unwrap());
+    let program = load(file, HELLO, 0);
+    let range = ADDRESSES.start..ADDRESSES.start + memory.size();
+    program.space.map(range.clone(), &memory, 0, Rights::READ).unwrap();
     let mut contents = black_box([1u8; 1000]);
     for address in range.step_by(contents.len()).take(262) {
-        space.read(address, &mut contents).unwrap();
+        program.space.read(address, &mut contents).unwrap();
         assert!(contents.iter().all(|byte| *byte == 0));
     }
-    println!("self-test: a program needs {left} pages, and gives them all back");
+    println!("self-test: a program needs {needed} pages, and gives them all back");
+}
+
+/// Runs something and checks that it gives back all the memory that it used. The first time does
+/// not count, because the kernel keeps some blocks of the heap. It also keeps the stacks of
+/// threads, but those are known.
+fn without_leaks(times: usize, job: impl Fn()) {
+    // Each stack has 8 pages, and a table is enough for many.
+    let used = || threads::stacks() as u64 * 8 + threads::stacks() as u64 / 16;
+    job();
+    let before = free_pages() + used();
+    (0..times).for_each(|_| job());
+    // Some programs may still be ending.
+    let limit = cpu::timestamp() + time::ticks_in(10_000_000);
+    while before > free_pages() + used() + 32 {
+        assert!(cpu::timestamp() < limit, "{before} pages before, and {} after", free_pages() + used());
+        threads::sleep(10_000);
+    }
+}
+
+fn objects(file: &'static [u8]) {
+    without_leaks(1, || expect_success(load(file, FULL, 0).run()));
+    only_the_first_ending_counts(file);
+    without_leaks(10, || expect_success(load(file, OBJECTS, 0).run()));
+    without_leaks(1, || at_once(file, 2, OBJECTS));
+    println!("self-test: the memory of all the objects came back");
+}
+
+/// Even if the threads take a while to notice.
+fn only_the_first_ending_counts(file: &[u8]) {
+    let Program { process, .. } = load(file, HELLO, 0);
+    let space = process.join().unwrap();
+    process.end(Ending::Exit(5));
+    process.end(Ending::Killed);
+    assert_eq!(process.join().map(drop), Err(Error::ENDED));
+    assert_eq!(process.status(), Status::NOT_ENDED, "there is a thread");
+    drop(space);
+    process.leave(true);
+    assert_eq!(process.status(), Status::exited(5));
+    assert!(matches!(process.wait(), Ending::Exit(5)));
+}
+
+fn random(file: &'static [u8]) {
+    without_leaks(1, || at_once(file, 2, RANDOM));
+    println!("self-test: calls without any sense did nothing wrong");
+}
+
+/// A thread uses memory that another one is removing, on another CPU.
+fn remove(file: &'static [u8]) {
+    for round in 0..300 {
+        let ending = load(file, REMOVE, 0).run();
+        let Ending::Fault { cause, .. } = &ending else { panic!("round {round}: the program {ending}") };
+        let Exception { vector, error_code, fault_address, .. } = *cause;
+        assert_eq!(
+            (vector, error_code, fault_address),
+            (PAGE_FAULT, 4 | 2, REMOVED),
+            "round {round}: {ending}"
+        );
+    }
+    println!("self-test: nobody could use the memory that was removed");
+}
+
+/// Some programs take all the memory that they can, and the kernel goes on.
+fn hoard(file: &'static [u8]) {
+    let before = free_pages();
+    const COUNT: u64 = 5;
+    // They share this page, and the kernel sees it through a space without a program.
+    let shared = Arc::new(Memory::new(PAGE_SIZE).expect("there is memory"));
+    let share = |space: &Space| {
+        let place = HOARDERS..HOARDERS + PAGE_SIZE;
+        space.map(place, &shared, 0, Rights::READ.and(Rights::WRITE)).expect("nothing is there");
+    };
+    let window = Space::new().expect("there is memory");
+    share(&window);
+    let start = |_| {
+        let program = load(file, HOARD, COUNT);
+        share(&program.space);
+        let process = program.process.clone();
+        let thread = threads::spawn(Normal, move || {
+            let ending = program.run();
+            assert!(matches!(ending, Ending::Killed), "the program {ending}");
+        });
+        (process, thread.expect("there is memory"))
+    };
+    let hoarders: Vec<_> = (0..COUNT).map(start).collect();
+    // Each one counts twice, and the second time is when it cannot have more.
+    let count = || {
+        let mut number = [0; 8];
+        window.read(HOARDERS, &mut number).expect("it is there");
+        u64::from_le_bytes(number)
+    };
+    while count() < 2 * COUNT {
+        threads::sleep(1000);
+    }
+    let last = free_pages();
+    let kept = ONLY_FOR_KERNEL..ONLY_FOR_KERNEL + 3 * Room::SMALL;
+    assert!(kept.contains(&last), "{last} pages left of {before}");
+    assert!(matches!(Program::load("probe", file, HELLO), Err(LoadError::OutOfMemory)));
+    // Neither can the lists that grow with what programs do, unlike what the kernel cannot do without.
+    assert!(Vec::<u8>::new().try_reserve_exact(512 * 1024).is_err());
+    let others: Vec<_> =
+        (0..20).map(|_| threads::spawn(Normal, || ()).expect("this is for the kernel")).collect();
+    others.into_iter().for_each(Handle::join);
+    for (process, thread) in hoarders {
+        process.end(Ending::Killed);
+        thread.join();
+        assert_eq!(process.join().map(drop), Err(Error::ENDED));
+    }
+    let after = free_pages();
+    assert!(before - after < (COUNT + 20) * 9, "{before} pages before, {after} after");
+    expect_success(load(file, HELLO, 0).run());
+    println!("self-test: {last} pages were left for the kernel, and the rest came back");
+}
+
+/// Programs with several threads end at any moment, in the middle of whatever they were doing.
+fn storm(file: &'static [u8]) {
+    let round = |seed: u64| {
+        let start = |number| {
+            let seed = seed * 4 + number;
+            let program = load(file, STORM, seed);
+            let process = program.process.clone();
+            let thread = threads::spawn(Normal, move || {
+                let ending = program.run();
+                // Those with an even number can do anything to themselves.
+                assert!(seed.is_multiple_of(2) || matches!(ending, Ending::Killed), "{seed} {ending}");
+            });
+            (process, thread.expect("there is memory"))
+        };
+        let programs = [0, 1, 2].map(start);
+        for (process, thread) in programs {
+            threads::sleep(2000 + seed * 7919 % 40_000);
+            process.end(Ending::Killed);
+            thread.join();
+        }
+    };
+    without_leaks(1, || (0..30).for_each(round));
+    println!("self-test: programs could be ended at any moment");
+}
+
+/// Several threads change a space at once. What the CPU would see must be what the kernel
+/// believes.
+fn space_at_once(_: &'static [u8]) {
+    const PAGES: u64 = 1200; // three tables
+    let start = ADDRESSES.start.next_multiple_of(LARGE_PAGE_SIZE) - 100 * PAGE_SIZE;
+    let round = || {
+        let space = Arc::new(Space::new().unwrap());
+        let memories = [1, 40, 700].map(|pages| Arc::new(Memory::new(pages * PAGE_SIZE).unwrap()));
+        let change = |seed: u64| {
+            let (space, memories) = (space.clone(), memories.clone());
+            let job = move || {
+                let mut number = seed;
+                let mut below = |limit: u64| {
+                    number = number.wrapping_mul(0x5851_f42d_4c95_7f2d).wrapping_add(0x1405_7b7e_f767_814f);
+                    (number >> 33) % limit
+                };
+                for _ in 0..600 {
+                    let memory = &memories[below(3) as usize];
+                    let size = 1 + below(memory.size() / PAGE_SIZE);
+                    let offset = below(memory.size() / PAGE_SIZE - size + 1);
+                    let first = start + below(PAGES) * PAGE_SIZE;
+                    let addresses = first..first + size * PAGE_SIZE;
+                    match below(3) {
+                        0 => space.unmap(addresses).unwrap(),
+                        access => {
+                            let rights = [Rights::READ, Rights::READ.and(Rights::WRITE)][access as usize - 1];
+                            // Often there is something there.
+                            _ = space.map(addresses, memory, offset * PAGE_SIZE, rights);
+                        }
+                    }
+                }
+            };
+            threads::spawn(Normal, job).expect("there is memory")
+        };
+        [1, 2, 3, 4, 5, 6].map(change).into_iter().for_each(Handle::join);
+        assert!(space.check_tables() > 0);
+        space.unmap(ADDRESSES).unwrap();
+        assert_eq!(space.check_tables(), 0);
+        assert!(memories.iter().all(|memory| Arc::strong_count(memory) == 1));
+    };
+    without_leaks(5, round);
+    println!("self-test: the tables are always what the kernel believes");
 }

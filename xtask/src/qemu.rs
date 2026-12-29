@@ -5,7 +5,7 @@ use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::mpsc::{RecvTimeoutError, channel};
+use std::sync::mpsc::{RecvTimeoutError, sync_channel};
 use std::time::{Duration, Instant};
 
 use alisio_abi::qemu::{EXIT_FAILURE, EXIT_PORT, EXIT_SUCCESS, process_status};
@@ -54,17 +54,39 @@ pub struct Watch<'a> {
     pub echo: bool,
 }
 
+/// Looks for a text in an output that grows, without going over the same part again.
+struct Search<'a> {
+    text: &'a str,
+    done: usize,
+}
+
+impl<'a> Search<'a> {
+    fn new(text: &'a str) -> Self {
+        Self { text, done: 0 }
+    }
+
+    /// Whether it appears once more.
+    fn finds_in(&mut self, output: &[u8]) -> bool {
+        let len = self.text.len();
+        let found = output[self.done..].windows(len).position(|part| part == self.text.as_bytes());
+        // The beginning may be there already.
+        self.done =
+            found.map_or((output.len() + 1).saturating_sub(len).max(self.done), |at| self.done + at + len);
+        found.is_some()
+    }
+}
+
 /// Runs `command`, collecting its output, until it ends, `watch` says so or runs out of time.
-pub fn supervise(mut command: Command, mut watch: Watch, limit: Duration) -> (End, String) {
+pub fn supervise(mut command: Command, watch: Watch, limit: Duration) -> (End, String) {
     let deadline = Instant::now() + limit;
     let mut child = match command.stdin(Stdio::piped()).stdout(Stdio::piped()).spawn() {
         Ok(child) => child,
         Err(e) => return (End::Broken(format!("{:?}: {e}", command.get_program())), String::new()),
     };
     let mut keyboard = child.stdin.take().expect("stdin is piped");
-    let mut keys_pressed = 0;
     let mut stdout = child.stdout.take().expect("stdout is piped");
-    let (sender, receiver) = channel();
+    // A machine that writes faster than this reads has to wait.
+    let (sender, receiver) = sync_channel(64);
     std::thread::spawn(move || {
         let mut buffer = [0; 4096];
         while let Ok(n @ 1..) = stdout.read(&mut buffer) {
@@ -74,22 +96,26 @@ pub fn supervise(mut command: Command, mut watch: Watch, limit: Duration) -> (En
         }
     });
     let mut output = Vec::new();
+    let mut stop_at = watch.stop_at.map(Search::new);
+    let mut press_key_at = watch.press_key_at.map(Search::new);
+    let mut call_at = watch.call_at.map(|(text, call)| (Search::new(text), call));
     let stopped = loop {
+        if Instant::now() >= deadline {
+            break Some(End::TimedOut);
+        }
         match receiver.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
             Ok(bytes) => {
                 if watch.echo {
                     print!("{}", String::from_utf8_lossy(&bytes));
                 }
                 output.extend(bytes);
-                let text = String::from_utf8_lossy(&output);
-                if watch.stop_at.is_some_and(|t| text.contains(t)) {
+                if stop_at.as_mut().is_some_and(|text| text.finds_in(&output)) {
                     break Some(End::TextSeen);
                 }
-                if watch.press_key_at.is_some_and(|t| text.matches(t).count() > keys_pressed) {
-                    keys_pressed += 1;
+                while press_key_at.as_mut().is_some_and(|text| text.finds_in(&output)) {
                     let _ = keyboard.write_all(b"\r"); // fails only if the machine has just ended
                 }
-                if let Some((_, call)) = watch.call_at.take_if(|(t, _)| text.contains(*t)) {
+                if let Some((_, call)) = call_at.take_if(|(text, _)| text.finds_in(&output)) {
                     call();
                 }
             }
@@ -265,8 +291,11 @@ pub fn machine(image: &Path, variables: &Path, hardware: &Hardware) -> Result<Co
     let (code, blank_variables) = firmware()?;
     std::fs::copy(blank_variables, variables).map_err(|e| format!("{}: {e}", variables.display()))?;
     let mut qemu = Command::new("qemu-system-x86_64");
-    qemu.args(["-machine", "q35", "-cpu", hardware.cpu, "-smp", hardware.cpus, "-accel", accelerator()])
-        .args(["-m", &hardware.memory_mib.to_string()])
+    qemu.args(["-machine", "q35,memory-backend=ram", "-cpu", hardware.cpu, "-smp", hardware.cpus])
+        .args(["-accel", accelerator(), "-m", &hardware.memory_mib.to_string()])
+        .arg("-object")
+        // It can be more than this computer has: only what is used takes any.
+        .arg(format!("memory-backend-ram,id=ram,size={}M,reserve=off", hardware.memory_mib))
         .args(["-display", "none", "-nic", "none", "-vga", "none"])
         .arg("-drive")
         .arg(format!("if=pflash,format=raw,readonly=on,file={}", code.display()))
@@ -339,6 +368,13 @@ mod tests {
         assert_eq!(shell("echo stuck; exec sleep 60", None, 300), (End::TimedOut, "stuck\n".into()));
         // Closing the output must not make us wait forever either.
         assert_eq!(shell("exec sleep 60 >&-", None, 300).0, End::TimedOut);
+        assert!(start.elapsed() < Duration::from_secs(10));
+    }
+
+    #[test]
+    fn a_machine_that_never_stops_writing_is_stopped_too() {
+        let start = Instant::now();
+        assert_eq!(shell("exec yes", None, 500).0, End::TimedOut);
         assert!(start.elapsed() < Duration::from_secs(10));
     }
 
