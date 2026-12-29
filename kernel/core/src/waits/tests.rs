@@ -166,7 +166,10 @@ fn assert_number(outcome: Option<Outcome>, expected: u32) -> Message<Thing> {
 macro_rules! assert_outcome {
     ($outcome:expr, $pattern:pat) => {
         let outcome = $outcome;
-        assert!(matches!(outcome, $pattern), "{outcome:?}, not {}", stringify!($pattern));
+        match outcome {
+            $pattern => (),
+            _ => panic!("{outcome:?}, not {}", stringify!($pattern)),
+        }
     };
 }
 
