@@ -73,11 +73,23 @@ fn on_all_cpus(job: fn(usize)) {
     threads.into_iter().for_each(Handle::join);
 }
 
+/// The same, but no thread goes to another CPU while it does not enable interrupts.
+fn on_all_cpus_without_interrupts(job: fn(usize)) {
+    let job = move || {
+        cpu::disable_interrupts();
+        job(meet());
+        // SAFETY: they have handlers, and nothing is locked.
+        unsafe { cpu::enable_interrupts() };
+    };
+    let threads: Vec<_> = cpus::working().map(|_| spawn(Normal, job)).collect();
+    threads.into_iter().for_each(Handle::join);
+}
+
 /// Runs `job` on one CPU.
 fn run_on(number: usize, job: fn()) {
     static JOB: Lock<(usize, fn())> = Lock::new((0, || ()));
     *JOB.lock() = (number, job);
-    on_all_cpus(|this| {
+    on_all_cpus_without_interrupts(|this| {
         let (number, job) = *JOB.lock();
         if this == number {
             job();
@@ -182,12 +194,14 @@ fn crash_while_the_others_are_busy() {
         }
     }
 
-    on_all_cpus(|number| {
+    on_all_cpus_without_interrupts(|number| {
         if number == 0 {
             time::wait(50_000);
             assert!(PROGRESS.load(Ordering::Relaxed) > 0, "this test proves nothing");
             panic!("{Others}");
         }
+        // SAFETY: they have handlers, and nothing is locked.
+        unsafe { cpu::enable_interrupts() };
         loop {
             PROGRESS.fetch_add(1, Ordering::Relaxed);
             match number {
