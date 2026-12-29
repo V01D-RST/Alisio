@@ -127,6 +127,8 @@ pub struct Cpu {
     feature_control: Option<u64>,
     native_model: u32,
     clock_hz: Option<u64>,
+    /// How many of the low bits of an APIC identifier tell apart the CPUs of a core.
+    bits_within_core: u32,
 }
 
 const _: () = assert!(FEATURES.len() <= u32::BITS as usize);
@@ -169,6 +171,10 @@ impl Cpu {
             feature_control: None,
             native_model: cpuid(0x1a, 0)[EAX],
             clock_hz: clock_hz(cpuid(0x15, 0)),
+            bits_within_core: [0x1f, 0xb]
+                .into_iter()
+                .find_map(|leaf| bits_within_core(cpuid(leaf, 0)))
+                .unwrap_or(0),
         };
         for &(feature, _, leaf, subleaf, register, bit) in FEATURES {
             cpu.features |= (cpuid(leaf, subleaf)[register] >> bit & 1) << feature as u32;
@@ -205,6 +211,11 @@ impl Cpu {
         }
     }
 
+    /// Number of the core that the CPU with that APIC identifier is part of.
+    pub fn core_of(&self, apic_id: u32) -> u32 {
+        apic_id >> self.bits_within_core
+    }
+
     pub fn virtualization(&self) -> Virtualization {
         const LOCKED: u64 = 1 << 0;
         const ENABLED: u64 = 1 << 2;
@@ -225,6 +236,12 @@ impl Cpu {
 fn clock_hz([denominator, numerator, crystal_hz, _]: [u32; 4]) -> Option<u64> {
     let hz = u64::from(crystal_hz) * u64::from(numerator);
     hz.checked_div(denominator.into()).filter(|hz| *hz != 0)
+}
+
+/// Tables 21-31 and 21-70, which describe a leaf and the newer version of it.
+fn bits_within_core([shift, cpus, domain, _]: [u32; 4]) -> Option<u32> {
+    const LOGICAL_PROCESSOR: u32 = 1;
+    (cpus & 0xffff != 0 && domain >> 8 & 0xff == LOGICAL_PROCESSOR).then_some(shift & 0x1f)
 }
 
 /// The text that CPUs keep in their registers.
@@ -310,7 +327,7 @@ mod tests {
             cpu.set(0, 0, [highest[0], word(0), word(8), word(4)]);
             cpu.set(0x8000_0000, 0, [highest[1], 0, 0, 0]);
             cpu.set(1, 0, [signature, 0, 0, 0]);
-            for leaf in [6, 7, 0x15, 0x1a, 0x8000_0001, 0x8000_0007] {
+            for leaf in [6, 7, 0xb, 0x15, 0x1a, 0x1f, 0x8000_0001, 0x8000_0007] {
                 cpu.set(leaf, 0, [0; 4]);
             }
             cpu.brand("");
@@ -363,6 +380,34 @@ mod tests {
 
     /// Vulnerabilities that Intel's list says that 12th and 13th generation CPUs do not have.
     const HYBRID_CAPABILITIES: u64 = 1 << 0 | 1 << 5 | 1 << 6 | 1 << 8 | 0b111 << 13 | 1 << 26;
+
+    /// The CPUs of a core have consecutive identifiers in all of Intel's designs so far, but
+    /// how many bits that takes is for the CPU to say.
+    #[test]
+    fn cpus_that_share_a_core_are_told_apart() {
+        let cores = |cpu: &Fake| {
+            let cpu = Cpu::detect(cpu);
+            [0, 1, 2, 3, 0x10, 0x11, 0x103].map(|apic_id| cpu.core_of(apic_id))
+        };
+        let mut cpu = hp();
+        assert_eq!(cores(&cpu), [0, 1, 2, 3, 0x10, 0x11, 0x103], "it does not say");
+        cpu.set(0xb, 0, [1, 2, 0x100, 0]);
+        assert_eq!(cores(&cpu), [0, 0, 1, 1, 8, 8, 0x81]);
+        // Without two CPUs in a core, both answers are allowed.
+        cpu.set(0xb, 0, [0, 1, 0x100, 0]);
+        assert_eq!(cores(&cpu), [0, 1, 2, 3, 0x10, 0x11, 0x103]);
+        cpu.set(0x1f, 0, [2, 4, 0x100, 0]);
+        assert_eq!(cores(&cpu), [0, 1, 2, 3, 0x10, 0x11, 0x103], "this CPU does not have that leaf");
+
+        let mut cpu = lenovo(0x40);
+        cpu.set(0xb, 0, [1, 2, 0x100, 0]);
+        assert_eq!(cores(&cpu), [0, 0, 1, 1, 8, 8, 0x81]);
+        // The newer leaf is the good one, if it says something.
+        cpu.set(0x1f, 0, [2, 4, 0x100, 0]);
+        assert_eq!(cores(&cpu), [0, 0, 0, 0, 4, 4, 0x40]);
+        cpu.set(0x1f, 0, [2, 4, 0x200, 0]); // the first level is not that of the CPUs
+        assert_eq!(cores(&cpu), [0, 0, 1, 1, 8, 8, 0x81]);
+    }
 
     /// Signature, features and mitigations confirmed by the log of a LOQ 15IAX9 with an
     /// i5-12450HX: <https://bbs.archlinux.org/viewtopic.php?id=309085>. The i5-12600HX must

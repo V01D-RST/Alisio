@@ -11,13 +11,12 @@ use alisio_kcore::cpu::{Cpu, Feature};
 
 use crate::console::println;
 use crate::lock::Lock;
-use crate::memory;
 use crate::once::Once;
-use crate::time;
+use crate::{memory, threads, time};
 
 /// Vector of the timer of each CPU.
 pub const TIMER: u8 = 0xf0;
-/// Only wakes a CPU up: what it has to do is somewhere else.
+/// Another CPU has decided something about the threads of this one.
 const WAKE: u8 = 0xf1;
 /// Interrupts that went away before the CPU could ask which one they were.
 const SPURIOUS: u8 = 0xff;
@@ -133,10 +132,10 @@ pub unsafe fn receive(nmi: Option<NmiInput>) {
     }
 }
 
-/// The CPU `apic_id` looks for something to do, if it was sleeping.
+/// Tells the CPU `apic_id` to look at which thread it has to run.
 pub fn wake(apic_id: u32) {
     if let Some(apic) = LOCAL_APIC.get() {
-        // SAFETY: the vector has a handler, which does nothing.
+        // SAFETY: the vector has a handler, which can run at any time.
         unsafe { apic.send_interrupt(apic_id, WAKE) };
     }
 }
@@ -161,8 +160,12 @@ pub fn handle(vector: u8) {
         apic.end_of_interrupt();
     }
     match vector {
-        TIMER => time::on_timer(),
-        WAKE | SPURIOUS => (),
+        TIMER => {
+            time::on_timer();
+            threads::on_interrupt(true);
+        }
+        WAKE => threads::on_interrupt(false),
+        SPURIOUS => (),
         _ => {
             if UNEXPECTED.fetch_add(1, Ordering::Relaxed) < 10 {
                 println!("unexpected interrupt {vector}");

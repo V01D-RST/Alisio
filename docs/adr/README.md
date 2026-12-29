@@ -7,6 +7,7 @@
 | [0003](0003-objetos-y-anillos.md) | Objetos con permisos, canales y anillos | Aceptada |
 | [0004](0004-arranque-y-diagnostico.md) | Arranque propio, diagnóstico sin puerto serie y discos protegidos | Aceptada |
 | [0005](0005-rust-y-pruebas.md) | Rust estable, cero dependencias y pruebas fuera de QEMU | Aceptada |
+| [0006](0006-planificador.md) | Una sola cola de hilos, reparto por tiempo usado y elección de núcleo | Propuesta |
 
 Cada una recoge opciones, elección, motivo y qué nos haría cambiar de idea. Una decisión no se borra: se marca
 como sustituida y se enlaza la nueva.

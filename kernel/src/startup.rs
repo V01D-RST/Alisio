@@ -2,6 +2,7 @@
 
 use alloc::boxed::Box;
 use alloc::vec;
+use alloc::vec::Vec;
 use core::fmt;
 use core::hint::spin_loop;
 
@@ -13,11 +14,12 @@ use alisio_arch::{cpu, machine_check};
 use alisio_kcore::acpi::{InterruptControllers, NmiInput, Processor};
 use alisio_kcore::cpu::{CoreType, Cpu, Feature};
 use alisio_kcore::memory::low_pages;
+use alisio_kcore::scheduler::Place;
 
 use crate::console::println;
 use crate::cpus::{self, PerCpu, State};
 use crate::stack::Stacks;
-use crate::{crash, interrupts, memory, time};
+use crate::{crash, interrupts, memory, threads, time};
 
 /// What the kernel uses in all the CPUs if the first one has it.
 const NEEDED: [(Feature, &str); 3] =
@@ -54,7 +56,7 @@ impl fmt::Display for Refusal {
 /// not good enough, are left out.
 ///
 /// # Safety
-/// Only once, on the first CPU, after `time::start`. `controllers` and `regions` must be what
+/// Only once, on the first CPU, after `threads::start`. `controllers` and `regions` must be what
 /// the firmware says, and nothing may be using the memory below 1 MiB that they call usable.
 pub unsafe fn start_all(
     controllers: &InterruptControllers,
@@ -78,7 +80,7 @@ pub unsafe fn start_all(
             continue;
         }
         let stacks = Stacks::of_other_cpu(all.len());
-        if let Err(e) = memory::map_stacks(&stacks) {
+        if let Err(e) = stacks.all().iter().try_for_each(memory::map_stack) {
             println!("the CPU with identifier {apic_id} is not used: {e:?}");
             continue;
         }
@@ -96,13 +98,16 @@ pub unsafe fn start_all(
             None => println!("the other CPUs are not used: there is no free memory below 1 MiB"),
         }
     }
-    // An interrupt has to wake each one up, and its timer has to work.
-    cpus::run_on_all(time::check);
-    let of_type = |wanted| {
-        cpus::working().filter(|c| c.processor.get().and_then(Cpu::core_type) == Some(wanted)).count()
-    };
+    let unfinished = || cpus::all().find(|cpu| cpu.is(State::Accepted));
+    if !time::wait_until(5_000_000, || unfinished().is_none()) {
+        panic!("CPU {} does not finish starting", unfinished().map_or(0, |cpu| cpu.number));
+    }
+    let of_type = |wanted| cpus::working().filter(|cpu| core_type_of(cpu) == Some(wanted)).count();
     let (performance, efficient) = (of_type(CoreType::Performance), of_type(CoreType::Efficient));
-    println!("CPUs: {} working", cpus::working().count());
+    let mut cores: Vec<_> = cpus::working().map(|cpu| place_of(cpu).core).collect();
+    cores.sort_unstable();
+    cores.dedup();
+    println!("CPUs: {} working, in {} cores", cpus::working().count(), cores.len());
     if performance + efficient > 0 {
         println!("CPUs: {performance} are of performance cores, and {efficient} of efficient ones");
     }
@@ -144,7 +149,7 @@ unsafe fn start_on([code, root]: [u64; 2], arrivals: &[Arrival], apic: &LocalApi
             continue;
         }
         match judge(first, cpu.processor.get().expect("it has just found out")) {
-            Ok(()) => cpu.enter(State::Working),
+            Ok(()) => cpu.enter(State::Accepted),
             Err(reason) => {
                 cpu.enter(State::Refused);
                 println!("CPU {} is not used: {reason}", cpu.number);
@@ -202,6 +207,23 @@ extern "sysv64" fn arrive(arrival: *const Arrival) -> ! {
     unsafe {
         interrupts::receive(nmi);
         time::start_here();
+        time::check();
+        cpu.enter(State::Working);
+        threads::run(place_of(cpu))
     }
-    cpus::idle()
+}
+
+/// Which CPU this is for the scheduler.
+pub fn place_of(cpu: &PerCpu) -> Place {
+    let processor = cpu.processor.get().expect("it was the first thing to find out");
+    let efficient = core_type_of(cpu) == Some(CoreType::Efficient);
+    Place { core: processor.core_of(cpu.apic_id()), efficient }
+}
+
+fn core_type_of(cpu: &PerCpu) -> Option<CoreType> {
+    #[cfg(feature = "qemu")]
+    if let Some(core_type) = crate::selftest::pretended_core_type(cpu.number) {
+        return Some(core_type);
+    }
+    cpu.processor.get()?.core_type()
 }

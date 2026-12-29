@@ -115,6 +115,22 @@ pub unsafe fn start_here() {
     }
 }
 
+/// Ticks of the clock in that time.
+pub fn ticks_in(microseconds: u64) -> u64 {
+    clock().ticks(microseconds)
+}
+
+/// Asks for an interrupt on this CPU at that time, or for none, instead of the previous one.
+/// It may come early.
+pub fn set_alarm(time: Option<u64>) {
+    match (time, &clock().alarm) {
+        (Some(time), _) => clock().set_alarm(time),
+        // SAFETY: `start` has checked that the CPU has this mode.
+        (None, Alarm::Deadline) => unsafe { apic::set_deadline(0) },
+        (None, Alarm::Countdown { apic, .. }) => apic.set_countdown(0),
+    }
+}
+
 fn clock() -> &'static Clock {
     CLOCK.get().expect("the clock has not started")
 }
@@ -246,8 +262,8 @@ impl Clock {
     }
 }
 
-/// Regular interrupts of a CPU. The time of each one depends on the previous one's, not on
-/// when it was handled, so delays do not add up.
+/// Regular interrupts of a CPU that does not run threads yet. The time of each one depends on
+/// the previous one's, not on when it was handled, so delays do not add up.
 pub struct Ticks {
     /// Clock ticks from one to the next, 0 if they are off.
     period: AtomicU64,

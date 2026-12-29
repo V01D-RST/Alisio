@@ -9,7 +9,7 @@ use crate::image;
 use crate::qemu::{self, Display, Drive, End, Hardware, MonitorSocket, Watch};
 
 /// Generous: software emulation on a busy CI machine is slow.
-const TIME_LIMIT: Duration = Duration::from_secs(60);
+const TIME_LIMIT: Duration = Duration::from_secs(120);
 
 /// The loader asks for a key after saving a crash report.
 const KEY_REQUEST: &str = "Press any key";
@@ -89,6 +89,17 @@ const SAVED_REPORT: &[&str] = &[
 ];
 
 const SCENARIOS: &[Scenario] = &[
+    // The first, because it takes longer than all the others together.
+    Scenario {
+        name: "threads share the CPUs fairly for a minute",
+        cmdline: "test=fair",
+        output: &[
+            "7 threads shared 4 CPUs for 60 s",
+            "self-test: the CPUs were shared fairly",
+            "boot complete",
+        ],
+        ..BOOT
+    },
     BOOT,
     Scenario { name: "boots with memory above 4 GiB", memory_mib: 6144, output: &["memory: 6"], ..BOOT },
     Scenario {
@@ -302,7 +313,7 @@ const SCENARIOS: &[Scenario] = &[
     Scenario {
         name: "all CPUs work",
         cmdline: "test=cpus",
-        output: &["CPUs: 4 working", "self-test: 4 CPUs shared the work", "boot complete"],
+        output: &["CPUs: 4 working, in 4 cores", "self-test: 4 CPUs shared the work", "boot complete"],
         output_with_kvm: &["interrupts: x2apic"],
         ..BOOT
     },
@@ -324,7 +335,7 @@ const SCENARIOS: &[Scenario] = &[
         name: "eight CPUs work, two in each core",
         cmdline: "test=cpus",
         cpus: "8,cores=4,threads=2",
-        output: &["CPUs: 8 working", "self-test: 8 CPUs shared the work", "boot complete"],
+        output: &["CPUs: 8 working, in 4 cores", "self-test: 8 CPUs shared the work", "boot complete"],
         ..BOOT
     },
     // The APIC identifiers are 0, 1, 2, 4 and 5, and the last one has no CPU.
@@ -342,6 +353,49 @@ const SCENARIOS: &[Scenario] = &[
             "the CPU with identifier 200 did not start",
             "CPUs: 4 working",
             "self-test: 4 CPUs shared the work",
+            "boot complete",
+        ],
+        ..BOOT
+    },
+    Scenario {
+        name: "threads start, wait for each other, sleep and end",
+        cmdline: "test=threads",
+        output: &[
+            "self-test: 6000 threads started and ended",
+            "self-test: two threads gave each other the turn 5000 times",
+            "self-test: a thread wakes up in ",
+            "self-test: nothing happened while everybody slept",
+            "self-test: OutOfMemory after ",
+            "boot complete",
+        ],
+        ..BOOT
+    },
+    Scenario {
+        name: "threads do the same on a single CPU",
+        cmdline: "test=threads",
+        cpus: "1",
+        output: &["self-test: OutOfMemory after ", "boot complete"],
+        ..BOOT
+    },
+    Scenario {
+        name: "threads do the same without TSC-deadline and x2APIC",
+        cmdline: "test=threads",
+        cpu: "max,-tsc-deadline,-x2apic",
+        output: &["interrupts: xapic", "timer: countdown", "self-test: OutOfMemory after ", "boot complete"],
+        ..BOOT
+    },
+    Scenario {
+        name: "threads do not notice when others take their place",
+        cmdline: "test=interrupted-threads",
+        output: &["self-test: the registers survived the other threads", "boot complete"],
+        ..BOOT
+    },
+    Scenario {
+        name: "each thread goes to the right kind of core",
+        cmdline: "test=hybrid",
+        output: &[
+            "CPUs: 2 are of performance cores, and 2 of efficient ones",
+            "self-test: each thread went to the right kind of core",
             "boot complete",
         ],
         ..BOOT
@@ -382,8 +436,13 @@ const SCENARIOS: &[Scenario] = &[
     ),
     crash(
         "the stack of another CPU has a guard page",
-        "test=stack-overflow-elsewhere",
+        "test=stack-overflow-while-starting",
         &["PANIC: kernel stack overflow at 0xffffd000", "vector 8", "on CPU 2"],
+    ),
+    crash(
+        "the stack of a thread has a guard page",
+        "test=thread-stack-overflow",
+        &["PANIC: kernel stack overflow at 0xffffd800", "vector 8", "on CPU 2"],
     ),
     crash(
         "the emergency stacks of another CPU work",

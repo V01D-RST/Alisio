@@ -58,7 +58,7 @@ struct Report;
 impl Handler for Report {
     fn exception(frame: &Frame, fault_address: u64) -> ! {
         let &Frame { vector, error_code, .. } = frame;
-        let stack_guard = cpus::current().stacks.guard_page();
+        let stack_guard = cpus::current().stack_guard();
         let cause = Exception { vector, error_code, fault_address, stack_guard };
         stop(format_args!("{cause}\n{HardwareErrors}{frame}"))
     }
