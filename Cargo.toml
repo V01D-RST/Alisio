@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["abi", "boot", "kernel", "kernel/arch/x86_64", "kernel/core", "kernel/heap", "libs/elf", "libs/paging", "xtask"]
+members = ["abi", "boot", "kernel", "kernel/arch/x86_64", "kernel/core", "kernel/heap", "libs/elf", "libs/paging", "user", "xtask"]
 # The kernel and the loader only build for their own targets; use `cargo xtask`.
 default-members = ["xtask"]
 

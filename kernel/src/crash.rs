@@ -6,8 +6,8 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 
 use alisio_abi::qemu::EXIT_FAILURE;
 use alisio_arch::exceptions::{Frame, Handler, Idt};
+use alisio_arch::gateway::Gateway;
 use alisio_arch::machine_check;
-use alisio_arch::segments::CpuTables;
 use alisio_arch::{cpu, qemu};
 use alisio_kcore::exception::Exception;
 
@@ -26,31 +26,36 @@ const NOBODY: usize = usize::MAX;
 /// # Safety
 /// Must be called only once, by the first CPU, on its stack, before anything else.
 pub unsafe fn catch_exceptions() {
-    static mut TABLES: CpuTables = CpuTables::EMPTY;
+    static mut GATEWAY: Gateway = Gateway::EMPTY;
     static FIRST_CPU: Once<PerCpu> = Once::new();
-    let tables = &raw mut TABLES;
-    // SAFETY: this runs once, so this is the only reference to the tables.
+    let gateway = &raw mut GATEWAY;
+    // SAFETY: this runs once, so this is the only reference to the gateway.
     unsafe {
         let first = FIRST_CPU.set(PerCpu::new(0, 0, Stacks::of_first_cpu()));
-        catch_exceptions_here(first, &mut *tables);
+        catch_exceptions_here(first, &mut *gateway);
     }
 }
+
+static IDT: Once<Idt> = Once::new();
 
 /// Prepares the CPU that calls it for exceptions, and gives it its own data.
 ///
 /// # Safety
 /// Only once in each CPU, before anything else. `cpu` must be for this one only, and its
 /// stacks must be mapped.
-pub unsafe fn catch_exceptions_here(cpu: &'static PerCpu, tables: &'static mut CpuTables) {
-    static IDT: Once<Idt> = Once::new();
+pub unsafe fn catch_exceptions_here(cpu: &'static PerCpu, gateway: &'static mut Gateway) {
     let idt = IDT.get().unwrap_or_else(|| IDT.set(Idt::new::<Report>()));
-    // SAFETY: promised by the caller. The order matters: loading the segments forgets which
-    // the data of this CPU is, and a report needs both.
+    cpu.gateway.store((&raw const *gateway) as u64, Ordering::Relaxed);
+    // SAFETY: promised by the caller. The data of the CPU is there for good.
     unsafe {
-        tables.load(cpu.stacks.emergency_tops());
-        cpu.adopt();
+        gateway.load((&raw const *cpu) as u64, cpu.stacks.emergency_tops());
         idt.load();
     }
+}
+
+/// The page that says where the entry points are.
+pub fn interrupt_descriptors() -> u64 {
+    IDT.get().map_or(0, |idt| (&raw const *idt) as u64)
 }
 
 struct Report;
@@ -60,7 +65,8 @@ impl Handler for Report {
         let &Frame { vector, error_code, .. } = frame;
         let stack_guard = cpus::current().stack_guard();
         let cause = Exception { vector, error_code, fault_address, stack_guard };
-        stop(format_args!("{cause}\n{HardwareErrors}{frame}"))
+        let place = if frame.is_from_program() { ", while a program was running" } else { "" };
+        stop(format_args!("{cause}{place}\n{HardwareErrors}{frame}"))
     }
 
     fn interrupt(vector: u8) {

@@ -31,12 +31,15 @@ struct Scenario {
     /// Watch the screen, on a machine without serial port, instead of the serial port.
     on_screen: bool,
     kernel: Kernel,
+    program: FirstProgram,
     end: End,
     /// Must appear in the output. With [`End::TextSeen`] the first one stops the machine;
     /// on screen, all of them at once do.
     output: &'static [&'static str],
     /// Must appear too if the machine runs on a real CPU: QEMU cannot emulate everything.
     output_with_kvm: &'static [&'static str],
+    /// Must appear too if there is no real CPU: with one, it depends on which it is.
+    output_when_emulated: &'static [&'static str],
     /// Files that must appear on the drive, and texts in them. Everything else on it must
     /// stay the same, byte by byte if there are no new files.
     new_files: &'static [(&'static str, &'static [&'static str])],
@@ -48,6 +51,14 @@ enum Kernel {
     /// Without any test code, as published. It has no way to end the machine.
     Release,
     /// Cut in half, as after an interrupted copy.
+    Truncated,
+    Missing,
+}
+
+enum FirstProgram {
+    Init,
+    /// The one that `test=program-...` needs.
+    Probe,
     Truncated,
     Missing,
 }
@@ -64,9 +75,21 @@ const BOOT: Scenario = Scenario {
     restarts: false,
     on_screen: false,
     kernel: Kernel::Intact,
+    program: FirstProgram::Init,
     end: End::Success,
-    output: &["Alisio loader", "Alisio kernel", "MiB usable", "interrupts: ", "timer: ", "boot complete"],
+    output: &[
+        "Alisio loader",
+        "Alisio kernel",
+        "MiB usable",
+        "interrupts: ",
+        "timer: ",
+        "protection: ",
+        "init: hello from outside the kernel",
+        "init ended with code 0",
+        "boot complete",
+    ],
     output_with_kvm: &[],
+    output_when_emulated: &[],
     new_files: &[],
 };
 
@@ -74,6 +97,9 @@ const BOOT: Scenario = Scenario {
 const fn crash(name: &'static str, cmdline: &'static str, report: &'static [&'static str]) -> Scenario {
     Scenario { name, cmdline, end: End::Failure, output: report, ..BOOT }
 }
+
+/// A test of what programs can do.
+const PROGRAM: Scenario = Scenario { program: FirstProgram::Probe, ..BOOT };
 
 /// Only Intel CPUs tell the revision of their microcode or send hardware errors to all of
 /// them, and in software emulation QEMU pretends to be AMD.
@@ -113,7 +139,7 @@ const SCENARIOS: &[Scenario] = &[
         name: "the release image boots",
         kernel: Kernel::Release,
         end: End::TextSeen,
-        output: &["boot complete", "Alisio kernel"],
+        output: &["boot complete", "Alisio kernel", "init: hello", "init ended with code 0"],
         ..BOOT
     },
     Scenario {
@@ -533,6 +559,139 @@ const SCENARIOS: &[Scenario] = &[
         output: &["KERNEL.ELF is missing"],
         ..BOOT
     },
+    Scenario {
+        name: "a damaged first program is explained",
+        program: FirstProgram::Truncated,
+        end: End::Failure,
+        output: &["INIT.ELF cannot run: it is not a valid program: Truncated"],
+        ..BOOT
+    },
+    Scenario {
+        name: "a missing first program is explained",
+        program: FirstProgram::Missing,
+        end: End::TextSeen,
+        output: &["INIT.ELF is missing"],
+        ..BOOT
+    },
+    Scenario {
+        name: "programs are told what they do wrong, with the kernel hidden",
+        cmdline: "test=program-calls protection=all",
+        output: &[
+            "protection: hidden kernel, cleared buffers",
+            "probe: a line KERNEL PANIC: that looks  [like two",
+            "probe: both halves",
+            "self-test: every wrong call got its answer",
+            "boot complete",
+        ],
+        output_when_emulated: &["cleared buffers, ibrs at every entry, barrier between programs"],
+        ..PROGRAM
+    },
+    Scenario {
+        name: "programs are told what they do wrong, with the kernel in sight",
+        cmdline: "test=program-calls protection=none",
+        output: &["protection: none", "self-test: every wrong call got its answer", "boot complete"],
+        ..PROGRAM
+    },
+    Scenario {
+        name: "programs do not notice each other nor the kernel, when it is hidden",
+        cmdline: "test=program-registers protection=all",
+        output: PROGRAMS_APART,
+        ..PROGRAM
+    },
+    Scenario {
+        name: "programs do not notice each other nor the kernel, when it is in sight",
+        cmdline: "test=program-registers protection=none",
+        output: PROGRAMS_APART,
+        ..PROGRAM
+    },
+    Scenario {
+        name: "programs do not notice each other on a single CPU",
+        cmdline: "test=program-registers",
+        cpus: "1",
+        output: PROGRAMS_APART,
+        ..PROGRAM
+    },
+    Scenario {
+        name: "what a program does wrong ends only the program, with the kernel hidden",
+        cmdline: "test=program-faults protection=all",
+        output: &["self-test: every fault ended the program, and nothing else", "boot complete"],
+        ..PROGRAM
+    },
+    Scenario {
+        name: "what a program does wrong ends only the program, with the kernel in sight",
+        cmdline: "test=program-faults protection=none",
+        output: &["self-test: every fault ended the program, and nothing else", "boot complete"],
+        ..PROGRAM
+    },
+    Scenario {
+        name: "the kernel cannot read the memory of a program by mistake",
+        cmdline: "test=program-smap protection=none",
+        end: End::Failure,
+        output: &["PANIC: read of protected memory at 0x400"],
+        ..PROGRAM
+    },
+    Scenario {
+        name: "the kernel cannot run the code of a program",
+        cmdline: "test=program-smep protection=none",
+        end: End::Failure,
+        output: &["PANIC: execution of non-executable memory at 0x400"],
+        ..PROGRAM
+    },
+    Scenario {
+        name: "a CPU that is too old for programs is explained",
+        cpu: "max,-fsgsbase",
+        end: End::Failure,
+        output: &["PANIC: panicked at", "this CPU is too old to run programs: it lacks fsgsbase"],
+        ..BOOT
+    },
+    Scenario { name: "programs run on CPUs without AVX", cpu: "max,-avx,-avx2", ..BOOT },
+    Scenario {
+        name: "in CPUs with Meltdown, the kernel is not in the tables of programs",
+        cmdline: "test=program-reach",
+        // With KVM, the guest is told which flaws the real CPU does not have. This one does
+        // not say, so it could have them all.
+        cpu: "max,-arch-capabilities",
+        output: &[
+            " meltdown ",
+            "protection: hidden kernel, cleared buffers",
+            "self-test: a program with ",
+            "boot complete",
+        ],
+        ..PROGRAM
+    },
+    Scenario {
+        name: "programs give back their memory, and there may not be enough",
+        cmdline: "test=program-memory",
+        output: &["self-test: a program needs ", "boot complete"],
+        ..PROGRAM
+    },
+    Scenario {
+        name: "an NMI is reported while a program runs",
+        cmdline: "test=program-interrupted protection=all",
+        cpus: "1",
+        monitor: Some("nmi"),
+        end: End::Failure,
+        output: &["PANIC: non-maskable interrupt (NMI), while a program was running", "on CPU 0"],
+        ..PROGRAM
+    },
+    Scenario {
+        name: "a hardware error is reported while a program runs",
+        cmdline: "test=program-interrupted protection=none",
+        cpus: "1",
+        monitor: Some("mce 0 4 0xb600000000000135 0x5 0x12345680 0"),
+        end: End::Failure,
+        output: &[
+            "PANIC: machine check (#MC), while a program was running",
+            "hardware error on CPU 0: bank 4, status 0xb600000000000135, address 0x12345680",
+        ],
+        ..PROGRAM
+    },
+];
+
+const PROGRAMS_APART: &[&str] = &[
+    "self-test: no program noticed the others nor the kernel",
+    "self-test: the kernel never uses the stack of a program",
+    "boot complete",
 ];
 
 /// Runs the scenarios whose name contains `filter`.
@@ -541,7 +700,7 @@ pub fn run_all(filter: &str) -> Result<(), String> {
     println!("== QEMU scenarios ({})", qemu::accelerator());
     let release = build::artifacts(false)?;
     let artifacts = build::artifacts(true)?;
-    check_no_test_code(&release.kernel)?;
+    check_no_test_code(&release)?;
     let next = AtomicUsize::new(0);
     let failures = Mutex::new(Vec::new());
     // Each machine keeps about one CPU busy.
@@ -577,7 +736,13 @@ fn run(scenario: &Scenario, artifacts: &Artifacts, release: &Artifacts) -> Resul
         Kernel::Truncated => Some(&artifacts.kernel[..artifacts.kernel.len() / 2]),
         Kernel::Missing => None,
     };
-    write_image(&disk, &artifacts.loader, kernel, scenario.cmdline)?;
+    let program = match scenario.program {
+        FirstProgram::Init => Some(&artifacts.init[..]),
+        FirstProgram::Probe => Some(&artifacts.probe[..]),
+        FirstProgram::Truncated => Some(&artifacts.init[..100]),
+        FirstProgram::Missing => None,
+    };
+    write_image(&disk, &artifacts.loader, kernel, program, scenario.cmdline)?;
     let before = std::fs::read(&disk).map_err(|e| e.to_string())?;
     // The worst temptation: an internal disk that looks just like the USB drive.
     let decoy = scenario.restarts.then(|| dir.join(format!("{id}.decoy.img")));
@@ -603,6 +768,8 @@ fn run(scenario: &Scenario, artifacts: &Artifacts, release: &Artifacts) -> Resul
         let machine = if scenario.restarts { machine } else { qemu::with_verdict(machine) };
         // If this fails, the kernel waits for nothing and the scenario runs out of time.
         let run_command = || {
+            // The message comes before whoever asks has finished writing it, also on the screen.
+            std::thread::sleep(Duration::from_millis(300));
             let _ = monitor.connect().map(|mut m| m.run(scenario.monitor.unwrap_or_default()));
         };
         let watch = Watch {
@@ -622,8 +789,11 @@ fn run(scenario: &Scenario, artifacts: &Artifacts, release: &Artifacts) -> Resul
     let _ = std::fs::remove_file(&disk);
     let _ = std::fs::remove_file(&variables);
 
-    let with_kvm = if qemu::accelerator() == "kvm" { scenario.output_with_kvm } else { &[] };
-    let expected = scenario.output.iter().chain(with_kvm);
+    let with_this_cpu = match qemu::accelerator() {
+        "kvm" => scenario.output_with_kvm,
+        _ => scenario.output_when_emulated,
+    };
+    let expected = scenario.output.iter().chain(with_this_cpu);
     let missing: Vec<_> = expected.filter(|text| !output.contains(**text)).collect();
     // Several CPUs may crash at once, but only one tells it.
     let too_many_reports = !scenario.restarts && output.matches("KERNEL PANIC").count() > 1;
@@ -648,10 +818,12 @@ fn is_mixed(line: &str) -> bool {
 }
 
 /// Self-tests and the exit device must never reach a real laptop (docs/adr/0004).
-fn check_no_test_code(kernel: &[u8]) -> Result<(), String> {
+fn check_no_test_code(release: &Artifacts) -> Result<(), String> {
     let marker = b"self-test";
-    if kernel.windows(marker.len()).any(|w| w == marker) {
-        return Err("the release kernel contains test code".into());
+    for (name, file) in [("kernel", &release.kernel), ("first program", &release.init)] {
+        if file.windows(marker.len()).any(|w| w == marker) {
+            return Err(format!("the release {name} contains test code"));
+        }
     }
     Ok(())
 }
@@ -660,10 +832,12 @@ fn write_image(
     disk: &std::path::Path,
     loader: &[u8],
     kernel: Option<&[u8]>,
+    program: Option<&[u8]>,
     cmdline: &str,
 ) -> Result<(), String> {
     let mut files = vec![("/EFI/BOOT/BOOTX64.EFI", loader), ("/ALISIO/CMDLINE.TXT", cmdline.as_bytes())];
     files.extend(kernel.map(|k| ("/ALISIO/KERNEL.ELF", k)));
+    files.extend(program.map(|p| ("/ALISIO/INIT.ELF", p)));
     image::write(disk, &files)
 }
 
@@ -671,7 +845,8 @@ pub fn run_interactive(cmdline: &str) -> Result<(), String> {
     let artifacts = build::artifacts(true)?;
     let dir = build::output_dir()?;
     let disk = dir.join("run.img");
-    write_image(&disk, &artifacts.loader, Some(&artifacts.kernel), cmdline)?;
+    let program = if cmdline.contains("test=program-") { &artifacts.probe } else { &artifacts.init };
+    write_image(&disk, &artifacts.loader, Some(&artifacts.kernel), Some(program), cmdline)?;
     let hardware = Hardware {
         cpu: BOOT.cpu,
         cpus: BOOT.cpus,
@@ -692,9 +867,9 @@ pub fn run_interactive(cmdline: &str) -> Result<(), String> {
 /// Image without test code. Not yet meant for the laptops: see docs/STATE.md.
 pub fn write_release_image() -> Result<(), String> {
     let artifacts = build::artifacts(false)?;
-    check_no_test_code(&artifacts.kernel)?;
+    check_no_test_code(&artifacts)?;
     let disk = build::output_dir()?.join("alisio.img");
-    write_image(&disk, &artifacts.loader, Some(&artifacts.kernel), "")?;
+    write_image(&disk, &artifacts.loader, Some(&artifacts.kernel), Some(&artifacts.init), "")?;
     println!("{}", disk.display());
     Ok(())
 }

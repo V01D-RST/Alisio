@@ -45,19 +45,7 @@ pub unsafe fn sleep() {
     unsafe { asm!("sti", "hlt", options(nostack)) };
 }
 
-/// Makes this CPU remember the address of its own data, whose first 8 bytes must be that
-/// address.
-///
-/// # Safety
-/// The data must be there for good.
-pub unsafe fn set_local(address: u64) {
-    /// Where the GS segment starts (Intel SDM vol. 4, table 2-2).
-    const IA32_GS_BASE: u32 = 0xc000_0101;
-    // SAFETY: every 64-bit CPU has this register, and nothing else uses the segment.
-    unsafe { msr::write(IA32_GS_BASE, address) };
-}
-
-/// What this CPU was given with [`set_local`].
+/// What this CPU was told to remember with `Gateway::load`.
 ///
 /// # Safety
 /// It must have been called before.
@@ -66,6 +54,32 @@ pub unsafe fn local() -> u64 {
     // SAFETY: promised by the caller. Not `pure`: it depends on which CPU this is.
     unsafe { asm!("mov {}, gs:[0]", out(reg) address, options(readonly, nostack, preserves_flags)) };
     address
+}
+
+/// The address that caused the last page fault (Intel SDM vol. 3A, 2.5).
+pub fn fault_address() -> u64 {
+    let address: u64;
+    // SAFETY: the kernel runs in ring 0, and reading CR2 has no effects.
+    unsafe { asm!("mov {}, cr2", out(reg) address, options(nomem, nostack, preserves_flags)) };
+    address
+}
+
+/// Waits until everything before it is certain. After checking an address or a number that
+/// comes from a program, so that the CPU does not use it while it guesses that it was right
+/// (Intel SDM vol. 2A, "LFENCE", and "Spectre variant 1" in docs.kernel.org).
+pub fn wait_for_checks() {
+    // SAFETY: it has no other effects. Not `nomem`: what follows must not move before this.
+    unsafe { asm!("lfence", options(nostack, preserves_flags)) };
+}
+
+/// Forgets what other programs taught the CPU about indirect jumps (`IA32_PRED_CMD`, Intel SDM
+/// vol. 4, table 2-2).
+///
+/// # Safety
+/// Bit 26 of EDX in leaf 7 must be 1.
+pub unsafe fn forget_jumps() {
+    // SAFETY: promised by the caller.
+    unsafe { msr::write(msr::PRED_CMD, 1) };
 }
 
 /// `IA32_TSC_ADJUST`: how much the time-stamp counter of this CPU has been changed (Intel SDM

@@ -1,12 +1,15 @@
-//! Rules a kernel image must follow before we map it.
+//! Rules that an executable must follow before it is mapped, be it the kernel or a program.
 
-use alisio_abi::boot::{KERNEL_BASE, PAGE_SIZE};
-use alisio_elf::Elf;
+use core::ops::Range;
+
+use alisio_abi::boot::PAGE_SIZE;
+
+use crate::Elf;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ImageError {
     NoSegments,
-    /// Outside the top 2 GiB, not page-aligned, or out of order.
+    /// Outside the addresses that it may use, not page-aligned, or out of order.
     BadLayout,
     /// Some memory would be both writable and executable.
     WritableCode,
@@ -21,7 +24,8 @@ pub struct Span {
     pub end: u64,
 }
 
-pub fn check(elf: &Elf) -> Result<Span, ImageError> {
+/// `allowed` are the addresses that the segments may take.
+pub fn check(elf: &Elf, allowed: Range<u64>) -> Result<Span, ImageError> {
     let mut span: Option<Span> = None;
     let mut entry_is_code = false;
     for segment in elf.segments().filter(|s| s.mem_size > 0) {
@@ -30,8 +34,8 @@ pub fn check(elf: &Elf) -> Result<Span, ImageError> {
         }
         let end = segment.vaddr + segment.mem_size; // cannot wrap: checked by the parser
         let end_page = end.checked_next_multiple_of(PAGE_SIZE).ok_or(ImageError::BadLayout)?;
-        let floor = span.map_or(KERNEL_BASE, |s| s.end);
-        if segment.vaddr < floor || !segment.vaddr.is_multiple_of(PAGE_SIZE) {
+        let floor = span.map_or(allowed.start, |s| s.end);
+        if segment.vaddr < floor || end_page > allowed.end || !segment.vaddr.is_multiple_of(PAGE_SIZE) {
             return Err(ImageError::BadLayout);
         }
         entry_is_code |= segment.executable && (segment.vaddr..end).contains(&elf.entry());
@@ -43,10 +47,21 @@ pub fn check(elf: &Elf) -> Result<Span, ImageError> {
 
 #[cfg(test)]
 mod tests {
+    extern crate std;
     use super::*;
+    use alisio_abi::boot::KERNEL_BASE;
+    use std::vec;
 
     /// `(flags, vaddr, mem_size)` per segment.
     fn check_image(entry: u64, segments: &[(u32, u64, u64)]) -> Result<Span, ImageError> {
+        check_within(KERNEL_BASE..u64::MAX, entry, segments)
+    }
+
+    fn check_within(
+        allowed: Range<u64>,
+        entry: u64,
+        segments: &[(u32, u64, u64)],
+    ) -> Result<Span, ImageError> {
         let mut f = vec![0u8; 64 + 56 * segments.len()];
         f[..7].copy_from_slice(&[0x7f, b'E', b'L', b'F', 2, 1, 1]);
         f[16] = 2;
@@ -62,7 +77,7 @@ mod tests {
             header[16..24].copy_from_slice(&vaddr.to_le_bytes());
             header[40..48].copy_from_slice(&mem.to_le_bytes());
         }
-        check(&Elf::parse(&f).unwrap())
+        check(&Elf::parse(&f).unwrap(), allowed)
     }
 
     const RX: u32 = 5;
@@ -72,6 +87,16 @@ mod tests {
     fn accepts_a_well_formed_kernel() {
         let span = check_image(KERNEL_BASE + 8, &[(RX, KERNEL_BASE, 0x1234), (RW, KERNEL_BASE + 0x3000, 1)]);
         assert_eq!(span, Ok(Span { start: KERNEL_BASE, end: KERNEL_BASE + 0x4000 }));
+    }
+
+    #[test]
+    fn a_program_cannot_reach_beyond_its_addresses() {
+        let check = |start, size| check_within(0x1_0000..0x8_0000, start, &[(RX, start, size)]);
+        assert_eq!(check(0x1_0000, 0x7_0000), Ok(Span { start: 0x1_0000, end: 0x8_0000 }));
+        assert_eq!(check(0x1_0000, 0x7_0001), Err(ImageError::BadLayout));
+        assert_eq!(check(0x8_0000, 1), Err(ImageError::BadLayout));
+        assert_eq!(check(0, 1), Err(ImageError::BadLayout));
+        assert_eq!(check(KERNEL_BASE, 1), Err(ImageError::BadLayout));
     }
 
     #[test]

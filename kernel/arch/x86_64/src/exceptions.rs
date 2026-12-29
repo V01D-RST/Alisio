@@ -1,10 +1,13 @@
-//! Exception and interrupt entry: from the CPU to a [`Handler`], and back.
+//! Exception and interrupt entry: from the CPU to a [`Handler`], and back. If a program was
+//! running, from the CPU to whoever called [`gateway::run`].
 //!
 //! Section, table and figure numbers are from the Intel SDM vol. 3A, order number 253668-093.
 
 use core::arch::{asm, naked_asm};
 use core::fmt;
 
+use crate::gateway::{self, leave_small_stack};
+use crate::msr;
 use crate::segments::{KERNEL_CODE, TablePointer};
 
 const VECTORS: usize = 256;
@@ -48,6 +51,13 @@ pub struct Frame {
     pub ss: u64,
 }
 
+impl Frame {
+    /// The code segment has the privilege level (3.4.2).
+    pub fn is_from_program(&self) -> bool {
+        self.cs & 3 != 0
+    }
+}
+
 impl fmt::Display for Frame {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         let Self { rax, rbx, rcx, rdx, rsi, rdi, rbp, r8, r9, r10, r11, r12, r13, r14, r15, .. } = self;
@@ -64,19 +74,20 @@ impl fmt::Display for Frame {
     }
 }
 
-/// The kernel's reaction. Both functions run with interrupts off.
+/// The kernel's reaction to what happens to itself. Both functions run with interrupts off.
 pub trait Handler {
-    /// Every exception is fatal for now, so it does not return. `fault_address` is CR2, read
-    /// before anything could overwrite it.
+    /// Every exception is fatal, so it does not return. Emergencies come here too when a
+    /// program was running. `fault_address` is CR2, read before anything could overwrite it.
     fn exception(frame: &Frame, fault_address: u64) -> !;
 
     /// On the stack of whatever was running, which continues afterwards.
     fn interrupt(vector: u8);
 }
 
-/// Interrupt descriptor table (7.10).
+/// Interrupt descriptor table (7.10). It has pages of its own, because programs could read them:
+/// see `gateway`.
 #[derive(Debug)]
-#[repr(C, align(16))]
+#[repr(C, align(4096))]
 pub struct Idt([[u64; 2]; VECTORS]);
 
 impl Idt {
@@ -87,14 +98,7 @@ impl Idt {
         for (vector, (entry, stub)) in
             table.iter_mut().zip(stubs::<H>().into_iter().chain(interrupts)).enumerate()
         {
-            // These can strike when the current stack is unusable (7.14.5).
-            let emergency_stack = match vector {
-                NMI => 1,
-                DOUBLE_FAULT => 2,
-                MACHINE_CHECK => 3,
-                _ => 0,
-            };
-            *entry = gate(stub, emergency_stack);
+            *entry = gate(stub, emergency_stack(vector));
         }
         Self(table)
     }
@@ -107,6 +111,16 @@ impl Idt {
         let pointer = TablePointer { limit: size_of_val(&self.0) as u16 - 1, base: self.0.as_ptr() as u64 };
         // SAFETY: being borrowed for good, the table never moves or changes.
         unsafe { asm!("lidt [{}]", in(reg) &raw const pointer, options(readonly, nostack, preserves_flags)) };
+    }
+}
+
+/// These can strike when the current stack is unusable (7.14.5). 0 for the rest.
+const fn emergency_stack(vector: usize) -> u8 {
+    match vector {
+        NMI => 1,
+        DOUBLE_FAULT => 2,
+        MACHINE_CHECK => 3,
+        _ => 0,
     }
 }
 
@@ -128,46 +142,71 @@ fn stubs<H: Handler>() -> [u64; EXCEPTIONS] {
     macro_rules! table {
         ($($vector:literal)*) => { [$(stub::<H, $vector> as *const () as u64),*] };
     }
-    table!(0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31)
+    let mut stubs =
+        table!(0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31);
+    stubs[NMI] = emergency_stub::<H, { NMI as u32 }> as *const () as u64;
+    stubs[DOUBLE_FAULT] = emergency_stub::<H, { DOUBLE_FAULT as u32 }> as *const () as u64;
+    stubs[MACHINE_CHECK] = emergency_stub::<H, { MACHINE_CHECK as u32 }> as *const () as u64;
+    stubs
 }
 
 /// Where the CPU lands. Makes the stack look the same for every vector.
 #[unsafe(naked)]
+#[unsafe(link_section = ".entry")]
 extern "sysv64" fn stub<H: Handler, const VECTOR: u32>() -> ! {
     naked_asm!(
         ".if {missing_error_code}",
         "push 0",
         ".endif",
         "push {vector}",
+        "test byte ptr [rsp + 3 * 8], 3", // the code segment has the privilege level (3.4.2)
+        "jnz {stop_program}",
         "jmp {save_registers}",
         missing_error_code = const !has_error_code(VECTOR) as u32,
         vector = const VECTOR,
+        stop_program = sym gateway::stop,
         save_registers = sym save_registers::<H>,
     )
 }
 
+/// Like [`stub`], for those that have a stack of their own.
+#[unsafe(naked)]
+#[unsafe(link_section = ".entry")]
+extern "sysv64" fn emergency_stub<H: Handler, const VECTOR: u32>() -> ! {
+    naked_asm!(
+        ".if {missing_error_code}",
+        "push 0",
+        ".endif",
+        "push {vector}",
+        push_registers!(),
+        leave_small_stack!(),
+        missing_error_code = const !has_error_code(VECTOR) as u32,
+        vector = const VECTOR,
+        kernel_root = const gateway::KERNEL_ROOT,
+        emergency_stack = const gateway::emergency_stack(emergency_stack(VECTOR as usize) as usize - 1),
+        GS_BASE = const msr::GS_BASE,
+        enter = sym enter::<H>,
+    )
+}
+
+/// Completes the [`Frame`].
+macro_rules! push_registers {
+    () => {
+        "push r15; push r14; push r13; push r12; push r11; push r10; push r9; push r8
+         push rbp; push rdi; push rsi; push rdx; push rcx; push rbx; push rax"
+    };
+}
+use push_registers;
+
 const _: () = assert!(size_of::<Frame>().is_multiple_of(16));
 
-/// Completes the [`Frame`]. The CPU aligned the stack to 16 bytes before pushing its part
-/// (7.14.2) and a frame is a multiple of that, so the stack is aligned for the call.
+/// The CPU aligned the stack to 16 bytes before pushing its part (7.14.2) and a frame is a
+/// multiple of that, so the stack is aligned for the call.
 #[unsafe(naked)]
+#[unsafe(link_section = ".entry")]
 extern "sysv64" fn save_registers<H: Handler>() -> ! {
     naked_asm!(
-        "push r15",
-        "push r14",
-        "push r13",
-        "push r12",
-        "push r11",
-        "push r10",
-        "push r9",
-        "push r8",
-        "push rbp",
-        "push rdi",
-        "push rsi",
-        "push rdx",
-        "push rcx",
-        "push rbx",
-        "push rax",
+        push_registers!(),
         "cld",
         "mov rdi, rsp",
         "mov rsi, cr2",
@@ -192,11 +231,13 @@ fn interrupt_stub<H: Handler>(index: u64) -> u64 {
 
 /// One entry point for each interrupt, all of the same size.
 #[unsafe(naked)]
+#[unsafe(link_section = ".entry")]
 extern "sysv64" fn interrupt_stubs<H: Handler>() -> ! {
     naked_asm!(
         ".set vector, {first}",
         ".rept {count}",
         "2:",
+        "pushq $0",
         "pushq $vector",
         "jmp {common}",
         ".org 2b + {size}, 0xcc", // `int3` up to the next one
@@ -211,10 +252,16 @@ extern "sysv64" fn interrupt_stubs<H: Handler>() -> ! {
 }
 
 /// Saves what a function is free to change, and restores it. The CPU aligned the stack to 16
-/// bytes (7.14.2) and pushed 5 words; the vector and these make 16, so it is aligned again.
+/// bytes (7.14.2) and pushed 5 words; with the 2 of the entry point and these, one is missing.
 #[unsafe(naked)]
+#[unsafe(link_section = ".entry")]
 extern "sysv64" fn interrupt<H: Handler>() -> ! {
     naked_asm!(
+        "test byte ptr [rsp + 3 * 8], 3", // as in `stub`
+        "jnz {stop_program}",
+        // Until it is certain that it was the kernel, GS could be anything: see `gateway::stop`.
+        "lfence",
+        "sub rsp, 8",
         "push rbp",
         "push rax",
         "push rcx",
@@ -226,7 +273,7 @@ extern "sysv64" fn interrupt<H: Handler>() -> ! {
         "push r10",
         "push r11",
         "cld",
-        "mov edi, [rsp + 10 * 8]",
+        "mov edi, [rsp + 11 * 8]",
         "xor ebp, ebp", // ends the frame-pointer chain
         "call {enter}",
         "pop r11",
@@ -239,8 +286,9 @@ extern "sysv64" fn interrupt<H: Handler>() -> ! {
         "pop rcx",
         "pop rax",
         "pop rbp",
-        "add rsp, 8", // the vector
+        "add rsp, 3 * 8", // also the vector and the 0
         "iretq",
+        stop_program = sym gateway::stop,
         enter = sym enter_interrupt::<H>,
     )
 }
@@ -268,9 +316,10 @@ mod tests {
             let stub = interrupt_stub::<Nothing>((vector - EXCEPTIONS) as u64) as *const [u8; STUB_SIZE];
             // SAFETY: that is code of this program.
             let code = unsafe { *stub };
-            let (pushed, next) = match code[0] {
-                0x6a => (u32::from(code[1]), 2),
-                0x68 => (u32::from_le_bytes(code[1..5].try_into().unwrap()), 5),
+            assert_eq!(code[..2], [0x6a, 0], "there is no error code");
+            let (pushed, next) = match code[2] {
+                0x6a => (u32::from(code[3]), 4),
+                0x68 => (u32::from_le_bytes(code[3..7].try_into().unwrap()), 7),
                 other => panic!("vector {vector} starts with {other:#x}"),
             };
             assert_eq!((pushed as usize, code[next]), (vector, 0xe9));

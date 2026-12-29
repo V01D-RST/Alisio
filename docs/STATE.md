@@ -14,8 +14,9 @@ Fase actual: **1, kernel**. La fase 0 está cerrada y fusionada.
 | 8. Tablas ACPI, APIC y temporizador | Hecha |
 | 9. Varios núcleos | Hecha |
 | 10. Hilos y planificador | Hecha |
-| 11. Interfaz nativa, solo diseño | Propuesta en la [0007](adr/0007-interfaz-nativa.md), a falta de tu aprobación |
-| 12 a 17 | Sin empezar, ver [la lista](fase-1-tareas.md) |
+| 11. Interfaz nativa, solo diseño | Hecha: [decisión 0007](adr/0007-interfaz-nativa.md) |
+| 12. Entrada al sistema y espacios de memoria separados | Hecha |
+| 13 a 17 | Sin empezar, ver [la lista](fase-1-tareas.md) |
 
 ## Funciona
 
@@ -68,6 +69,18 @@ Todo en QEMU y **sin probar en hardware real**.
 - **Planificador:** reparte las CPU según lo que cada hilo ha usado ([decisión 0006](adr/0006-planificador.md)). Probado
   durante un minuto en QEMU, con más hilos que CPU, y con simulaciones de los tres portátiles. Los hilos normales prefieren
   los núcleos P; los de segundo plano, los E.
+- **Programas:** el kernel ejecuta el primero, `\ALISIO\INIT.ELF`, que por ahora saluda y termina. Cada programa tiene su
+  memoria y su pila, y corre en un hilo que puede cambiar de CPU. Sus registros, también los SSE y AVX, se conservan. Probado
+  con 12 programas a la vez en 4 CPU, y sin memoria suficiente para otro.
+- **Llamadas al sistema:** con `SYSCALL`, como dice la decisión 0007. Hay dos: terminar y escribir en el registro. Un número
+  desconocido, una dirección que no es del programa o un texto erróneo devuelven un error.
+- **Lo que un programa hace mal solo termina ese programa:** probado con 40 instrucciones prohibidas o erróneas y con
+  accesos a memoria del kernel, a su propio código y a direcciones imposibles. El registro dice la causa y los registros.
+- **El kernel fuera del alcance de los programas:** en CPU con Meltdown, sus tablas solo tienen el código de entrada, la tabla
+  de interrupciones y una página por CPU: 7 páginas con 4 CPU. Una prueba recorre las tablas y lo comprueba. En las demás CPU
+  está, pero sin permiso. El kernel tampoco puede leer ni ejecutar por error la memoria de un programa (SMAP y SMEP).
+- **Protecciones contra los fallos de diseño de la CPU:** cada CPU activa las que necesita contra Meltdown, Spectre v2, MDS,
+  TAA, MMIO, RFDS y BHI, y dice en el registro cuáles usa y cuáles le faltan. Probado con los datos de los tres portátiles.
 - **Sensores térmicos:** si el firmware atiende el del primer núcleo, el kernel se lo deja igual en los demás, que lo pierden
   al arrancar.
 - **Protección de memoria comprobada**, con las tablas del kernel: no se puede escribir en código ni en constantes, tampoco
@@ -78,8 +91,9 @@ Todo en QEMU y **sin probar en hardware real**.
 
 ## Límites conocidos
 
-- Toda excepción detiene el sistema, también una NMI. Las únicas interrupciones en uso son la del temporizador y los
-  avisos entre CPU: las de los dispositivos están silenciadas hasta que tengan driver.
+- Toda excepción del kernel detiene el sistema, y también una NMI o un error de hardware mientras corre un programa.
+- Las únicas interrupciones en uso son la del temporizador y los avisos entre CPU: las de los dispositivos están silenciadas
+  hasta que tengan driver.
 - x2APIC y TSC-deadline solo se pueden probar en GitHub Actions, que tiene KVM. Los escenarios exigen allí que se usen.
 - Según Intel, para recibir interrupciones de dispositivos en modo x2APIC hay que activar antes su traducción en el IOMMU
   (VT-d). Hay que hacerlo antes del primer driver con interrupciones.
@@ -88,8 +102,20 @@ Todo en QEMU y **sin probar en hardware real**.
 - La frecuencia medida del reloj puede desviarse unas pocas partes por cien mil, varios segundos al día. Se corregirá con la
   hora de la red.
 - Sin tablas ACPI de interrupciones, o sin ningún reloj con el que medir, el kernel se detiene y lo explica.
-- Las vulnerabilidades solo se detectan. Las protecciones se activan en la tarea 12, cuando haya programas de los que
-  protegerse.
+- **Protecciones de la CPU:** QEMU no tiene estos fallos, así que las pruebas demuestran que se activan y que no rompen nada,
+  no que protejan. Lo que queda sin cubrir:
+  - En el HP, dos programas en las dos mitades de un mismo núcleo podrían espiarse (MDS). Solo se evita del todo sin
+    Hyper-Threading, o si el planificador no junta programas que no se fían entre sí.
+  - Spectre v4 (SSB): un programa solo ve datos suyos. Afecta a los que ejecutan código ajeno, como un navegador, que podrán
+    pedir la protección cuando existan.
+  - En CPU con Meltdown, durante unas pocas instrucciones un programa podría ver el registro RAX de otro que entra al kernel en
+    otra CPU, y dónde estaba.
+- **Coste de las protecciones, sin medir:** en el HP cada llamada cambia de tablas dos veces y vacía la caché de direcciones.
+  Usar PCID lo evitaría en parte. Se medirá en las tareas 16 y 17, y solo entonces se decidirá.
+- Los programas se compilan sin SSE por ahora, aunque pueden usarlo. No se les ofrece AVX-512 ni otros registros más nuevos.
+  Cada uno tiene un solo hilo y siempre las mismas direcciones.
+- El kernel necesita `XSAVE` y `FSGSBASE` para ejecutar programas. Los tres portátiles los tienen; sin ellos, se detiene y lo
+  explica.
 - Los datos de CPU de las pruebas salen del inventario del HP, de las tablas de Intel y de registros públicos de equipos
   iguales o parecidos; los del Lenovo y el MSI están por confirmar. En QEMU no hay núcleos P y E: distinguirlos solo está
   probado con datos simulados, y repartir hilos entre ellos, con CPU que fingen ser de cada tipo.
@@ -97,7 +123,7 @@ Todo en QEMU y **sin probar en hardware real**.
   3 ms aunque nadie más la quiera. La espera es con `hlt`; los estados que más batería ahorran llegarán con la gestión de
   energía.
 - Las pilas de los hilos, de 32 KiB, se reutilizan, pero no se devuelven a la memoria libre.
-- Los hilos del kernel no pueden usar registros SSE ni AVX. Guardarlos para los programas es parte de la tarea 12.
+- Los hilos del kernel no pueden usar registros SSE ni AVX: son de los programas.
 - Corregir el reloj de un núcleo solo se puede probar en GitHub Actions. Que a un núcleo le falte una función que otro tiene
   no se puede probar en QEMU, donde todos son iguales.
 - El kernel confía en que el firmware configura igual en todos los núcleos qué memoria usa la caché (MTRR). No lo comprueba.
@@ -117,13 +143,12 @@ Todo en QEMU y **sin probar en hardware real**.
 - El reinicio usa el registro que indican las tablas ACPI, solo si es un puerto de E/S. Si no, el informe queda en pantalla.
 - Si el equipo se reinicia sin que el kernel detecte el fallo, no hay informe.
 - No hay bloques contiguos de más de 2 MiB, así que una lista del kernel no puede pasar de ese tamaño.
-- No hay sustitutos temporales (`STUB`).
+- **Sustitutos temporales (`STUB`):** la llamada `LOG`, con la que cualquier programa escribe en el registro del kernel. Desaparece
+  cuando un programa pueda recibir un canal para eso (tareas 13 a 15).
 
 ## Siguiente paso
 
-1. Que el usuario apruebe la decisión 0007, la interfaz nativa. Fusionar la pull request de la tarea 11 es aprobarla. Hasta
-   entonces no se programa la tarea 12.
-2. Tarea 12: entrada al sistema y espacios de memoria separados.
+Tarea 13: objetos con permisos.
 
 ## Pendiente del usuario
 
@@ -135,5 +160,7 @@ Todo en QEMU y **sin probar en hardware real**.
 - Cada sesión empieza sin QEMU: ejecutar `tools/setup-dev.sh`.
 - No hay KVM, así que QEMU emula: sin PCID, INVPCID, x2APIC, TSC-deadline, TSC_ADJUST ni núcleos P/E, e imita una CPU
   AMD. GitHub Actions sí tiene KVM.
+- Las máquinas de GitHub Actions pueden ser AMD o Intel. En las AMD, IBRS y otras protecciones de Intel no se ejecutan de verdad,
+  y QEMU declara que no hay Meltdown: para probarlo hay que quitar `arch-capabilities` a la CPU del escenario.
 - Las cifras de tiempo de la nube y de CI no sirven como rendimiento.
 - PowerShell se descarga de `packages.microsoft.com` (paquete `powershell`).

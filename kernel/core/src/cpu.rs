@@ -195,6 +195,11 @@ impl Cpu {
         self.capabilities.unwrap_or(0) & fixed != fixed
     }
 
+    /// Whether it has set a bit of `IA32_ARCH_CAPABILITIES`.
+    pub(crate) fn declares(&self, bit: u32) -> bool {
+        self.capabilities.unwrap_or(0) >> bit & 1 != 0
+    }
+
     /// Frequency of the time-stamp counter, if the CPU declares it.
     pub fn clock_hz(&self) -> Option<u64> {
         self.clock_hz
@@ -287,7 +292,7 @@ impl fmt::Display for Cpu {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     extern crate std;
     use super::*;
     use std::string::ToString;
@@ -296,9 +301,9 @@ mod tests {
     /// A CPU that answers like a real one: for leaves it does not have, with nonsense
     /// (vol. 1, 21.1.3), and for registers it does not have, with an exception.
     #[derive(Clone, Default)]
-    struct Fake {
+    pub(crate) struct Fake {
         leaves: Vec<(u32, u32, [u32; 4])>,
-        capabilities: Option<u64>,
+        pub capabilities: Option<u64>,
         feature_control: Option<u64>,
         microcode: Option<u32>,
     }
@@ -334,7 +339,7 @@ mod tests {
             cpu
         }
 
-        fn set(&mut self, leaf: u32, subleaf: u32, values: [u32; 4]) {
+        pub fn set(&mut self, leaf: u32, subleaf: u32, values: [u32; 4]) {
             self.leaves.retain(|(l, s, _)| (*l, *s) != (leaf, subleaf));
             self.leaves.push((leaf, subleaf, values));
         }
@@ -348,10 +353,15 @@ mod tests {
             }
         }
 
-        fn add(&mut self, features: &[Feature]) {
+        pub fn add(&mut self, features: &[Feature]) {
             for wanted in features {
                 let &(.., leaf, subleaf, register, bit) =
                     FEATURES.iter().find(|(f, ..)| f == wanted).unwrap();
+                if subleaf > self.cpuid(leaf, 0)[EAX] && leaf == 7 {
+                    let [_, others @ ..] = self.cpuid(leaf, 0);
+                    self.set(leaf, 0, [subleaf, others[0], others[1], others[2]]);
+                    self.set(leaf, subleaf, [0; 4]);
+                }
                 let mut values = self.cpuid(leaf, subleaf);
                 values[register] |= 1 << bit;
                 self.set(leaf, subleaf, values);
@@ -367,7 +377,7 @@ mod tests {
     /// the same signature: <https://www.opensuse-forum.de/wcf/attachment/15360>.
     /// Microcode and vulnerabilities, from Intel's list of affected processors (April 2025):
     /// <https://www.intel.com/content/www/us/en/developer/topic-technology/software-security-guidance/processors-affected-consolidated-product-cpu-model.html>
-    fn hp() -> Fake {
+    pub(crate) fn hp() -> Fake {
         let mut cpu = Fake::new(b"GenuineIntel", [0x16, 0x8000_0008], 0x806ea);
         cpu.brand("Intel(R) Core(TM) i7-8650U CPU @ 1.90GHz");
         cpu.add(&[HugePages, X2apic, TscDeadline, Hwp, Xsave, Avx, Vmx]);
@@ -378,8 +388,10 @@ mod tests {
         cpu
     }
 
-    /// Vulnerabilities that Intel's list says that 12th and 13th generation CPUs do not have.
-    const HYBRID_CAPABILITIES: u64 = 1 << 0 | 1 << 5 | 1 << 6 | 1 << 8 | 0b111 << 13 | 1 << 26;
+    /// Vulnerabilities that Intel's list says that 12th and 13th generation CPUs do not have,
+    /// and the two protections that the log below shows in use.
+    const HYBRID_CAPABILITIES: u64 =
+        1 << 0 | 1 << 1 | 1 << 5 | 1 << 6 | 1 << 8 | 0b111 << 13 | 1 << 26 | 1 << 28;
 
     /// The CPUs of a core have consecutive identifiers in all of Intel's designs so far, but
     /// how many bits that takes is for the CPU to say.
@@ -412,7 +424,7 @@ mod tests {
     /// Signature, features and mitigations confirmed by the log of a LOQ 15IAX9 with an
     /// i5-12450HX: <https://bbs.archlinux.org/viewtopic.php?id=309085>. The i5-12600HX must
     /// have the same signature: Intel's list has a single one for these CPUs.
-    fn lenovo(core_type: u32) -> Fake {
+    pub(crate) fn lenovo(core_type: u32) -> Fake {
         let mut cpu = Fake::new(b"GenuineIntel", [0x20, 0x8000_0008], 0x90672);
         cpu.brand("12th Gen Intel(R) Core(TM) i5-12600HX");
         cpu.add(&[HugePages, X2apic, TscDeadline, Umip, Hwp, Xsave, Avx, Hybrid]);
@@ -426,10 +438,10 @@ mod tests {
     }
 
     /// Only from Intel's list: the inventory of this laptop is still missing.
-    fn msi(core_type: u32) -> Fake {
+    pub(crate) fn msi(core_type: u32) -> Fake {
         let mut cpu = Fake::new(b"GenuineIntel", [0x20, 0x8000_0008], 0xb06a2);
         cpu.brand("13th Gen Intel(R) Core(TM) i7-13620H");
-        cpu.add(&[Hybrid, ArchCapabilities]);
+        cpu.add(&[Hybrid, Ibrs, ArchCapabilities]);
         cpu.set(0x1a, 0, [core_type << 24 | 1, 0, 0, 0]);
         cpu.microcode = Some(0x6136);
         cpu.capabilities = Some(HYBRID_CAPABILITIES);
@@ -599,7 +611,7 @@ mod tests {
              cpu features: 1gb-pages x2apic tsc-deadline umip xsave avx hybrid hwp ibrs stibp ssbd \
              arch-capabilities\n\
              cpu vulnerabilities assumed: spectre-v1 spectre-v2 ssb bhi pbrsb rfds\n\
-             cpu capabilities: 0x400e161\n\
+             cpu capabilities: 0x1400e163\n\
              cpu virtualization: missing\n\
              cpu core: efficient"
         );

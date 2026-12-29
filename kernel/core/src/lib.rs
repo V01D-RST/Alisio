@@ -12,5 +12,6 @@ pub mod exception;
 pub mod font;
 pub mod memory;
 pub mod page_allocator;
+pub mod protection;
 pub mod scheduler;
 pub mod terminal;

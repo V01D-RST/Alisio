@@ -63,6 +63,21 @@ pub unsafe extern "sysv64" fn switch(from: *mut u64, to: u64) {
         "push r15",
         "mov [rdi], rsp",
         "mov rsp, rsi",
+        // The CPU guesses where a `ret` goes from the last 32 calls or fewer, which are of
+        // another stack. These replace them, so that neither the kernel nor the next program
+        // follow what the previous one left (docs.kernel.org, "Spectre variant 2").
+        "mov eax, 32",
+        "2:",
+        "call 4f",
+        "3:",
+        "pause", // where the wrong guesses stay
+        "lfence",
+        "jmp 3b",
+        "4:",
+        "add rsp, 8",
+        "dec eax",
+        "jnz 2b",
+        "lfence",
         "pop r15",
         "pop r14",
         "pop r13",

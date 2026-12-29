@@ -15,6 +15,7 @@ use alisio_kcore::scheduler::{Importance, Place, Scheduler};
 use alisio_paging::MapError;
 
 use crate::lock::{Guard, Lock};
+use crate::program::Presence;
 use crate::{cpus, interrupts, memory, stack, time};
 
 static THREADS: Lock<Option<Threads>> = Lock::new(None);
@@ -34,7 +35,15 @@ struct Thread {
     stack: Range<u64>,
     /// Who waits until it ends.
     joiner: Option<ThreadId>,
+    program: Option<ProgramThread>,
 }
+
+/// The one that a thread is running.
+#[derive(Clone, Copy)]
+struct ProgramThread(*mut Presence);
+
+// SAFETY: only the CPU that changes the thread uses it, with the lock held.
+unsafe impl Send for ProgramThread {}
 
 /// What a CPU is really doing: for a moment, it can be different from what was decided.
 #[derive(Default)]
@@ -116,7 +125,7 @@ pub fn spawn<F: FnOnce() + Send + 'static>(importance: Importance, job: F) -> Re
     const { assert!(size_of::<F>() <= 1024, "it would take too much of the stack") };
     let stack = new_stack()?;
     let mut threads = lock();
-    let thread = Thread { stack_pointer: 0, stack: stack.clone(), joiner: None };
+    let thread = Thread { stack_pointer: 0, stack: stack.clone(), joiner: None, program: None };
     let id = match threads.scheduler.add(importance, thread) {
         Ok(id) => id,
         Err(e) => {
@@ -200,6 +209,40 @@ pub fn sleep(microseconds: u64) {
     }
 }
 
+/// From here on, this thread runs a program: before another one uses the CPU, it keeps what the
+/// program had there.
+///
+/// # Safety
+/// `presence` must be valid, and not used in any other way while interrupts are on, until
+/// [`leave_program`]. Its tables must have all of the kernel.
+pub unsafe fn enter_program(presence: *mut Presence) {
+    let mut threads = lock();
+    threads.current_thread().program = Some(ProgramThread(presence));
+    // SAFETY: promised by the caller.
+    unsafe { use_tables_of(Some(ProgramThread(presence))) };
+}
+
+/// This thread does not run a program any more, and does not use its tables.
+pub fn leave_program() {
+    let mut threads = lock();
+    threads.current_thread().program = None;
+    // SAFETY: they are the kernel's.
+    unsafe { use_tables_of(None) };
+}
+
+/// Changes to the page tables of the thread that is about to run, if they are different.
+///
+/// # Safety
+/// Those of `program` must have all of the kernel.
+unsafe fn use_tables_of(program: Option<ProgramThread>) {
+    // SAFETY: a thread keeps it while it runs a program.
+    let root = program.map_or(memory::kernel_root(), |program| unsafe { (*program.0).root });
+    if root != cpu::page_tables() {
+        // SAFETY: promised by the caller. The kernel does not use the lower half.
+        unsafe { cpu::use_page_tables(root) };
+    }
+}
+
 /// Something may have changed for this CPU: its timer went off, or another CPU says so.
 /// Only from the handler of that interrupt.
 pub fn on_interrupt(is_timer: bool) {
@@ -246,6 +289,11 @@ fn call(cpu: usize, this: usize) {
 }
 
 impl Threads {
+    fn current_thread(&mut self) -> &mut Thread {
+        let id = self.current();
+        self.scheduler.get_mut(id).expect("it is running")
+    }
+
     fn current(&self) -> ThreadId {
         let activity = self.cpus[cpus::current().number].as_ref();
         activity.and_then(|activity| activity.running).expect("this is not a thread")
@@ -289,17 +337,25 @@ fn reschedule(mut threads: Started) {
     let mut nowhere = 0; // for a thread that has ended
     let from = match previous.map(|id| scheduler.get_mut(id)) {
         None => &raw mut activity.idle_stack_pointer,
-        Some(Some(thread)) => &raw mut thread.stack_pointer,
+        Some(Some(thread)) => {
+            if let Some(program) = thread.program {
+                // SAFETY: the thread is still on this CPU, and interrupts are off.
+                unsafe { (*program.0).leave() };
+            }
+            &raw mut thread.stack_pointer
+        }
         Some(None) => &raw mut nowhere,
     };
-    let (to, stack_start) = match next {
-        None => (activity.idle_stack_pointer, this.stacks.main.start),
+    let (to, stack_start, program) = match next {
+        None => (activity.idle_stack_pointer, this.stacks.main.start, None),
         Some(id) => {
             let thread = scheduler.get_mut(id).expect("only threads that exist are chosen");
-            (thread.stack_pointer, thread.stack.start)
+            (thread.stack_pointer, thread.stack.start, thread.program)
         }
     };
     this.stack_start.store(stack_start, Ordering::Relaxed);
+    // SAFETY: `enter_program` was told so.
+    unsafe { use_tables_of(program) };
     let interrupts_were_on = threads.0.leave_locked();
     // SAFETY: both pointers are inside the lock, and it is held until this has finished with
     // them. Each stack pointer is used once: before the next time, the thread leaves another.

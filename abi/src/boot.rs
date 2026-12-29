@@ -24,7 +24,7 @@ pub const FRAMEBUFFER_BASE: u64 = 0xffff_c000_0000_0000;
 
 pub const MAGIC: u64 = u64::from_le_bytes(*b"ALISIOBT");
 /// Bumped on every incompatible change; loader and kernel must match exactly.
-pub const VERSION: u32 = 3;
+pub const VERSION: u32 = 4;
 
 /// `len` elements at physical address `addr`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -57,6 +57,8 @@ pub struct BootInfo {
     pub crash_log: PhysSlice,
     /// Physical address of the ACPI root pointer (RSDP), or 0.
     pub acpi_root: u64,
+    /// Bytes of the first [program](crate::program), as they are on the drive.
+    pub first_program: PhysSlice,
 }
 
 /// Order of the colours in memory. The fourth byte of each pixel is ignored.
@@ -130,6 +132,7 @@ impl BootInfo {
         framebuffer: Framebuffer::NONE,
         crash_log: PhysSlice::EMPTY,
         acpi_root: 0,
+        first_program: PhysSlice::EMPTY,
     };
 
     /// Must be called before trusting any other field.

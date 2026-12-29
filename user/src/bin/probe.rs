@@ -1,0 +1,268 @@
+//! What the tests of the kernel run as a program: see `alisio_abi::probe`. It never is in the
+//! images for real computers.
+#![no_std]
+#![no_main]
+
+use core::arch::{asm, naked_asm};
+use core::mem::offset_of;
+
+use alisio_abi::boot::{DIRECT_MAP_BASE, KERNEL_BASE};
+use alisio_abi::probe::{CALLS, HELLO, REGISTERS, STACKS, WAIT};
+use alisio_abi::program::{ADDRESSES, Error, LOG, LOG_LIMIT, STACK_END};
+use system::{call, exit, log};
+
+#[unsafe(naked)]
+#[unsafe(no_mangle)]
+unsafe extern "sysv64" fn _start() -> ! {
+    naked_asm!("xor ebp, ebp", "call {}", "ud2", sym start)
+}
+
+extern "sysv64" fn start(what: u64, detail: u64) -> ! {
+    match what {
+        HELLO => {
+            log!("hello from the test program");
+            exit(detail);
+        }
+        CALLS => make_calls(),
+        REGISTERS => keep_registers(detail),
+        STACKS => lose_the_stack(),
+        WAIT => {
+            log!("self-test: waiting for the hardware");
+            loop {
+                core::hint::spin_loop();
+            }
+        }
+        _ => panic!("nobody knows how to do {what}"),
+    }
+    exit(0)
+}
+
+fn make_calls() {
+    // SAFETY: at most, they read memory.
+    let call = |number, arguments| unsafe { call(number, arguments) };
+    for number in [0, 3, 255, 256, LOG | 1 << 32, 1 << 63, u64::MAX] {
+        assert_eq!(call(number, [0; 2]), Err(Error::UNKNOWN_CALL), "call {number:#x}");
+    }
+    let text = "a line\nKERNEL PANIC: that looks\r\x1b[like two";
+    assert_eq!(log(text), Ok(()));
+    let address = text.as_ptr() as u64;
+    for (address, len, answer) in [
+        (address, LOG_LIMIT + 1, Error::BAD_ARGUMENT),
+        (address, u64::MAX, Error::BAD_ARGUMENT),
+        (0, 1, Error::BAD_ADDRESS),
+        (0, 0, Error::BAD_ADDRESS),
+        (ADDRESSES.start, 1, Error::BAD_ADDRESS),
+        (KERNEL_BASE, 1, Error::BAD_ADDRESS),
+        (DIRECT_MAP_BASE, 1, Error::BAD_ADDRESS),
+        (1 << 47, 1, Error::BAD_ADDRESS),
+        (1 << 63, 1, Error::BAD_ADDRESS),
+        (u64::MAX, 1, Error::BAD_ADDRESS),
+        (u64::MAX, 2, Error::BAD_ADDRESS),
+        (STACK_END - 1, 2, Error::BAD_ADDRESS),
+        (STACK_END, 0, Error::NONE),
+    ] {
+        let expected = if answer == Error::NONE { Ok(0) } else { Err(answer) };
+        assert_eq!(call(LOG, [address, len]), expected, "{len} bytes at {address:#x}");
+    }
+    let not_text = [b'a', 0xff];
+    assert_eq!(call(LOG, [not_text.as_ptr() as u64, 2]), Err(Error::BAD_ARGUMENT));
+
+    // The first five bytes of this text are in one page, and the rest in another.
+    let text = "both halves";
+    let mut pages = [b'.'; 8192];
+    let start = pages.as_ptr() as usize;
+    let first = (start + 5).next_multiple_of(4096) - 5 - start;
+    pages[first..][..text.len()].copy_from_slice(text.as_bytes());
+    assert_eq!(log(str::from_utf8(&pages[first..][..text.len()]).unwrap()), Ok(()));
+}
+
+/// Registers of a program. Everything but RSP and RIP.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[repr(C)]
+struct State {
+    /// rax, rcx, rdx, rbx, rbp, rsi, rdi, r8... r15.
+    general: [u64; 15],
+    flags: u64,
+    vectors: [[u64; 4]; 16],
+    floating_point: u64,
+    fs: u64,
+    gs: u64,
+    vector_control: u32,
+    floating_point_control: u32,
+}
+
+/// Carry, direction, alignment check and identification: those that counting does not change.
+const FLAGS: u64 = 1 << 0 | 1 << 10 | 1 << 18 | 1 << 21;
+
+impl State {
+    /// Different for each number.
+    fn new(seed: u64) -> Self {
+        let mut number = seed;
+        let mut next = || {
+            number = number.wrapping_mul(0x5851_f42d_4c95_7f2d).wrapping_add(0x1405_7b7e_f767_814f);
+            number ^ number >> 32
+        };
+        Self {
+            general: core::array::from_fn(|_| next()),
+            flags: next() & FLAGS,
+            vectors: core::array::from_fn(|_| core::array::from_fn(|_| next())),
+            // Any number that is not special.
+            floating_point: next() >> 12 | 1023 << 52,
+            fs: next() >> 17,
+            gs: next() >> 17,
+            // Rounding, with all the exceptions masked.
+            vector_control: 0x1f80 | (next() as u32 & 3) << 13,
+            floating_point_control: 0x37f | (next() as u32 & 3) << 10,
+        }
+    }
+}
+
+/// Loads `before`, does something, and leaves in `after` what there is then.
+macro_rules! hold {
+    ($name:ident: $($middle:literal),*) => {
+        #[unsafe(naked)]
+        unsafe extern "sysv64" fn $name(before: *const State, after: *mut State) {
+            naked_asm!(
+                ".irp register, rbp, rbx, r12, r13, r14, r15",
+                "pushq %\\register",
+                ".endr",
+                "pushq %rsi",
+                "movq {fs}(%rdi), %rax",
+                "wrfsbase %rax",
+                "movq {gs}(%rdi), %rax",
+                "wrgsbase %rax",
+                "ldmxcsr {vector_control}(%rdi)",
+                "fninit",
+                "fldcw {floating_point_control}(%rdi)",
+                "fldl {floating_point}(%rdi)",
+                ".irp number, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15",
+                "vmovdqu {vectors} + 32 * \\number(%rdi), %ymm\\number",
+                ".endr",
+                "pushq {flags}(%rdi)",
+                "popfq",
+                ".set number, 0",
+                ".irp register, rax, rcx, rdx, rbx, rbp, rsi",
+                "movq number * 8(%rdi), %\\register",
+                ".set number, number + 1",
+                ".endr",
+                ".set number, 7",
+                ".irp register, r8, r9, r10, r11, r12, r13, r14, r15",
+                "movq number * 8(%rdi), %\\register",
+                ".set number, number + 1",
+                ".endr",
+                "movq 6 * 8(%rdi), %rdi",
+                $($middle,)*
+                "pushq %rdi",
+                "movq 8(%rsp), %rdi",
+                "movq %rax, (%rdi)",
+                "popq 6 * 8(%rdi)",
+                "pushfq",
+                "popq {flags}(%rdi)",
+                "pushq $2",
+                "popfq",
+                ".set number, 1",
+                ".irp register, rcx, rdx, rbx, rbp, rsi",
+                "movq %\\register, number * 8(%rdi)",
+                ".set number, number + 1",
+                ".endr",
+                ".set number, 7",
+                ".irp register, r8, r9, r10, r11, r12, r13, r14, r15",
+                "movq %\\register, number * 8(%rdi)",
+                ".set number, number + 1",
+                ".endr",
+                ".irp number, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15",
+                "vmovdqu %ymm\\number, {vectors} + 32 * \\number(%rdi)",
+                ".endr",
+                "vzeroupper",
+                "fstpl {floating_point}(%rdi)",
+                "fnstcw {floating_point_control}(%rdi)",
+                "stmxcsr {vector_control}(%rdi)",
+                "rdfsbase %rax",
+                "movq %rax, {fs}(%rdi)",
+                "rdgsbase %rax",
+                "movq %rax, {gs}(%rdi)",
+                "popq %rsi",
+                ".irp register, r15, r14, r13, r12, rbx, rbp",
+                "popq %\\register",
+                ".endr",
+                "ret",
+                flags = const offset_of!(State, flags),
+                vectors = const offset_of!(State, vectors),
+                floating_point = const offset_of!(State, floating_point),
+                fs = const offset_of!(State, fs),
+                gs = const offset_of!(State, gs),
+                vector_control = const offset_of!(State, vector_control),
+                floating_point_control = const offset_of!(State, floating_point_control),
+                options(att_syntax),
+            )
+        }
+    };
+}
+
+// The number of the call is that of the state, which does not exist.
+hold!(hold_through_call: "syscall");
+// The carry flag stays as it was.
+hold!(hold_through_interrupts: "movl $300000, %eax", "2:", "decl %eax", "jnz 2b");
+
+fn keep_registers(seed: u64) {
+    for round in 0..200 {
+        let before = State::new(seed << 32 | round);
+        let mut after = State::default();
+        // SAFETY: there is nothing at FS or GS, and only `hold` uses the vectors.
+        unsafe { hold_through_interrupts(&before, &mut after) };
+        after.flags &= FLAGS;
+        after.general[0] = before.general[0];
+        check(&before, &after, round);
+
+        let mut after = State::default();
+        // SAFETY: as above, and the kernel does nothing.
+        unsafe { hold_through_call(&before, &mut after) };
+        after.flags &= FLAGS;
+        let [rax, rcx, rdx, ..] = after.general;
+        assert_eq!((rax, rdx), (Error::UNKNOWN_CALL.0, 0));
+        assert!((0x40_0000..0x50_0000).contains(&rcx), "RCX is where the program was");
+        after.general[..3].copy_from_slice(&before.general[..3]);
+        after.general[10] = before.general[10]; // R11
+        check(&before, &after, round);
+    }
+}
+
+fn check(before: &State, after: &State, round: u64) {
+    // The whole of it does not fit in a line.
+    for (i, (b, a)) in before.general.iter().zip(&after.general).enumerate() {
+        assert_eq!(a, b, "general register {i}, round {round}");
+    }
+    for (i, (b, a)) in before.vectors.iter().zip(&after.vectors).enumerate() {
+        assert_eq!(a, b, "vector register {i}, round {round}");
+    }
+    assert_eq!((after.fs, after.gs), (before.fs, before.gs), "FS and GS, round {round}");
+    assert!(before == after, "flags or floating point, round {round}");
+}
+
+fn lose_the_stack() {
+    for stack in [0, 1, 8, 0x1000, KERNEL_BASE, DIRECT_MAP_BASE, 1 << 47, 0x1234_5678_9abc_def0, u64::MAX] {
+        for _ in 0..20 {
+            let (error, kept): (u64, u64);
+            // SAFETY: nothing uses the stack meanwhile, and it comes back.
+            unsafe {
+                asm!(
+                    "mov {saved}, rsp",
+                    "mov rsp, {stack}",
+                    "2:",
+                    "dec {count:e}",
+                    "jnz 2b",
+                    "syscall",
+                    "xchg rsp, {saved}",
+                    saved = out(reg) kept,
+                    stack = in(reg) stack,
+                    count = inout(reg) 300_000 => _,
+                    inout("rax") u64::MAX => error,
+                    out("rdx") _,
+                    out("rcx") _,
+                    out("r11") _,
+                );
+            }
+            assert_eq!((error, kept), (Error::UNKNOWN_CALL.0, stack));
+        }
+    }
+}

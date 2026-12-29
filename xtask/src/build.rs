@@ -5,8 +5,9 @@ use std::process::Command;
 
 const LOADER: [&str; 4] = ["--package=alisio-boot", "--target=x86_64-unknown-uefi", "--release", "--bins"];
 const KERNEL: [&str; 3] = ["--package=alisio-kernel", "--target=x86_64-unknown-none", "--release"];
+const PROGRAMS: [&str; 4] = ["--package=alisio-user", "--target=x86_64-unknown-none", "--release", "--bins"];
 /// Crates whose logic is tested on the development machine.
-const TESTABLE: [&str; 7] = [
+const TESTABLE: [&str; 8] = [
     "alisio-abi",
     "alisio-arch",
     "alisio-boot",
@@ -14,12 +15,17 @@ const TESTABLE: [&str; 7] = [
     "alisio-heap",
     "alisio-kcore",
     "alisio-paging",
+    "alisio-user",
 ];
 
-/// Loader and kernel, ready to be put in an image.
+/// Everything that can be put in an image.
 pub struct Artifacts {
     pub loader: Vec<u8>,
     pub kernel: Vec<u8>,
+    /// The first program.
+    pub init: Vec<u8>,
+    /// What the tests of the kernel run instead.
+    pub probe: Vec<u8>,
 }
 
 pub fn root() -> &'static Path {
@@ -38,10 +44,13 @@ pub fn artifacts(for_qemu: bool) -> Result<Artifacts, String> {
     cargo(&["build", "--quiet"], &LOADER)?;
     let features: &[&str] = if for_qemu { &["--features=qemu"] } else { &[] };
     cargo(&["build", "--quiet"], &[&KERNEL, features].concat())?;
+    cargo(&["build", "--quiet"], &PROGRAMS)?;
     let read = |path: &str| std::fs::read(root().join(path)).map_err(|e| format!("{path}: {e}"));
     Ok(Artifacts {
         loader: read("target/x86_64-unknown-uefi/release/bootx64.efi")?,
         kernel: read("target/x86_64-unknown-none/release/kernel")?,
+        init: read("target/x86_64-unknown-none/release/init")?,
+        probe: read("target/x86_64-unknown-none/release/probe")?,
     })
 }
 
@@ -63,7 +72,8 @@ pub fn lints() -> Result<(), String> {
     cargo(&["clippy", "--quiet"], &[&["--package=xtask", "--all-targets"][..], &deny].concat())?;
     cargo(&["clippy", "--quiet"], &[&LOADER[..], &deny].concat())?;
     cargo(&["clippy", "--quiet"], &[&KERNEL[..], &deny].concat())?;
-    cargo(&["clippy", "--quiet"], &[&KERNEL[..], &["--features=qemu"], &deny].concat())
+    cargo(&["clippy", "--quiet"], &[&KERNEL[..], &["--features=qemu"], &deny].concat())?;
+    cargo(&["clippy", "--quiet"], &[&PROGRAMS[..], &deny].concat())
 }
 
 fn packages() -> Vec<String> {

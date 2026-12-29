@@ -1,6 +1,6 @@
 # 0007. Interfaz nativa: objetos, una sola espera y modo restringido
 
-Propuesta en la tarea 11. Queda aceptada al fusionar su pull request.
+Aceptada el 2026-12-29.
 
 Concreta la [0003](0003-objetos-y-anillos.md): qué puede pedir un programa al kernel y cómo caben ahí Windows, Linux y Android
 sin rediseñarlo después. Es un diseño: aquí no hay nada programado ni medido.
