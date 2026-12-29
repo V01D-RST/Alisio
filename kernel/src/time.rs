@@ -120,6 +120,24 @@ pub fn ticks_in(microseconds: u64) -> u64 {
     clock().ticks(microseconds)
 }
 
+const NANOSECONDS: u64 = 1_000_000_000;
+
+/// Nanoseconds since the clock started, which is when the computer did.
+pub fn now() -> u64 {
+    scale(cpu::timestamp(), NANOSECONDS, clock().hz)
+}
+
+/// What the clock will say when [`now`] is that. `None` if it is too far away.
+pub fn instant(nanoseconds: u64) -> Option<u64> {
+    // Rounded up, so that it is never too early.
+    scale(nanoseconds, clock().hz, NANOSECONDS).checked_add(1).filter(|_| nanoseconds < u64::MAX)
+}
+
+/// Whether that time is past, if there is one.
+pub fn has_come(time: Option<u64>) -> bool {
+    time.is_some_and(|time| cpu::timestamp() >= time)
+}
+
 /// Asks for an interrupt on this CPU at that time, or for none, instead of the previous one.
 /// It may come early.
 pub fn set_alarm(time: Option<u64>) {
