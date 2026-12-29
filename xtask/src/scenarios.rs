@@ -805,8 +805,21 @@ fn run(scenario: &Scenario, artifacts: &Artifacts, release: &Artifacts) -> Resul
         "ended with {end:?}, expected {:?}; missing output: {missing:?}; \
          too many reports: {too_many_reports}; mixed messages: {mixed:?}; disks: {disks:?}\n{}",
         scenario.end,
-        output.trim()
+        shorten(output.trim())
     ))
+}
+
+/// Only the beginning and the end, if it is very long.
+fn shorten(output: &str) -> String {
+    const LINES: usize = 2000;
+    let lines: Vec<_> = output.lines().collect();
+    match lines.len().checked_sub(2 * LINES) {
+        Some(left_out @ 1..) => {
+            let (start, end) = (&lines[..LINES], &lines[lines.len() - LINES..]);
+            format!("{}\n[{left_out} lines more]\n{}", start.join("\n"), end.join("\n"))
+        }
+        _ => output.into(),
+    }
 }
 
 /// Whether a line of those that all the CPUs write at once has something else in it.
