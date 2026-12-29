@@ -73,16 +73,23 @@ pub fn map_device(address: u64, size: u64) -> Result<*mut u32, MapError> {
     Ok(direct_map(address).cast())
 }
 
-/// Puts memory where the stacks of a CPU go, for good.
-pub fn map_stacks(stacks: &Stacks) -> Result<(), MapError> {
-    for stack in stacks.all() {
-        let len = stack.end - stack.start;
-        let order = (len / PAGE_SIZE).ilog2() as usize; // their sizes are powers of 2
-        let block = PAGES.lock().as_mut().and_then(|pages| pages.allocate(order));
-        let block = block.ok_or(MapError::OutOfMemory)?;
-        with_tables(|tables| tables.map(stack.start, block, len, DATA))?;
-    }
-    Ok(())
+/// Puts memory where a stack goes, for good. Its size must be a power of 2, and a single table
+/// must be enough for it.
+pub fn map_stack(stack: &Range<u64>) -> Result<(), MapError> {
+    let len = stack.end - stack.start;
+    let order = (len / PAGE_SIZE).ilog2() as usize;
+    let block = PAGES.lock().as_mut().and_then(|pages| pages.allocate(order));
+    let block = block.ok_or(MapError::OutOfMemory)?;
+    // Nothing of what was there before may be mistaken for part of the stack. Besides, where
+    // there was code of the firmware, QEMU without KVM takes microseconds for each write
+    // until all of it has been replaced.
+    // SAFETY: it is RAM, in the direct map, and it has just been given to us.
+    unsafe { direct_map(block).write_bytes(0, len as usize / 8) };
+    with_tables(|tables| tables.map(stack.start, block, len, DATA)).inspect_err(|_| {
+        // There was no memory for that table, so nothing uses the block.
+        let mut pages = PAGES.lock();
+        pages.as_mut().expect("it came from there").free(block, order).expect("it was not mapped");
+    })
 }
 
 /// Prepares page tables for a CPU that is starting: everything that the kernel sees, and also

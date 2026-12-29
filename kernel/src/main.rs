@@ -20,12 +20,15 @@ mod restart;
 mod selftest;
 mod stack;
 mod startup;
+#[cfg_attr(not(feature = "qemu"), expect(dead_code, reason = "only the tests use all of it for now"))]
+mod threads;
 mod time;
 
 use alisio_abi::boot::{BootInfo, DIRECT_MAP_BASE, MemoryRegion, PhysSlice};
 use alisio_abi::qemu::EXIT_SUCCESS;
-use alisio_arch::{cpu, machine_check, qemu};
+use alisio_arch::{machine_check, qemu};
 use alisio_kcore::memory::{is_ram, usable_bytes};
+use alisio_kcore::scheduler::Importance;
 use alisio_kcore::{acpi, cmdline};
 
 use console::println;
@@ -106,15 +109,24 @@ extern "sysv64" fn kernel_main(boot_info: *const BootInfo) -> ! {
     unsafe {
         let apic = interrupts::start(&controllers, processor);
         time::start(processor, acpi_clock, apic);
+        threads::start();
         startup::start_all(&controllers, regions, apic);
     }
     #[cfg(feature = "qemu")]
     selftest::run(info, acpi_clock);
 
+    threads::spawn(Importance::Normal, first_thread).expect("there must be memory for a thread");
+    // SAFETY: this only happens once, everything has started, and the timer is free.
+    unsafe { threads::run(startup::place_of(cpus::current())) }
+}
+
+fn first_thread() {
+    #[cfg(feature = "qemu")]
+    selftest::run_with_threads();
+
     println!("boot complete, nothing else to do yet");
     qemu::exit(EXIT_SUCCESS);
     println!("Hold the power button for 10 seconds to turn the computer off.");
-    cpu::halt_forever()
 }
 
 /// # Safety

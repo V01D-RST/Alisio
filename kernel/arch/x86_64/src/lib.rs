@@ -2,6 +2,7 @@
 #![no_std]
 
 pub mod apic;
+pub mod context;
 pub mod cpu;
 pub mod exceptions;
 pub mod machine_check;

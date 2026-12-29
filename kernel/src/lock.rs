@@ -71,6 +71,16 @@ impl<T> Lock<T> {
         Some(Guard { lock: self, interrupts_were_on })
     }
 
+    /// Releases it for a guard that was left locked, and then lets interrupts through if they
+    /// were.
+    ///
+    /// # Safety
+    /// That guard must come from [`Guard::leave_locked`], and nobody may use it any more.
+    pub unsafe fn unlock(&self, interrupts_were_on: bool) {
+        self.turn.fetch_add(1, Ordering::Release);
+        restore_interrupts(interrupts_were_on);
+    }
+
     /// Takes the lock away from whoever holds it. Returns whether anybody did.
     ///
     /// # Safety
@@ -81,6 +91,14 @@ impl<T> Lock<T> {
             self.turn.fetch_add(1, Ordering::Acquire);
         }
         held
+    }
+}
+
+impl<T> Guard<'_, T> {
+    /// Keeps it locked, with interrupts off, until [`Lock::unlock`]. Returns whether they
+    /// were on before.
+    pub fn leave_locked(self) -> bool {
+        core::mem::ManuallyDrop::new(self).interrupts_were_on
     }
 }
 
@@ -101,8 +119,8 @@ impl<T> DerefMut for Guard<'_, T> {
 
 impl<T> Drop for Guard<'_, T> {
     fn drop(&mut self) {
-        self.lock.turn.fetch_add(1, Ordering::Release);
-        restore_interrupts(self.interrupts_were_on);
+        // SAFETY: this is the guard, and it ends here.
+        unsafe { self.lock.unlock(self.interrupts_were_on) };
     }
 }
 

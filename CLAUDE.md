@@ -44,8 +44,11 @@ pwsh -NoProfile -File tools/hwinfo/tests/Test-HardwareInventory.ps1
   `try_reserve` y devolver el error: `Vec::push` y `Box::new` detienen el sistema si falta memoria.
 - `kernel/src/interrupts.rs` y `time.rs`: interrupciones, reloj y temporizador. Mientras se retiene un `Lock` no hay
   interrupciones: no esperar a nada con uno en la mano, y menos a otra CPU.
-- `kernel/src/cpus.rs`: datos propios de cada CPU y mensajes entre ellas. `kernel/src/startup.rs` las arranca, con el código
-  de 16 bits de `kernel/arch/x86_64/src/startup.rs`.
+- `kernel/src/cpus.rs`: datos propios de cada CPU. `kernel/src/startup.rs` las arranca, con el código de 16 bits de
+  `kernel/arch/x86_64/src/startup.rs`.
+- `kernel/src/threads.rs`: hilos. Quién usa cada CPU lo decide `kernel/core/src/scheduler.rs`, que se prueba con una
+  simulación: reproducir allí cualquier fallo del reparto. Un hilo puede cambiar de CPU en cualquier momento, salvo con las
+  interrupciones cortadas: no guardar `cpus::current()`.
 - `kernel/core/src/cpu.rs`: funciones y vulnerabilidades de la CPU. Antes de usar una función nueva, añadirla ahí.
 - `kernel/core/`: lógica sin hardware, con pruebas. `kernel/arch/x86_64/`: instrucciones y puertos.
 - `kernel/core/src/font.txt`: la fuente del kernel, dibujada a mano. `xtask` la usa para leer las capturas de pantalla, que

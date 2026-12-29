@@ -36,6 +36,17 @@ static EMERGENCY: [EmergencyStack; EMERGENCY_STACKS] = [const {
 /// Virtual address of the stacks of the other CPUs, above the screen.
 const OTHERS_BASE: u64 = 0xffff_d000_0000_0000;
 
+/// Virtual address of the stacks of the threads.
+const THREADS_BASE: u64 = 0xffff_d800_0000_0000;
+const THREAD_SIZE: u64 = 32 * 1024;
+
+/// Where the stack of a thread goes, with as much unmapped memory right below. The caller has
+/// to map it.
+pub fn of_thread(number: usize) -> Range<u64> {
+    let end = THREADS_BASE + (number as u64 + 1) * 2 * THREAD_SIZE;
+    end - THREAD_SIZE..end
+}
+
 /// Addresses of the stacks of a CPU, each one with an unmapped page right below.
 pub struct Stacks {
     pub main: Range<u64>,
@@ -62,10 +73,6 @@ impl Stacks {
             start..next
         };
         Self { main: stack(SIZE), emergency: [(); EMERGENCY_STACKS].map(|()| stack(EMERGENCY_SIZE)) }
-    }
-
-    pub fn guard_page(&self) -> Range<u64> {
-        self.main.start - PAGE_SIZE..self.main.start
     }
 
     /// Addresses just past the end of each emergency stack.

@@ -12,8 +12,9 @@ Fase actual: **1, kernel**. La fase 0 está cerrada y fusionada.
 | 6. Montón del kernel | Hecha |
 | 7. Detección de CPU y mitigaciones | Hecha |
 | 8. Tablas ACPI, APIC y temporizador | Hecha |
-| 9. Varios núcleos | Hecha, a falta de fusionar |
-| 10 a 17 | Sin empezar, ver [la lista](fase-1-tareas.md) |
+| 9. Varios núcleos | Hecha |
+| 10. Hilos y planificador | Hecha, a falta de fusionar |
+| 11 a 17 | Sin empezar, ver [la lista](fase-1-tareas.md) |
 
 ## Funciona
 
@@ -60,6 +61,12 @@ Todo en QEMU y **sin probar en hardware real**.
   permite, se corrige; si no, ese núcleo no se usa, porque el tiempo daría saltos al cambiar de núcleo.
 - **Fallos con varios núcleos:** el primero que falla detiene a los demás y hace el único informe, que dice en qué núcleo
   fue. Si el hardware ha fallado, incluye lo que haya visto cada uno.
+- **Hilos:** el kernel puede lanzar hilos, esperarlos, dormirlos y despertarlos, y cambian de CPU cuando conviene. Cada uno
+  tiene su pila, con un hueco de guarda. Sin memoria para otro hilo, devuelve un error y todo sigue. Las CPU sin trabajo
+  duermen sin interrupciones.
+- **Planificador:** reparte las CPU según lo que cada hilo ha usado ([decisión 0006](adr/0006-planificador.md)). Probado
+  durante un minuto en QEMU, con más hilos que CPU, y con simulaciones de los tres portátiles. Los hilos normales prefieren
+  los núcleos P; los de segundo plano, los E.
 - **Sensores térmicos:** si el firmware atiende el del primer núcleo, el kernel se lo deja igual en los demás, que lo pierden
   al arrancar.
 - **Protección de memoria comprobada**, con las tablas del kernel: no se puede escribir en código ni en constantes, tampoco
@@ -70,8 +77,8 @@ Todo en QEMU y **sin probar en hardware real**.
 
 ## Límites conocidos
 
-- Toda excepción detiene el sistema, también una NMI. La única interrupción en uso es la del temporizador: las de los
-  dispositivos están silenciadas hasta que tengan driver.
+- Toda excepción detiene el sistema, también una NMI. Las únicas interrupciones en uso son la del temporizador y los
+  avisos entre CPU: las de los dispositivos están silenciadas hasta que tengan driver.
 - x2APIC y TSC-deadline solo se pueden probar en GitHub Actions, que tiene KVM. Los escenarios exigen allí que se usen.
 - Según Intel, para recibir interrupciones de dispositivos en modo x2APIC hay que activar antes su traducción en el IOMMU
   (VT-d). Hay que hacerlo antes del primer driver con interrupciones.
@@ -84,8 +91,12 @@ Todo en QEMU y **sin probar en hardware real**.
   protegerse.
 - Los datos de CPU de las pruebas salen del inventario del HP, de las tablas de Intel y de registros públicos de equipos
   iguales o parecidos; los del Lenovo y el MSI están por confirmar. En QEMU no hay núcleos P y E: distinguirlos solo está
-  probado con datos simulados.
-- Los demás núcleos arrancan y se quedan dormidos: solo trabajan en las pruebas. Los usará el planificador (tarea 10).
+  probado con datos simulados, y repartir hilos entre ellos, con CPU que fingen ser de cada tipo.
+- **Planificador:** todavía no usa Intel Thread Director, que QEMU no imita. Una CPU ocupada recibe una interrupción cada
+  3 ms aunque nadie más la quiera. La espera es con `hlt`; los estados que más batería ahorran llegarán con la gestión de
+  energía.
+- Las pilas de los hilos, de 32 KiB, se reutilizan, pero no se devuelven a la memoria libre.
+- Los hilos del kernel no pueden usar registros SSE ni AVX. Guardarlos para los programas es parte de la tarea 12.
 - Corregir el reloj de un núcleo solo se puede probar en GitHub Actions. Que a un núcleo le falte una función que otro tiene
   no se puede probar en QEMU, donde todos son iguales.
 - El kernel confía en que el firmware configura igual en todos los núcleos qué memoria usa la caché (MTRR). No lo comprueba.
@@ -109,10 +120,8 @@ Todo en QEMU y **sin probar en hardware real**.
 
 ## Siguiente paso
 
-1. Que el usuario revise y fusione la pull request de la tarea 9.
-2. Tarea 10: hilos y planificador. Cada núcleo ya tiene sus datos (`PerCpu`), su temporizador y una forma de despertarlo, y
-   se sabe cuáles son P y cuáles E. `cpus::run_on_all` y el bucle de `cpus::idle` son provisionales: los sustituirán los
-   hilos.
+1. Que el usuario revise y fusione la pull request de la tarea 10, que incluye la decisión 0006.
+2. Tarea 11: la decisión de arquitectura sobre la interfaz nativa, que **necesita su aprobación** antes de programar la 12.
 
 ## Pendiente del usuario
 

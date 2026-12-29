@@ -3,9 +3,11 @@
 
 use alloc::vec::Vec;
 use core::hint::spin_loop;
+use core::ops::Range;
 use core::ptr::null_mut;
-use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicPtr, AtomicU8, AtomicU32, AtomicU64, Ordering};
 
+use alisio_abi::boot::PAGE_SIZE;
 use alisio_arch::cpu;
 use alisio_arch::machine_check::{self, HardwareError};
 use alisio_kcore::cpu::Cpu;
@@ -13,7 +15,7 @@ use alisio_kcore::cpu::Cpu;
 use crate::lock::Lock;
 use crate::once::Once;
 use crate::stack::Stacks;
-use crate::time::{self, Ticks};
+use crate::time::Ticks;
 use crate::{interrupts, processor};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -23,6 +25,8 @@ pub enum State {
     Absent,
     /// It waits until the first CPU decides whether to use it.
     Started,
+    /// It will be used, but it has not finished starting.
+    Accepted,
     Working,
     /// It sleeps for good.
     Refused,
@@ -35,7 +39,7 @@ pub struct PerCpu {
     /// Its own address, and the first field, as `cpu::set_local` requires.
     address: AtomicPtr<Self>,
     /// 0 for the CPU that starts the system. They have no gaps, unlike the numbers of the
-    /// firmware.
+    /// firmware, but some may be of CPUs that are not used.
     pub number: usize,
     /// How the interrupt controllers call it.
     apic_id: AtomicU32,
@@ -44,9 +48,8 @@ pub struct PerCpu {
     /// What it is: in some computers not all of them are the same.
     pub processor: Once<Cpu>,
     pub ticks: Ticks,
-    job: Lock<Option<fn()>>,
-    /// From the moment a job is given until it ends.
-    busy: AtomicBool,
+    /// Where the stack that it is using starts.
+    pub stack_start: AtomicU64,
     /// What it had to say when it stopped.
     hardware_error: Lock<Option<HardwareError>>,
 }
@@ -61,11 +64,10 @@ impl PerCpu {
             number,
             apic_id: AtomicU32::new(apic_id),
             state: AtomicU8::new(State::Absent as u8),
+            stack_start: AtomicU64::new(stacks.main.start),
             stacks,
             processor: Once::new(),
             ticks: Ticks::new(),
-            job: Lock::new(None),
-            busy: AtomicBool::new(false),
             hardware_error: Lock::new(None),
         }
     }
@@ -99,14 +101,15 @@ impl PerCpu {
         self.state.store(state as u8, Ordering::SeqCst);
     }
 
-    fn start(&self, job: fn()) {
-        assert!(!self.busy.swap(true, Ordering::Relaxed), "CPU {} is busy", self.number);
-        *self.job.lock() = Some(job);
-        interrupts::wake(self.apic_id());
+    /// The page below the stack that it is using: writing there means that it is full.
+    pub fn stack_guard(&self) -> Range<u64> {
+        let start = self.stack_start.load(Ordering::Relaxed);
+        start - PAGE_SIZE..start
     }
 }
 
-/// The CPU that is running this.
+/// The CPU that is running this. A thread can move to another one at any moment, unless
+/// interrupts are off.
 pub fn current() -> &'static PerCpu {
     // SAFETY: the first thing that every CPU does is `crash::catch_exceptions_here`.
     unsafe { &*(cpu::local() as *const PerCpu) }
@@ -123,7 +126,11 @@ pub fn all() -> impl Iterator<Item = &'static PerCpu> {
     CPUS.get().into_iter().flatten().copied()
 }
 
-/// Those that can run jobs.
+pub fn get(number: usize) -> &'static PerCpu {
+    CPUS.get().expect("they have been found")[number]
+}
+
+/// Those that run threads.
 pub fn working() -> impl Iterator<Item = &'static PerCpu> {
     all().filter(|cpu| cpu.is(State::Working))
 }
@@ -133,45 +140,14 @@ fn others() -> impl Iterator<Item = &'static PerCpu> {
     all().filter(move |cpu| cpu.number != this)
 }
 
-/// Runs `job` on all the CPUs at once, and waits until all of them have finished. Only the
-/// first CPU gives jobs, one at a time.
-pub fn run_on_all(job: fn()) {
-    const TOO_LONG: u64 = 20_000_000;
-    let helpers = || others().filter(|cpu| cpu.is(State::Working));
-    helpers().for_each(|cpu| cpu.start(job));
-    job();
-    let busy = || helpers().find(|cpu| cpu.busy.load(Ordering::Acquire));
-    if !time::wait_until(TOO_LONG, || busy().is_none()) {
-        panic!("CPU {} does not finish its work", busy().map_or(0, |cpu| cpu.number));
-    }
-}
-
-/// What a CPU does when it has nothing to do.
-pub fn idle() -> ! {
-    let this = current();
-    loop {
-        // If a job came between looking for it and sleeping, the CPU would not wake up.
-        cpu::disable_interrupts();
-        let job = this.job.lock().take();
-        // SAFETY: `interrupts::receive` has been called before, and nothing is locked.
-        unsafe {
-            match job {
-                Some(job) => {
-                    cpu::enable_interrupts();
-                    job();
-                    this.busy.store(false, Ordering::Release);
-                }
-                None => cpu::sleep(),
-            }
-        }
-    }
-}
-
 /// Stops the other CPUs for good, wherever they are.
 pub fn stop_others() {
     /// Less than a second in any CPU. If one does not answer, waiting would not help.
     const PATIENCE: u64 = 1 << 29;
-    let running = || others().filter(|cpu| cpu.is(State::Started) || cpu.is(State::Working));
+    let running = || {
+        let running = [State::Started, State::Accepted, State::Working];
+        others().filter(move |cpu| running.iter().any(|state| cpu.is(*state)))
+    };
     let start = cpu::timestamp();
     running().for_each(|cpu| interrupts::stop(cpu.apic_id()));
     while running().next().is_some() && cpu::timestamp() - start < PATIENCE {
