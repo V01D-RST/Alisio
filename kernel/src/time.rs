@@ -127,9 +127,10 @@ pub fn now() -> u64 {
     scale(cpu::timestamp(), NANOSECONDS, clock().hz)
 }
 
-/// What the clock will say when [`now`] is that. `None` if it is too far away.
+/// What the clock will say when [`now`] is that. `None` if it never will: the largest number is
+/// centuries away.
 pub fn instant(nanoseconds: u64) -> Option<u64> {
-    first_reaching(nanoseconds, NANOSECONDS, clock().hz).filter(|_| nanoseconds < u64::MAX)
+    first_reaching(nanoseconds, NANOSECONDS, clock().hz)
 }
 
 /// Whether that time is past, if there is one.

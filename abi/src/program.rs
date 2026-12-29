@@ -74,7 +74,8 @@ pub const TIME: u64 = 14;
 
 // Some calls wait. The last thing that they get is a limit, which is an instant of [`TIME`] and not
 // a duration, so that a wait can be repeated without making it longer: [`NOW`] is not to wait at
-// all, and [`NEVER`] is no limit. [`INTERRUPT`] also ends them. In both cases, nothing has changed.
+// all, and [`NEVER`] is no limit. [`INTERRUPT`] also ends them. In both cases nothing has changed,
+// except for what [`CALL`] says.
 
 /// 0, or [`MANUAL`]. Gives an `Event`, which is not active.
 pub const CREATE_EVENT: u64 = 15;
@@ -98,7 +99,8 @@ pub const RECEIVE: u64 = 20;
 /// thread. If there is an error and the letter is empty, it was sent, and nobody knows whether it
 /// did anything. Otherwise the letter is as it was, and its handles still are of this program.
 pub const CALL: u64 = 21;
-/// Reply [WRITE], address of a [`Letter`]. Afterwards, there is no reply any more.
+/// Reply [WRITE], address of a [`Letter`]. Afterwards, there is no reply any more. If the call fails
+/// there still is, and the handles of the letter still are of this program.
 pub const REPLY: u64 = 22;
 
 /// [`ANY`] or [`ALL`], address of a list of [`Condition`], how many, limit. Gives the position of
