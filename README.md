@@ -2,8 +2,8 @@
 
 Sistema operativo de escritorio para x86_64, con kernel propio, escrito desde cero en Rust.
 
-**Estado:** fase 1, el kernel. En QEMU arranca, muestra su registro en pantalla y guarda en el USB el informe de un fallo.
-Todavía no ejecuta programas y no se ha probado en hardware real. Detalle en [docs/STATE.md](docs/STATE.md).
+**Estado:** fase 1, el kernel. En QEMU arranca, muestra su registro en pantalla, ejecuta un primer programa y guarda en el USB
+el informe de un fallo. No se ha probado en hardware real. Detalle en [docs/STATE.md](docs/STATE.md).
 
 ## Compilar y probar
 
@@ -19,10 +19,11 @@ cargo xtask run       # arranca una vez y muestra la salida
 
 | Carpeta | Contenido |
 |---|---|
-| `abi/` | Tipos compartidos: contrato de arranque |
+| `abi/` | Tipos compartidos: contratos de arranque y con los programas |
 | `boot/` | Cargador UEFI |
 | `kernel/` | Kernel. `core/`: lógica sin hardware. `heap/`: montón. `arch/x86_64/`: acceso a la CPU y sus puertos |
 | `libs/` | Bibliotecas propias: lector de ELF y tablas de páginas |
+| `user/` | Programas: el primero, el de las pruebas y la biblioteca que usan para hablar con el kernel |
 | `xtask/` | Compilación, imagen de disco y pruebas en QEMU |
 | `tools/hwinfo/` | Inventario de hardware de los portátiles |
 | `docs/` | [Especificación](docs/SPEC.md), [estado](docs/STATE.md), [hardware](docs/HARDWARE.md), [decisiones](docs/adr/README.md) |

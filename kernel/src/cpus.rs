@@ -4,13 +4,13 @@
 use alloc::vec::Vec;
 use core::hint::spin_loop;
 use core::ops::Range;
-use core::ptr::null_mut;
-use core::sync::atomic::{AtomicPtr, AtomicU8, AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
 
 use alisio_abi::boot::PAGE_SIZE;
 use alisio_arch::cpu;
 use alisio_arch::machine_check::{self, HardwareError};
 use alisio_kcore::cpu::Cpu;
+use alisio_kcore::protection::Protection;
 
 use crate::lock::Lock;
 use crate::once::Once;
@@ -34,10 +34,7 @@ pub enum State {
     Stopped,
 }
 
-#[repr(C)]
 pub struct PerCpu {
-    /// Its own address, and the first field, as `cpu::set_local` requires.
-    address: AtomicPtr<Self>,
     /// 0 for the CPU that starts the system. They have no gaps, unlike the numbers of the
     /// firmware, but some may be of CPUs that are not used.
     pub number: usize,
@@ -47,6 +44,11 @@ pub struct PerCpu {
     pub stacks: Stacks,
     /// What it is: in some computers not all of them are the same.
     pub processor: Once<Cpu>,
+    pub protection: Once<Protection>,
+    /// Address of its `Gateway`.
+    pub gateway: AtomicU64,
+    /// The memory of the last program that ran here.
+    pub last_space: AtomicU64,
     pub ticks: Ticks,
     /// Where the stack that it is using starts.
     pub stack_start: AtomicU64,
@@ -60,32 +62,28 @@ static CPUS: Once<Vec<&'static PerCpu>> = Once::new();
 impl PerCpu {
     pub fn new(number: usize, apic_id: u32, stacks: Stacks) -> Self {
         Self {
-            address: AtomicPtr::new(null_mut()),
             number,
             apic_id: AtomicU32::new(apic_id),
             state: AtomicU8::new(State::Absent as u8),
             stack_start: AtomicU64::new(stacks.main.start),
             stacks,
             processor: Once::new(),
+            protection: Once::new(),
+            gateway: AtomicU64::new(0),
+            last_space: AtomicU64::new(0),
             ticks: Ticks::new(),
             hardware_error: Lock::new(None),
         }
     }
 
-    /// Makes this the data of the CPU that calls it.
-    ///
-    /// # Safety
-    /// Only once in each CPU, and with different data in each one.
-    pub unsafe fn adopt(&'static self) {
-        let address = &raw const *self;
-        self.address.store(address.cast_mut(), Ordering::Relaxed);
-        // SAFETY: the data is there for good, and starts with its own address.
-        unsafe { cpu::set_local(address as u64) };
-    }
-
     /// Finds out what the CPU that calls it is. Only once.
     pub fn identify(&self) -> &Cpu {
-        self.processor.set(processor::identify())
+        let processor = self.processor.set(processor::identify());
+        let protection = Protection::of(processor);
+        #[cfg(feature = "qemu")]
+        let protection = crate::selftest::pretended_protection(protection, processor);
+        self.protection.set(protection);
+        processor
     }
 
     pub fn apic_id(&self) -> u32 {

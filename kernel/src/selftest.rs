@@ -19,8 +19,9 @@ use alisio_arch::port::{CpuPorts, PortIo};
 use alisio_arch::{cpu, machine_check};
 use alisio_kcore::acpi::{Processor, TIMER_HZ};
 use alisio_kcore::cmdline;
-use alisio_kcore::cpu::Feature;
+use alisio_kcore::cpu::{Cpu, Feature};
 use alisio_kcore::page_allocator::PageAllocator;
+use alisio_kcore::protection::{Protection, speculation};
 
 use crate::console::{CONSOLE, println};
 use crate::lock::Lock;
@@ -30,15 +31,39 @@ use crate::stack::Stacks;
 use crate::time::{self, AcpiClock};
 use crate::{cpus, interrupts};
 
+mod programs;
 mod threads;
 pub use threads::{INTERRUPTS, pretended_core_type};
 
 /// Name of the test, if there is one.
 static TEST: Once<Option<&'static str>> = Once::new();
+/// What to pretend about the flaws of the CPU, if anything.
+static PROTECTION: Once<Option<&'static str>> = Once::new();
 
 /// Some tests start before [`run`].
 pub fn prepare(line: &'static str) {
     TEST.set(cmdline::value(line, "test"));
+    PROTECTION.set(cmdline::value(line, "protection"));
+}
+
+/// Each computer that runs the tests only needs some of the protections. `protection=all` turns
+/// on those that work on this CPU, and `protection=none` turns all of them off.
+pub fn pretended_protection(mut protection: Protection, processor: &Cpu) -> Protection {
+    let Some(&Some(wanted)) = PROTECTION.get() else { return protection };
+    let all = match wanted {
+        "all" => true,
+        "none" => false,
+        _ => panic!("unknown protection {wanted:?}"),
+    };
+    // `VERW` exists even if it does not clear anything. Without KVM, QEMU ignores registers
+    // that it does not know, so this at least proves that nothing is lost on the way. It
+    // signs in this leaf.
+    let is_emulated = cpu::cpuid(0x4000_0000, 0)[1] == u32::from_le_bytes(*b"TCGT");
+    let has_ibrs = all && (is_emulated || processor.has(Feature::Ibrs));
+    (protection.hide_kernel, protection.clear_buffers, protection.barrier) = (all, all, has_ibrs);
+    protection.in_kernel = if has_ibrs { speculation::IBRS } else { 0 };
+    protection.in_programs = 0;
+    protection
 }
 
 fn is_running(test: &str) -> bool {
@@ -170,12 +195,16 @@ pub fn run(info: &BootInfo, acpi_clock: Option<AcpiClock>) {
 /// Whether [`run`] did not know the test.
 static NEEDS_THREADS: AtomicBool = AtomicBool::new(false);
 
-/// The rest of the tests, in the first thread.
-pub fn run_with_threads() {
+/// The rest of the tests, in the first thread. `program` is the file with the first program,
+/// which is a special one for some of them.
+pub fn run_with_threads(program: &'static [u8]) {
     if let Some(Some(test)) = TEST.get()
         && NEEDS_THREADS.load(Ordering::Relaxed)
     {
-        threads::run(test);
+        match test.strip_prefix("program-") {
+            Some(test) => programs::run(test, program),
+            None => threads::run(test),
+        }
     }
 }
 

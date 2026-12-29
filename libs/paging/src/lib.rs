@@ -3,6 +3,8 @@
 //! Formats from Intel SDM vol. 3A (253668-093), section 5.5 "4-Level Paging and 5-Level Paging".
 #![cfg_attr(not(test), no_std)]
 
+use core::ops::Range;
+
 use alisio_abi::boot::PAGE_SIZE;
 
 pub const LARGE_PAGE_SIZE: u64 = 2 * 1024 * 1024;
@@ -10,6 +12,7 @@ pub const HUGE_PAGE_SIZE: u64 = 1024 * 1024 * 1024;
 
 const PRESENT: u64 = 1 << 0;
 const WRITABLE: u64 = 1 << 1;
+const USER: u64 = 1 << 2;
 /// Position of the number that selects an entry of the page attribute table: bits 3 and 4,
 /// PWT and PCD (table 14-11).
 const CACHING_SHIFT: u32 = 3;
@@ -19,6 +22,8 @@ const ADDRESS: u64 = 0x000f_ffff_ffff_f000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Access {
+    /// Programs can use it too, not only the kernel.
+    pub user: bool,
     pub writable: bool,
     pub executable: bool,
     pub caching: Caching,
@@ -33,6 +38,17 @@ pub enum Caching {
     WriteCombining = 1,
     /// For the registers of devices: every access reaches them, once and in order.
     Uncached = 3,
+}
+
+/// Memory that is mapped with a single entry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Page {
+    /// Address of its first byte.
+    pub virt: u64,
+    pub phys: u64,
+    /// 4 KiB, 2 MiB or 1 GiB.
+    pub size: u64,
+    pub access: Access,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -110,9 +126,12 @@ impl<F: FrameSource> PageTables<F> {
         let last = size.trailing_zeros();
         let mut table = self.root;
         for shift in [39, 30, 21].into_iter().filter(|shift| *shift > last) {
-            table = self.next_table(table, virt >> shift)?;
+            table = self.next_table(table, virt >> shift, access.user)?;
         }
         let mut entry = phys | PRESENT | (access.caching as u64) << CACHING_SHIFT;
+        if access.user {
+            entry |= USER;
+        }
         if access.writable {
             entry |= WRITABLE;
         }
@@ -133,24 +152,110 @@ impl<F: FrameSource> PageTables<F> {
         Ok(())
     }
 
+    /// Creates the tables that some entries of the root point to, those that are missing.
+    pub fn reserve(&mut self, entries: Range<u64>) -> Result<(), MapError> {
+        entries.into_iter().try_for_each(|index| self.next_table(self.root, index, false).map(drop))
+    }
+
     /// Table that entry `index` points to, created if missing. Upper levels allow
-    /// everything; the last level carries the real permissions.
-    fn next_table(&mut self, table: u64, index: u64) -> Result<u64, MapError> {
+    /// everything, except that programs only get through those made for them; the last level
+    /// carries the real permissions.
+    fn next_table(&mut self, table: u64, index: u64, user: bool) -> Result<u64, MapError> {
         let slot = self.slot(table, index);
         // SAFETY: `slot` points into a table owned by `self`.
         let entry = unsafe { *slot };
         if entry & PRESENT == 0 {
             let frame = self.frames.zeroed_frame().ok_or(MapError::OutOfMemory)?;
             // SAFETY: as above.
-            unsafe { *slot = frame | PRESENT | WRITABLE };
+            unsafe { *slot = frame | PRESENT | WRITABLE | if user { USER } else { 0 } };
             return Ok(frame);
         }
-        if entry & LARGE != 0 { Err(MapError::Conflict) } else { Ok(entry & ADDRESS) }
+        let is_closed = user && entry & USER == 0;
+        if entry & LARGE != 0 || is_closed { Err(MapError::Conflict) } else { Ok(entry & ADDRESS) }
     }
 
     /// Entry `index` (modulo 512) of a table.
     fn slot(&self, table: u64, index: u64) -> *mut u64 {
         self.frames.pointer(table).wrapping_add((index & 511) as usize)
+    }
+}
+
+/// What an entry allows if those above it do too.
+const EVERYTHING: u64 = WRITABLE | USER;
+
+/// Describes a page of `size` bytes that contains `virt`. `allowed` is what its entry and all
+/// those above it allow together.
+fn page(virt: u64, entry: u64, allowed: u64, size: u64) -> Page {
+    let access = Access {
+        user: allowed & USER != 0,
+        writable: allowed & WRITABLE != 0,
+        executable: allowed & NO_EXECUTE == 0,
+        caching: match entry >> CACHING_SHIFT & 3 {
+            1 => Caching::WriteCombining,
+            // 2 is another kind of uncached, which nothing here uses.
+            2 | 3 => Caching::Uncached,
+            _ => Caching::Normal,
+        },
+    };
+    Page { virt: virt / size * size, phys: entry & (ADDRESS / size * size), size, access }
+}
+
+/// The page that contains an address, if it is mapped in the tables that hang from `root`.
+/// `pointer` is as in [`FrameSource`].
+///
+/// # Safety
+/// `root` must be the root of a tree of valid tables, and nobody may be freeing them.
+pub unsafe fn find(root: u64, pointer: fn(u64) -> *mut u64, virt: u64) -> Option<Page> {
+    let (mut table, mut above) = (root, EVERYTHING);
+    for shift in [39, 30, 21, 12] {
+        // SAFETY: promised by the caller, and a table has 512 entries.
+        let entry = unsafe { *pointer(table).add((virt >> shift & 511) as usize) };
+        let allowed = above & entry & EVERYTHING | (above | entry) & NO_EXECUTE;
+        match entry {
+            _ if entry & PRESENT == 0 => return None,
+            _ if shift == 12 || entry & LARGE != 0 => return Some(page(virt, entry, allowed, 1 << shift)),
+            _ => (table, above) = (entry & ADDRESS, allowed),
+        }
+    }
+    unreachable!("the last level only has pages")
+}
+
+/// Calls `found` with every page that can be reached from `root`, in the order of their
+/// addresses. `pointer` is as in [`FrameSource`].
+///
+/// # Safety
+/// `root` must be the root of a tree of valid tables that nobody is changing.
+pub unsafe fn for_each_page(root: u64, pointer: fn(u64) -> *mut u64, found: &mut impl FnMut(Page)) {
+    // SAFETY: promised by the caller.
+    unsafe { visit_pages(root, 39, 0, EVERYTHING, pointer, found) }
+}
+
+/// # Safety
+/// As [`for_each_page`], for a table whose entries are `1 << shift` bytes each, from `start`.
+unsafe fn visit_pages(
+    table: u64,
+    shift: u32,
+    start: u64,
+    above: u64,
+    pointer: fn(u64) -> *mut u64,
+    found: &mut impl FnMut(Page),
+) {
+    for index in 0..512 {
+        // SAFETY: a table has 512 entries, and one that is present and does not map a page
+        // points to a table of the next level.
+        unsafe {
+            let entry = *pointer(table).add(index as usize);
+            let allowed = above & entry & EVERYTHING | (above | entry) & NO_EXECUTE;
+            // The highest bit of the address is repeated in all those above it (5.5).
+            let virt = ((start | index << shift) << 16) as i64 >> 16;
+            match entry {
+                _ if entry & PRESENT == 0 => (),
+                _ if shift == 12 || entry & LARGE != 0 => {
+                    found(page(virt as u64, entry, allowed, 1 << shift))
+                }
+                _ => visit_pages(entry & ADDRESS, shift - 9, virt as u64, allowed, pointer, found),
+            }
+        }
     }
 }
 
@@ -215,7 +320,7 @@ mod tests {
     /// Independent page walk: `(physical address, access, page size)`.
     fn walk<F: FrameSource>(tables: &PageTables<F>, virt: u64) -> Option<(u64, Access, u64)> {
         let mut table = tables.root();
-        let mut access = Access { writable: true, executable: true, caching: Caching::Normal };
+        let mut access = Access { user: true, writable: true, executable: true, caching: Caching::Normal };
         for shift in [39, 30, 21, 12] {
             let index = (virt >> shift) & 511;
             // SAFETY: tables come from `Heap` and are never freed.
@@ -224,6 +329,7 @@ mod tests {
                 return None;
             }
             access.writable &= entry & 2 != 0;
+            access.user &= entry & 4 != 0;
             access.executable &= entry >> 63 == 0;
             let next = entry & 0x000f_ffff_ffff_f000;
             if shift == 12 || entry & 0x80 != 0 {
@@ -241,8 +347,8 @@ mod tests {
         unreachable!()
     }
 
-    const RW: Access = Access { writable: true, executable: false, caching: Caching::Normal };
-    const RX: Access = Access { writable: false, executable: true, caching: Caching::Normal };
+    const RW: Access = Access { user: false, writable: true, executable: false, caching: Caching::Normal };
+    const RX: Access = Access { user: false, writable: false, executable: true, caching: Caching::Normal };
     const HIGH: u64 = 0xffff_ffff_8000_0000;
 
     #[test]
@@ -347,6 +453,87 @@ mod tests {
         found.sort();
         found.dedup();
         assert_eq!(found.len(), 6);
+    }
+
+    #[test]
+    fn programs_only_reach_what_is_for_them() {
+        let mut t = tables(64);
+        let program = Access { user: true, ..RX };
+        t.map(0x40_0000, 0x10_0000, 0x1000, program).unwrap();
+        t.map(HIGH, 0x20_0000, 0x1000, RX).unwrap();
+        assert_eq!(walk(&t, 0x40_0000), Some((0x10_0000, program, 4096)));
+        assert_eq!(walk(&t, HIGH), Some((0x20_0000, RX, 4096)));
+        // The tables on the way to the kernel's pages do not let them through either.
+        assert_eq!(t.map(HIGH + 0x1000, 0x30_0000, 0x1000, program), Err(MapError::Conflict));
+        // Their neighbours are still the kernel's.
+        t.map(0x40_1000, 0x30_0000, 0x1000, RW).unwrap();
+        assert_eq!(walk(&t, 0x40_1000), Some((0x30_0000, RW, 4096)));
+    }
+
+    #[test]
+    fn a_page_can_be_looked_up() {
+        let mut t = PageTables::new(Heap(64), true).unwrap();
+        let program = Access { user: true, ..RW };
+        t.map(0x40_0000, 0x10_0000, 0x2000, program).unwrap();
+        t.map(HIGH, 0, LARGE_PAGE_SIZE, RX).unwrap();
+        t.map(
+            HIGH - HUGE_PAGE_SIZE,
+            HUGE_PAGE_SIZE,
+            HUGE_PAGE_SIZE,
+            Access { caching: Caching::Uncached, ..RW },
+        )
+        .unwrap();
+        let addresses =
+            [0, 0x40_0000, 0x40_1fff, 0x40_2000, HIGH + 0x12345, HIGH + LARGE_PAGE_SIZE, HIGH - 1, u64::MAX];
+        for address in addresses {
+            // SAFETY: just built, and only used here.
+            let found = unsafe { find(t.root(), pointer, address) };
+            let expected = walk(&t, address);
+            assert_eq!(
+                found.map(|p| (p.phys + (address - p.virt), p.access, p.size)),
+                expected,
+                "{address:#x}"
+            );
+            assert!(found.is_none_or(|p| p.virt.is_multiple_of(p.size)));
+        }
+    }
+
+    #[test]
+    fn every_page_is_listed_with_its_address() {
+        let mut t = PageTables::new(Heap(64), true).unwrap();
+        let program = Access { user: true, ..RX };
+        t.map(0x7fff_ffff_e000, 0x5000, 0x1000, program).unwrap();
+        t.map(0xffff_8000_0000_0000, 0, HUGE_PAGE_SIZE, RW).unwrap();
+        t.map(HIGH, LARGE_PAGE_SIZE, LARGE_PAGE_SIZE + 0x1000, RX).unwrap();
+        let mut found = Vec::new();
+        // SAFETY: just built, and only used here.
+        unsafe { for_each_page(t.root(), pointer, &mut |page| found.push(page)) };
+        let page = |virt, phys, size, access| Page { virt, phys, size, access };
+        let expected = [
+            page(0x7fff_ffff_e000, 0x5000, 0x1000, program),
+            page(0xffff_8000_0000_0000, 0, HUGE_PAGE_SIZE, RW),
+            page(HIGH, LARGE_PAGE_SIZE, LARGE_PAGE_SIZE, RX),
+            page(HIGH + LARGE_PAGE_SIZE, 2 * LARGE_PAGE_SIZE, 0x1000, RX),
+        ];
+        assert_eq!(found, expected);
+    }
+
+    /// So that several roots can share them without being told of each new one.
+    #[test]
+    fn the_upper_tables_can_be_there_from_the_beginning() {
+        let mut t = PageTables::new(Heap(300), false).unwrap();
+        t.map(HIGH, 0, 0x1000, RX).unwrap();
+        t.reserve(256..512).unwrap();
+        assert_eq!(walk(&t, HIGH), Some((0, RX, 4096)));
+        // SAFETY: tables come from `Heap` and are never freed.
+        let root = unsafe { std::slice::from_raw_parts(pointer(t.root()), 512) }.to_vec();
+        t.map(0xffff_8000_0000_0000, 0, 0x1000, RW).unwrap();
+        // SAFETY: as above.
+        assert_eq!(root, unsafe { std::slice::from_raw_parts(pointer(t.root()), 512) });
+        assert!(
+            root[..256].iter().all(|entry| *entry == 0) && root[256..].iter().all(|entry| *entry & 1 == 1)
+        );
+        assert_eq!(tables(1).reserve(0..1), Err(MapError::OutOfMemory));
     }
 
     #[test]

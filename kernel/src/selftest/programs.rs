@@ -1,0 +1,371 @@
+//! Tests of what programs can do, and above all of what they cannot. The program is
+//! `user/src/bin/probe.rs`, but some tests write their own code over it.
+
+use alloc::vec::Vec;
+use core::arch::asm;
+use core::hint::black_box;
+use core::sync::atomic::{AtomicU64, Ordering};
+
+use alisio_abi::boot::{DIRECT_MAP_BASE, KERNEL_BASE, PAGE_SIZE};
+use alisio_abi::probe::{CALLS, HELLO, REGISTERS, STACKS, WAIT};
+use alisio_abi::program::{ADDRESSES, EXIT, STACK_END, STACK_SIZE};
+use alisio_arch::cpu;
+use alisio_kcore::cpu::Feature;
+use alisio_kcore::exception::Exception;
+use alisio_kcore::scheduler::Importance::Normal;
+use alisio_paging::{Page, find, for_each_page};
+
+use crate::console::println;
+use crate::memory::{self, PAGES, direct_map};
+use crate::program::{Ending, LoadError, Program};
+use crate::space::{self, Space};
+use crate::threads::{self, Handle};
+use crate::{cpus, crash, time};
+
+pub fn run(test: &str, file: &'static [u8]) {
+    let test = match test {
+        "calls" => calls,
+        "registers" => registers,
+        "faults" => faults,
+        "reach" => reach,
+        "memory" => memory,
+        "smap" => |file| touch(file, false),
+        "smep" => |file| touch(file, true),
+        "interrupted" => wait_for_the_hardware,
+        _ => panic!("unknown self-test of programs {test:?}"),
+    };
+    test(file);
+}
+
+/// What comes from the hardware finds the CPU in the program, because the kernel does not run
+/// again: there are no other threads, nor other CPUs, and its timer is off.
+fn wait_for_the_hardware(file: &'static [u8]) {
+    let program = load(file, WAIT, 0);
+    threads::sleep(1000); // so that the timer has just been set
+    time::set_alarm(None);
+    expect_success(program.run());
+}
+
+fn load(file: &[u8], what: u64, detail: u64) -> Program {
+    let mut program = Program::load("probe", file, what).expect("there is memory, and the file is right");
+    program.registers.rsi = detail;
+    program
+}
+
+fn expect_success(ending: Ending) {
+    assert!(matches!(ending, Ending::Exit(0)), "the program {ending}");
+}
+
+fn free_pages() -> u64 {
+    PAGES.lock().as_ref().unwrap().free_pages()
+}
+
+/// Runs several programs at once in each CPU.
+fn at_once(file: &'static [u8], per_cpu: u64, what: u64) {
+    let count = cpus::working().count() as u64 * per_cpu;
+    let start = |detail| {
+        let job = move || expect_success(load(file, what, detail).run());
+        threads::spawn(Normal, job).expect("there is memory")
+    };
+    let threads: Vec<_> = (1..=count).map(start).collect();
+    threads.into_iter().for_each(Handle::join);
+}
+
+fn calls(file: &'static [u8]) {
+    expect_success(load(file, CALLS, 0).run());
+    println!("self-test: every wrong call got its answer");
+}
+
+fn registers(file: &'static [u8]) {
+    at_once(file, 3, REGISTERS);
+    println!("self-test: no program noticed the others nor the kernel");
+    at_once(file, 2, STACKS);
+    println!("self-test: the kernel never uses the stack of a program");
+}
+
+/// Runs machine code instead of the program, with a number in RSI. If it reaches the end, the
+/// program ends with [`SURVIVED`].
+fn run_code(file: &[u8], code: &[u8], detail: u64) -> Ending {
+    const END: [u8; 12] = [0xbf, SURVIVED as u8, 0, 0, 0, 0xb8, EXIT as u8, 0, 0, 0, 0x0f, 0x05]; // mov edi; mov eax; syscall
+    let mut program = load(file, HELLO, detail);
+    let start = program.registers.rip;
+    program.space.fill(start, code).expect("the program has code there");
+    program.space.fill(start + code.len() as u64, &END).expect("it is larger than this");
+    program.run()
+}
+
+const SURVIVED: u64 = 77;
+
+const READ: &[u8] = &[0x8a, 0x06]; // mov al, [rsi]
+const WRITE: &[u8] = &[0x88, 0x06]; // mov [rsi], al
+const JUMP: &[u8] = &[0xff, 0xe6]; // jmp rsi
+
+const INVALID: u64 = 6;
+const PROTECTION: u64 = 13;
+const PAGE_FAULT: u64 = 14;
+
+/// What a program cannot do: name, code, vector and error code.
+const FORBIDDEN: &[(&str, &[u8], u64, u64)] = &[
+    ("hlt", &[0xf4], PROTECTION, 0),
+    ("cli", &[0xfa], PROTECTION, 0),
+    ("sti", &[0xfb], PROTECTION, 0),
+    ("in al, dx", &[0xec], PROTECTION, 0),
+    ("out dx, al", &[0xee], PROTECTION, 0),
+    ("mov rax, cr0", &[0x0f, 0x20, 0xc0], PROTECTION, 0),
+    ("mov rax, cr3", &[0x0f, 0x20, 0xd8], PROTECTION, 0),
+    ("mov cr3, rax", &[0x0f, 0x22, 0xd8], PROTECTION, 0),
+    ("mov cr4, rax", &[0x0f, 0x22, 0xe0], PROTECTION, 0),
+    ("mov dr0, rax", &[0x0f, 0x23, 0xc0], PROTECTION, 0),
+    ("rdmsr", &[0x0f, 0x32], PROTECTION, 0),
+    ("wrmsr", &[0x0f, 0x30], PROTECTION, 0),
+    ("rdpmc", &[0x0f, 0x33], PROTECTION, 0),
+    ("xsetbv", &[0x0f, 0x01, 0xd1], PROTECTION, 0),
+    ("swapgs", &[0x0f, 0x01, 0xf8], PROTECTION, 0),
+    ("lgdt [rsp]", &[0x0f, 0x01, 0x14, 0x24], PROTECTION, 0),
+    ("lidt [rsp]", &[0x0f, 0x01, 0x1c, 0x24], PROTECTION, 0),
+    ("lldt ax", &[0x0f, 0x00, 0xd0], PROTECTION, 0),
+    ("ltr ax", &[0x0f, 0x00, 0xd8], PROTECTION, 0),
+    ("invlpg [rsp]", &[0x0f, 0x01, 0x3c, 0x24], PROTECTION, 0),
+    ("wbinvd", &[0x0f, 0x09], PROTECTION, 0),
+    ("clts", &[0x0f, 0x06], PROTECTION, 0),
+    ("sysretq", &[0x48, 0x0f, 0x07], PROTECTION, 0),
+    // The error code has the number of the interrupt, and which table it is in (7.13).
+    ("int 2", &[0xcd, 2], PROTECTION, 2 << 3 | 2),
+    ("int 8", &[0xcd, 8], PROTECTION, 8 << 3 | 2),
+    ("int 0x80", &[0xcd, 0x80], PROTECTION, 0x80 << 3 | 2),
+    ("int 0xf0", &[0xcd, 0xf0], PROTECTION, 0xf0 << 3 | 2),
+    ("int3", &[0xcc], PROTECTION, 3 << 3 | 2),
+    ("ud2", &[0x0f, 0x0b], INVALID, 0),
+    ("xor ecx, ecx; div ecx", &[0x31, 0xc9, 0xf7, 0xf1], 0, 0),
+    // One instruction at a time.
+    (
+        "pushfq; or dword ptr [rsp], 0x100; popfq; nop",
+        &[0x9c, 0x81, 0x0c, 0x24, 0, 1, 0, 0, 0x9d, 0x90],
+        1,
+        0,
+    ),
+    // The kernel must not notice it either.
+    (
+        "pushfq; or dword ptr [rsp], 0x100; popfq; syscall",
+        &[0x9c, 0x81, 0x0c, 0x24, 0, 1, 0, 0, 0x9d, 0x0f, 0x05],
+        1,
+        0,
+    ),
+    // There is no local table.
+    ("mov eax, 0x0f; mov ds, eax", &[0xb8, 0x0f, 0, 0, 0, 0x8e, 0xd8], PROTECTION, 0x0c),
+    ("xor eax, eax; mov ss, eax", &[0x31, 0xc0, 0x8e, 0xd0], PROTECTION, 0),
+    (
+        "fninit; push 0x37b; fldcw [rsp]; fld1; fldz; fdivp; fwait",
+        &[0xdb, 0xe3, 0x68, 0x7b, 3, 0, 0, 0xd9, 0x2c, 0x24, 0xd9, 0xe8, 0xd9, 0xee, 0xde, 0xf9, 0x9b],
+        16,
+        0,
+    ),
+];
+
+/// The same, when the vector depends on the CPU: the right one, and the other.
+const DOUBTFUL: &[(&str, &[u8], [u64; 2])] = &[
+    ("sysenter", &[0x0f, 0x34], [PROTECTION, INVALID]), // AMD does not have it
+    // QEMU does not know the first, and reads the stack for the others as if it were the
+    // kernel, which SMAP forbids. They go to the segment for code of 32 bits, which is empty,
+    // and to that of the kernel.
+    ("icebp", &[0xf1], [1, INVALID]),
+    ("push 0x1b; push 0; retfq", &[0x6a, 0x1b, 0x6a, 0, 0x48, 0xcb], [PROTECTION, PAGE_FAULT]),
+    ("push 8; push 0; retfq", &[0x6a, 8, 0x6a, 0, 0x48, 0xcb], [PROTECTION, PAGE_FAULT]),
+];
+
+fn faults(file: &'static [u8]) {
+    let before = free_pages();
+    let run = |code, detail| run_code(file, code, detail);
+    let fails = |name: &str, code, detail| match run(code, detail) {
+        Ending::Fault { cause, .. } => cause,
+        Ending::Exit(code) => panic!("{name} ended with code {code}"),
+    };
+    assert!(matches!(run(&[], 0), Ending::Exit(SURVIVED)));
+    for &(name, code, vector, error_code) in FORBIDDEN {
+        let cause = fails(name, code, 0);
+        assert_eq!((cause.vector, cause.error_code), (vector, error_code), "{name}: {cause}");
+    }
+    for &(name, code, expected) in DOUBTFUL {
+        let cause = fails(name, code, 0);
+        assert!(expected.contains(&cause.vector), "{name}: {cause}");
+    }
+    let sgdt = run(&[0x48, 0x83, 0xec, 0x10, 0x0f, 0x01, 0x04, 0x24], 0); // sub rsp, 16; sgdt [rsp]
+    let hides_tables = cpus::current().processor.get().unwrap().has(Feature::Umip);
+    let is_right = match &sgdt {
+        Ending::Fault { cause, .. } => hides_tables && cause.vector == PROTECTION,
+        Ending::Exit(code) => !hides_tables && *code == SURVIVED,
+    };
+    assert!(is_right, "sgdt {sgdt}");
+
+    // The bits of the error code are: 1 for something that is there, 2 to write, 4 because it
+    // is a program and 16 to run code (5.7).
+    let page_fault = |name, code, address, error_code| {
+        let cause = fails(name, code, address);
+        let Exception { vector, error_code: actual, fault_address, .. } = cause;
+        let expected = (PAGE_FAULT, error_code, address);
+        assert_eq!((vector, actual, fault_address), expected, "{name} at {address:#x}: {cause}");
+    };
+    for address in [0, 0xfff, ADDRESSES.start, STACK_END - STACK_SIZE - 1, STACK_END] {
+        page_fault("reading", READ, address, 4);
+        page_fault("writing", WRITE, address, 4 | 2);
+        page_fault("jumping", JUMP, address, 4 | 16);
+    }
+    let code = load(file, HELLO, 0).registers.rip;
+    page_fault("writing code", WRITE, code, 4 | 2 | 1);
+    page_fault("running the stack", JUMP, STACK_END - 16, 4 | 16 | 1);
+    page_fault("overflow", &[0x50, 0xeb, 0xfd], STACK_END - STACK_SIZE - 8, 4 | 2); // push rax; jmp
+    for address in [1 << 47, 0x1234_5678_9abc_def0, 1 << 63] {
+        for code in [READ, WRITE, JUMP] {
+            // For QEMU, these addresses only are empty.
+            let cause = fails("nowhere", code, address);
+            assert!([PROTECTION, PAGE_FAULT].contains(&cause.vector), "{address:#x}: {cause}");
+        }
+    }
+
+    for (rip, vector) in [(1 << 47, PROTECTION), (1 << 63, PROTECTION), (KERNEL_BASE, PAGE_FAULT)] {
+        let mut program = load(file, HELLO, 0);
+        program.registers.rip = rip;
+        let ending = program.run();
+        assert!(matches!(&ending, Ending::Fault { cause, .. } if cause.vector == vector), "{ending}");
+    }
+
+    let kernel = [faults as *const () as u64, direct_map(0) as u64, (&raw const before) as u64];
+    for address in space::necessary_pages().chain(kernel) {
+        let is_there = !space::is_kernel_hidden() || space::necessary_pages().any(|p| p == address);
+        let is_there = u64::from(is_there);
+        page_fault("reading", READ, address, 4 | is_there);
+        page_fault("writing", WRITE, address, 4 | 2 | is_there);
+        page_fault("jumping", JUMP, address, 4 | 16 | is_there);
+    }
+    assert_eq!(free_pages(), before);
+    println!("self-test: every fault ended the program, and nothing else");
+}
+
+/// The mistake that would let a program choose what the kernel does.
+fn touch(file: &[u8], run_it: bool) {
+    let mut program = load(file, HELLO, 0);
+    let code = program.registers.rip;
+    program.space.fill(code, &[0xc3]).expect("the program has code there"); // ret
+    cpu::disable_interrupts();
+    // SAFETY: the space has all of the kernel, unless it is hidden. Not safe by design, what
+    // follows must fault.
+    unsafe {
+        cpu::use_page_tables(program.space.root());
+        match run_it {
+            true => asm!("call {}", in(reg) code, clobber_abi("sysv64")),
+            false => asm!("mov al, [{}]", in(reg) code, out("al") _),
+        }
+    }
+    panic!("the kernel used the memory of a program");
+}
+
+/// Everything that a program could reach, even if the CPU did not check who it is for.
+fn reach(file: &'static [u8]) {
+    let program = load(file, HELLO, 0);
+    let mut own = 0;
+    let mut kernel = Vec::new();
+    let mut visit = |page: Page| match page.virt < 1 << 47 {
+        true => {
+            assert!(ADDRESSES.contains(&page.virt) && page.access.user, "{page:x?}");
+            assert!(!(page.access.writable && page.access.executable), "{page:x?}");
+            own += page.size / PAGE_SIZE;
+        }
+        false => {
+            assert!(!page.access.user, "{page:x?}");
+            kernel.push(page);
+        }
+    };
+    // SAFETY: nobody else has these tables, and nobody is changing those of the kernel.
+    unsafe { for_each_page(program.space.root(), direct_map, &mut visit) };
+    // SAFETY: as above.
+    let in_kernel = |virt| unsafe { find(memory::kernel_root(), direct_map, virt) };
+    if space::is_kernel_hidden() {
+        let mut expected: Vec<_> = space::necessary_pages().collect();
+        expected.sort_unstable();
+        assert!(kernel.iter().map(|page| page.virt).eq(expected.iter().copied()), "{kernel:x?}");
+        for page in &kernel {
+            let original = in_kernel(page.virt).unwrap();
+            let phys = original.phys + (page.virt - original.virt);
+            assert_eq!((page.size, page.phys, page.access), (PAGE_SIZE, phys, original.access));
+        }
+        // The descriptors, and one for each CPU.
+        let others = 1 + cpus::working().count();
+        assert!(kernel.contains_address(crash::interrupt_descriptors()));
+        assert_eq!(memory::entry_points().count() as u64 / PAGE_SIZE, (kernel.len() - others) as u64);
+    } else {
+        assert!(kernel.iter().all(|page| in_kernel(page.virt) == Some(*page)));
+        assert!(kernel.contains_address(DIRECT_MAP_BASE));
+    }
+    println!("self-test: a program with {own} pages, and {} of the kernel", kernel.len());
+}
+
+trait Pages {
+    fn contains_address(&self, address: u64) -> bool;
+}
+
+impl Pages for Vec<Page> {
+    fn contains_address(&self, address: u64) -> bool {
+        self.iter().any(|page| (page.virt..page.virt + page.size).contains(&address))
+    }
+}
+
+/// Programs give back all their memory, and it is not the end if there is not enough.
+fn memory(file: &'static [u8]) {
+    let before = free_pages();
+    static SUM: AtomicU64 = AtomicU64::new(0);
+    let start = |detail| {
+        let job = move || match load(file, HELLO, detail).run() {
+            Ending::Exit(code) => _ = SUM.fetch_add(code, Ordering::Relaxed),
+            ending => panic!("the program {ending}"),
+        };
+        threads::spawn(Normal, job).expect("there is memory")
+    };
+    let threads: Vec<_> = (1..=100).map(start).collect();
+    threads.into_iter().for_each(Handle::join);
+    assert_eq!(SUM.load(Ordering::Relaxed), 5050);
+    // The kernel keeps the stacks of the threads, of 8 pages, and a few blocks of the heap.
+    assert!(before - free_pages() < 100 * 8 + 64, "{before} pages before, {} after", free_pages());
+
+    // All the pages, each one with the address of the next.
+    let before = free_pages();
+    let mut taken = 0;
+    while let Some(page) = PAGES.lock().as_mut().unwrap().allocate(0) {
+        // SAFETY: it is RAM, in the direct map, and it has just been given to us.
+        unsafe { direct_map(page).write(taken) };
+        taken = page;
+    }
+    let mut give_one_back = || {
+        // SAFETY: as above. Nobody else has written there.
+        let next = unsafe { direct_map(taken).read() };
+        PAGES.lock().as_mut().unwrap().free(taken, 0).unwrap();
+        taken = next;
+        taken != 0
+    };
+    let mut left = 0;
+    let program = loop {
+        assert_eq!(free_pages(), left);
+        match Program::load("probe", file, HELLO) {
+            Ok(program) => break program,
+            Err(LoadError::OutOfMemory) => (),
+            Err(e) => panic!("{e}"),
+        }
+        give_one_back();
+        left += 1;
+    };
+    assert_eq!(free_pages(), 0, "it needed all of them");
+    expect_success(program.run());
+    assert_eq!(free_pages(), left);
+    while give_one_back() {}
+    assert_eq!(free_pages(), before);
+
+    // The memory of others is never seen: what is given is empty.
+    let mut space = Space::new().unwrap();
+    let range = ADDRESSES.start..ADDRESSES.start + 64 * PAGE_SIZE;
+    space.add(range.clone(), true, false).unwrap();
+    let mut contents = black_box([1u8; 1000]);
+    for address in range.step_by(contents.len()).take(262) {
+        space.read(address, &mut contents).unwrap();
+        assert!(contents.iter().all(|byte| *byte == 0));
+    }
+    println!("self-test: a program needs {left} pages, and gives them all back");
+}

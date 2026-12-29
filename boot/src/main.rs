@@ -15,23 +15,25 @@ use core::convert::Infallible;
 use core::fmt::{self, Write};
 
 use alisio_abi::boot::{
-    BootInfo, DIRECT_MAP_BASE, FRAMEBUFFER_BASE, Framebuffer, MemoryRegion, PAGE_SIZE, PhysSlice, ram_ranges,
+    BootInfo, DIRECT_MAP_BASE, FRAMEBUFFER_BASE, Framebuffer, KERNEL_BASE, MemoryRegion, PAGE_SIZE,
+    PhysSlice, ram_ranges,
 };
-use alisio_boot::image::{self, ImageError, Span};
 use alisio_boot::memory_map::{kind_after_boot, normalize, overlaps_ram};
+use alisio_elf::image::{self, ImageError, Span};
 use alisio_elf::{Elf, ElfError};
 use alisio_paging::{Access, Caching, FrameSource, MapError, PageTables};
 
-use firmware::{Firmware, MemoryMap, Pages};
+use firmware::{Contents, Firmware, MemoryMap, Pages};
 use uefi::{Handle, Status, SystemTable};
 
 const KERNEL_PATH: &str = "\\ALISIO\\KERNEL.ELF";
 const CMDLINE_PATH: &str = "\\ALISIO\\CMDLINE.TXT";
+const PROGRAM_PATH: &str = "\\ALISIO\\INIT.ELF";
 
 enum LoadError {
     Firmware(&'static str, Status),
     Unsupported(&'static str),
-    KernelMissing,
+    Missing(&'static str),
     KernelCorrupt(ElfError),
     KernelRefused(ImageError),
     Mapping(MapError),
@@ -42,7 +44,7 @@ impl fmt::Display for LoadError {
         match self {
             Self::Firmware(what, status) => write!(f, "cannot {what}: {status}"),
             Self::Unsupported(why) => write!(f, "this computer is not supported: {why}"),
-            Self::KernelMissing => write!(f, "{KERNEL_PATH} is missing"),
+            Self::Missing(path) => write!(f, "{path} is missing"),
             Self::KernelCorrupt(e) => write!(f, "{KERNEL_PATH} is not a valid kernel: {e:?}"),
             Self::KernelRefused(e) => write!(f, "{KERNEL_PATH} is not safe to load: {e:?}"),
             Self::Mapping(e) => write!(f, "cannot build page tables: {e:?}"),
@@ -81,20 +83,22 @@ fn load(mut firmware: Firmware) -> Result<Infallible, LoadError> {
     let crash_log = firmware.usb_drive().and_then(|drive| crash_report::recover(firmware, drive));
     cpu::check().map_err(LoadError::Unsupported)?;
 
-    let file =
-        firmware.read_file(KERNEL_PATH).map_err(doing("read the kernel"))?.ok_or(LoadError::KernelMissing)?;
+    let read = |path, what| {
+        let file = firmware.read_file(path).map_err(doing(what))?;
+        file.ok_or(LoadError::Missing(path))
+    };
+    let file = read(KERNEL_PATH, "read the kernel")?;
     let elf = Elf::parse(file.bytes()).map_err(LoadError::KernelCorrupt)?;
-    let span = image::check(&elf).map_err(LoadError::KernelRefused)?;
+    let span = image::check(&elf, KERNEL_BASE..u64::MAX).map_err(LoadError::KernelRefused)?;
     let mut tables = PageTables::new(FirmwareFrames(firmware), false)?;
     let kernel = place_kernel(firmware, &elf, span, &mut tables)?;
     let entry = elf.entry();
     firmware.free(file);
 
+    // The kernel checks it, because it is the one that runs it.
+    let first_program = place_of(&read(PROGRAM_PATH, "read the first program")?);
     let cmdline = firmware.read_file(CMDLINE_PATH).map_err(doing("read the command line"))?;
-    let cmdline = cmdline.as_ref().map_or(PhysSlice::EMPTY, |c| {
-        let bytes = c.bytes();
-        PhysSlice { addr: bytes.as_ptr() as u64, len: bytes.len() as u64 }
-    });
+    let cmdline = cmdline.as_ref().map_or(PhysSlice::EMPTY, place_of);
 
     // Allocated before the final memory map is taken, so that they appear in it.
     let raw_size = firmware.memory_map_size().map_err(doing("size the memory map"))?;
@@ -107,7 +111,7 @@ fn load(mut firmware: Firmware) -> Result<Infallible, LoadError> {
 
     let map = firmware.memory_map(raw_map).map_err(doing("read the memory map"))?;
     let known = convert(&map, raw_map, regions);
-    let data = Access { writable: true, executable: false, caching: Caching::Normal };
+    let data = Access { user: false, writable: true, executable: false, caching: Caching::Normal };
     for (start, end) in ram_ranges(known) {
         tables.map(DIRECT_MAP_BASE + start, start, end - start, data)?;
     }
@@ -130,7 +134,7 @@ fn load(mut firmware: Firmware) -> Result<Infallible, LoadError> {
     };
     // `enter_kernel` keeps running for a few instructions after switching tables.
     let switch_page = cpu::enter_kernel as *const () as u64 / PAGE_SIZE * PAGE_SIZE;
-    let code = Access { writable: false, executable: true, caching: Caching::Normal };
+    let code = Access { user: false, writable: false, executable: true, caching: Caching::Normal };
     tables.map(switch_page, switch_page, 2 * PAGE_SIZE, code)?;
 
     let acpi_root = firmware.acpi_root();
@@ -158,6 +162,7 @@ fn load(mut firmware: Firmware) -> Result<Infallible, LoadError> {
         crash_log: crash_log
             .map_or(PhysSlice::EMPTY, |log| PhysSlice { addr: log.address, len: log.size() as u64 }),
         acpi_root,
+        first_program,
         ..BootInfo::EMPTY
     };
     // SAFETY: `info` is our own page, large and aligned enough. The tables map the kernel,
@@ -168,6 +173,12 @@ fn load(mut firmware: Firmware) -> Result<Infallible, LoadError> {
         cpu::enable_write_combining();
         cpu::enter_kernel(tables.root(), DIRECT_MAP_BASE + info.address, entry)
     }
+}
+
+/// Where the kernel finds a file. It stays there: contents are only freed on request.
+fn place_of(file: &Contents) -> PhysSlice {
+    let bytes = file.bytes();
+    PhysSlice { addr: bytes.as_ptr() as u64, len: bytes.len() as u64 }
 }
 
 /// Copies the kernel into fresh memory and maps each segment with its own permissions.
@@ -189,8 +200,12 @@ fn place_kernel(
             let target = memory.as_ptr::<u8>().add(offset as usize);
             core::ptr::copy_nonoverlapping(segment.data.as_ptr(), target, segment.data.len());
         }
-        let access =
-            Access { writable: segment.writable, executable: segment.executable, caching: Caching::Normal };
+        let access = Access {
+            user: false,
+            writable: segment.writable,
+            executable: segment.executable,
+            caching: Caching::Normal,
+        };
         let mapped = segment.mem_size.next_multiple_of(PAGE_SIZE);
         tables.map(segment.vaddr, memory.address + offset, mapped, access)?;
     }

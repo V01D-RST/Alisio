@@ -153,6 +153,11 @@ pub fn local_apic() -> Option<&'static LocalApic> {
     LOCAL_APIC.get()
 }
 
+/// The rest of the vectors are exceptions (Intel SDM vol. 3A, 7.2).
+pub fn is_interrupt(vector: u64) -> bool {
+    (32..256).contains(&vector)
+}
+
 /// Runs for every interrupt, with the rest of them off.
 pub fn handle(vector: u8) {
     let apic = LOCAL_APIC.get().filter(|apic| apic.is_serving(vector));

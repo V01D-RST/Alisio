@@ -10,6 +10,7 @@ workspace = true
 [dependencies]
 alisio-abi.workspace = true
 alisio-arch.workspace = true
+alisio-elf.workspace = true
 alisio-heap.workspace = true
 alisio-kcore.workspace = true
 alisio-paging.workspace = true

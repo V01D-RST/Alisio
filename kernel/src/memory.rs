@@ -3,6 +3,7 @@
 
 use core::ops::Range;
 use core::ptr::NonNull;
+use core::sync::atomic::{AtomicU64, Ordering};
 
 use alisio_abi::boot::{BootInfo, DIRECT_MAP_BASE, FRAMEBUFFER_BASE, MemoryRegion, PAGE_SIZE, ram_ranges};
 use alisio_arch::cpu;
@@ -16,7 +17,7 @@ use crate::console::println;
 use crate::lock::Lock;
 use crate::stack::Stacks;
 
-const DATA: Access = Access { writable: true, executable: false, caching: Caching::Normal };
+const DATA: Access = Access { user: false, writable: true, executable: false, caching: Caching::Normal };
 const CONSTANTS: Access = Access { writable: false, ..DATA };
 const CODE: Access = Access { executable: true, ..CONSTANTS };
 const SCREEN: Access = Access { caching: Caching::WriteCombining, ..DATA };
@@ -24,6 +25,13 @@ const REGISTERS: Access = Access { caching: Caching::Uncached, ..DATA };
 
 /// All the memory that is free. `None` until [`take_over`].
 pub static PAGES: Lock<Option<PageAllocator<'static>>> = Lock::new(None);
+
+/// Physical address of the kernel's own page tables. Programs have others.
+static ROOT: AtomicU64 = AtomicU64::new(0);
+
+pub fn kernel_root() -> u64 {
+    ROOT.load(Ordering::Relaxed)
+}
 
 /// # Safety
 /// Only once, on the boot stack. `info` and `regions` must be what the loader left, already
@@ -39,6 +47,7 @@ pub unsafe fn take_over(info: &BootInfo, regions: &[MemoryRegion], processor: &C
     // SAFETY: `build_tables` has mapped the kernel, its stacks, RAM and the screen where they
     // already were. The loader left global pages disabled.
     unsafe { cpu::use_page_tables(root) };
+    ROOT.store(root, Ordering::Relaxed);
     let mut freed = 0;
     let mut free = |table| {
         if table >= LOWEST {
@@ -54,15 +63,36 @@ pub unsafe fn take_over(info: &BootInfo, regions: &[MemoryRegion], processor: &C
     *PAGES.lock() = Some(pages);
 }
 
-/// Runs `change` on the tables that the kernel uses, which are the same in all the CPUs. It
-/// may add to them, because no CPU remembers that something was missing, but not change what
-/// is there.
-fn with_tables(change: impl FnOnce(&mut PageTables<Frames>) -> Result<(), MapError>) -> Result<(), MapError> {
+type Change<'a> = &'a mut PageTables<Frames<'a, 'static>>;
+
+/// Runs `change` on the kernel's own tables, which are the same for all the CPUs. It may add to
+/// them, because no CPU remembers that something was missing, but not change what is there.
+fn with_tables(change: impl FnOnce(Change) -> Result<(), MapError>) -> Result<(), MapError> {
+    // SAFETY: only whoever holds the lock changes them.
+    unsafe { change_tables(kernel_root(), change) }
+}
+
+/// # Safety
+/// `root` must be the root of valid tables that nobody else is changing, unless they are the
+/// kernel's own. The rest is as in [`with_tables`].
+pub unsafe fn change_tables(
+    root: u64,
+    change: impl FnOnce(Change) -> Result<(), MapError>,
+) -> Result<(), MapError> {
     let mut pages = PAGES.lock();
     let frames = Frames(pages.as_mut().ok_or(MapError::OutOfMemory)?);
-    // SAFETY: these are the kernel's tables, and only whoever holds the lock changes them.
-    change(&mut unsafe { PageTables::open(cpu::page_tables(), frames, false) })
+    // SAFETY: promised by the caller. The lock protects the kernel's own.
+    change(&mut unsafe { PageTables::open(root, frames, false) })
 }
+
+/// Allows several roots to share what the kernel uses: nothing more will be added to its root,
+/// only to what hangs from it.
+pub fn share_kernel() -> Result<(), MapError> {
+    with_tables(|tables| tables.reserve(HALF as u64..2 * HALF as u64))
+}
+
+/// Entries of the root for each half of the addresses. The upper one is the kernel's.
+pub const HALF: usize = 256;
 
 /// Makes `size` bytes of registers of a device accessible, for good. They get the address
 /// that they would have if they were RAM, so nothing else can have it.
@@ -101,13 +131,12 @@ pub fn map_stack(stack: &Range<u64>) -> Result<(), MapError> {
 pub unsafe fn map_startup(root: u64, code: u64) -> Result<(), MapError> {
     let mut pages = PAGES.lock();
     let frames = Frames(pages.as_mut().ok_or(MapError::OutOfMemory)?);
-    let ours = direct_map(cpu::page_tables());
-    // SAFETY: the page is for this use, and an empty table is valid. The upper half of the
-    // addresses, 256 entries of 512, is the kernel's.
+    let ours = direct_map(kernel_root());
+    // SAFETY: the page is for this use, and an empty table is valid.
     unsafe {
         let table = direct_map(root);
-        table.write_bytes(0, 512);
-        table.add(256).copy_from_nonoverlapping(ours.add(256), 256);
+        table.write_bytes(0, 2 * HALF);
+        table.add(HALF).copy_from_nonoverlapping(ours.add(HALF), HALF);
         PageTables::open(root, frames, false).map(code, code, PAGE_SIZE, CODE)
     }
 }
@@ -121,7 +150,7 @@ pub unsafe fn unmap_startup(root: u64) {
     let pages = pages.as_mut().expect("they came from there");
     // SAFETY: promised by the caller. The upper half has the kernel's own tables, which stay.
     unsafe {
-        direct_map(root).add(256).write_bytes(0, 256);
+        direct_map(root).add(HALF).write_bytes(0, HALF);
         for_each_table(root, direct_map, &mut |table| {
             if table != root {
                 pages.free(table, 0).expect("they came from there");
@@ -176,6 +205,8 @@ fn build_tables(
 // From the linker script, all of them at the start of a page.
 unsafe extern "C" {
     static __text_start: u8;
+    static __entry_start: u8;
+    static __entry_end: u8;
     static __rodata_start: u8;
     static __data_start: u8;
     static __data_end: u8;
@@ -183,6 +214,11 @@ unsafe extern "C" {
 
 fn address_of(symbol: *const u8) -> u64 {
     symbol as u64
+}
+
+/// The code that runs with the page tables of programs.
+pub fn entry_points() -> Range<u64> {
+    address_of(&raw const __entry_start)..address_of(&raw const __entry_end)
 }
 
 /// Everything but the guard pages of the stacks.
@@ -214,7 +250,7 @@ unsafe impl PageSource for KernelPages {
     }
 }
 
-struct Frames<'a, 'b>(&'a mut PageAllocator<'b>);
+pub struct Frames<'a, 'b>(&'a mut PageAllocator<'b>);
 
 // SAFETY: the allocator hands out each page of RAM once, aligned, and here it is zeroed. All
 // of them are in the direct map, both the loader's and ours.

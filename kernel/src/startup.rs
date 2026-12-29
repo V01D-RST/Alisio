@@ -8,7 +8,7 @@ use core::hint::spin_loop;
 
 use alisio_abi::boot::MemoryRegion;
 use alisio_arch::apic::LocalApic;
-use alisio_arch::segments::CpuTables;
+use alisio_arch::gateway::Gateway;
 use alisio_arch::startup::StartupPage;
 use alisio_arch::{cpu, machine_check};
 use alisio_kcore::acpi::{InterruptControllers, NmiInput, Processor};
@@ -19,17 +19,24 @@ use alisio_kcore::scheduler::Place;
 use crate::console::println;
 use crate::cpus::{self, PerCpu, State};
 use crate::stack::Stacks;
-use crate::{crash, interrupts, memory, threads, time};
+use crate::{crash, interrupts, memory, program, threads, time};
 
 /// What the kernel uses in all the CPUs if the first one has it.
-const NEEDED: [(Feature, &str); 3] =
-    [(Feature::HugePages, "1gb-pages"), (Feature::X2apic, "x2apic"), (Feature::TscDeadline, "tsc-deadline")];
+const NEEDED: [(Feature, &str); 6] = [
+    (Feature::HugePages, "1gb-pages"),
+    (Feature::X2apic, "x2apic"),
+    (Feature::TscDeadline, "tsc-deadline"),
+    // For programs, which can move from one to another.
+    (Feature::Xsave, "xsave"),
+    (Feature::Avx, "avx"),
+    (Feature::Fsgsbase, "fsgsbase"),
+];
 
 /// What a CPU receives when it arrives.
 struct Arrival {
     first: &'static Cpu,
     cpu: &'static PerCpu,
-    tables: *mut CpuTables,
+    gateway: *mut Gateway,
     nmi: Option<NmiInput>,
 }
 
@@ -85,9 +92,10 @@ pub unsafe fn start_all(
             continue;
         }
         let cpu: &'static PerCpu = Box::leak(Box::new(PerCpu::new(all.len(), apic_id, stacks)));
-        let tables = Box::into_raw(Box::new(CpuTables::EMPTY));
+        // In a page of its own, because programs could read it.
+        let gateway = Box::into_raw(Box::new(Gateway::EMPTY));
         all.push(cpu);
-        arrivals.push(Arrival { first, cpu, tables, nmi: controllers.nmi_input(apic_id) });
+        arrivals.push(Arrival { first, cpu, gateway, nmi: controllers.nmi_input(apic_id) });
     }
     cpus::set_all(all, apic.id());
 
@@ -181,8 +189,8 @@ extern "sysv64" fn arrive(arrival: *const Arrival) -> ! {
     // SAFETY: the first CPU has prepared it for this one, and waits until it says that it has
     // started. Nothing here may use a lock before that: this CPU could be reset.
     let (first, cpu, nmi) = unsafe {
-        let &Arrival { first, cpu, tables, nmi } = &*arrival;
-        crash::catch_exceptions_here(cpu, &mut *tables);
+        let &Arrival { first, cpu, gateway, nmi } = &*arrival;
+        crash::catch_exceptions_here(cpu, &mut *gateway);
         (first, cpu, nmi)
     };
     let processor = cpu.identify();
@@ -208,6 +216,7 @@ extern "sysv64" fn arrive(arrival: *const Arrival) -> ! {
         interrupts::receive(nmi);
         time::start_here();
         time::check();
+        program::prepare_this_cpu();
         cpu.enter(State::Working);
         threads::run(place_of(cpu))
     }

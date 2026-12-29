@@ -39,6 +39,12 @@ pwsh -NoProfile -File tools/hwinfo/tests/Test-HardwareInventory.ps1
 - `abi/src/crash_log.rs`: formato del registro que sobrevive al reinicio. Lo escribe el kernel y lo guarda
   `boot/src/crash_report.rs`, el único código que escribe en un disco.
 - `boot/`: lógica probada en `lib.rs`; lo que toca el firmware, en `main.rs`, `firmware.rs` y `uefi.rs`.
+- `abi/src/program.rs`: contrato entre kernel y programas. `user/`: la biblioteca del sistema, `init` (el primer programa) y
+  `probe` (el de las pruebas). Los permisos de cualquier ejecutable los comprueba `libs/elf/src/image.rs`.
+- `kernel/arch/x86_64/src/gateway.rs`: entrada y salida de los programas. Lo que haya en `Gateway`, en la sección `.entry` y en la
+  IDT lo puede leer un programa en CPU con Meltdown: nada secreto ni de otro programa.
+- `kernel/src/program.rs` ejecuta programas, `calls.rs` atiende sus llamadas y `space.rs` es su memoria. Una dirección que viene de
+  un programa nunca se usa directamente: `Space::read`.
 - `libs/paging/`: tablas de páginas, para el cargador y el kernel. `kernel/src/memory.rs`: qué mapea el kernel y dónde.
 - `kernel/heap/`: el montón; `kernel/src/heap.rs` lo conecta a `alloc`. Si un tamaño viene de fuera del kernel, reservar con
   `try_reserve` y devolver el error: `Vec::push` y `Box::new` detienen el sistema si falta memoria.
@@ -49,7 +55,8 @@ pwsh -NoProfile -File tools/hwinfo/tests/Test-HardwareInventory.ps1
 - `kernel/src/threads.rs`: hilos. Quién usa cada CPU lo decide `kernel/core/src/scheduler.rs`, que se prueba con una
   simulación: reproducir allí cualquier fallo del reparto. Un hilo puede cambiar de CPU en cualquier momento, salvo con las
   interrupciones cortadas: no guardar `cpus::current()`.
-- `kernel/core/src/cpu.rs`: funciones y vulnerabilidades de la CPU. Antes de usar una función nueva, añadirla ahí.
+- `kernel/core/src/cpu.rs`: funciones y vulnerabilidades de la CPU. Antes de usar una función nueva, añadirla ahí. Qué se activa
+  contra cada vulnerabilidad lo decide `protection.rs`.
 - `kernel/core/`: lógica sin hardware, con pruebas. `kernel/arch/x86_64/`: instrucciones y puertos.
 - `kernel/core/src/font.txt`: la fuente del kernel, dibujada a mano. `xtask` la usa para leer las capturas de pantalla, que
   quedan en `target/alisio/*.ppm`.

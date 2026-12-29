@@ -5,6 +5,8 @@ pub mod apic;
 pub mod context;
 pub mod cpu;
 pub mod exceptions;
+pub mod extended;
+pub mod gateway;
 pub mod machine_check;
 mod msr;
 pub mod port;

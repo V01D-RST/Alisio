@@ -5,4 +5,6 @@
 
 pub mod boot;
 pub mod crash_log;
+pub mod probe;
+pub mod program;
 pub mod qemu;

@@ -1,11 +1,12 @@
 //! Alisio kernel.
 //!
-//! For now: checks what the loader handed over, reports it and stops.
+//! For now: checks what the loader handed over, starts all the CPUs, and runs one program.
 #![no_std]
 #![no_main]
 
 extern crate alloc;
 
+mod calls;
 mod console;
 mod cpus;
 mod crash;
@@ -15,9 +16,11 @@ mod lock;
 mod memory;
 mod once;
 mod processor;
+mod program;
 mod restart;
 #[cfg(feature = "qemu")]
 mod selftest;
+mod space;
 mod stack;
 mod startup;
 #[cfg_attr(not(feature = "qemu"), expect(dead_code, reason = "only the tests use all of it for now"))]
@@ -25,13 +28,14 @@ mod threads;
 mod time;
 
 use alisio_abi::boot::{BootInfo, DIRECT_MAP_BASE, MemoryRegion, PhysSlice};
-use alisio_abi::qemu::EXIT_SUCCESS;
+use alisio_abi::qemu::{EXIT_FAILURE, EXIT_SUCCESS};
 use alisio_arch::{machine_check, qemu};
 use alisio_kcore::memory::{is_ram, usable_bytes};
 use alisio_kcore::scheduler::Importance;
 use alisio_kcore::{acpi, cmdline};
 
 use console::println;
+use program::Program;
 use restart::Restart;
 use time::AcpiClock;
 
@@ -68,6 +72,9 @@ extern "sysv64" fn kernel_main(boot_info: *const BootInfo) -> ! {
     let usable = usable_bytes(regions).expect("the loader must provide a sane memory map");
     println!("memory: {} MiB usable in {} regions", usable >> 20, regions.len());
     println!("kernel: {} KiB at physical {:#x}", info.kernel_image.len >> 10, info.kernel_image.addr);
+    let cmdline = core::str::from_utf8(cmdline).expect("the command line must be UTF-8");
+    #[cfg(feature = "qemu")]
+    selftest::prepare(cmdline);
     let processor = cpus::current().identify();
     println!("{processor}");
     // SAFETY: `catch_exceptions` has installed the handler.
@@ -76,9 +83,6 @@ extern "sysv64" fn kernel_main(boot_info: *const BootInfo) -> ! {
         None => println!("hardware errors: this CPU does not report them"),
     }
 
-    let cmdline = core::str::from_utf8(cmdline).expect("the command line must be UTF-8");
-    #[cfg(feature = "qemu")]
-    selftest::prepare(cmdline);
     println!("command line: {:?}", cmdline.trim());
     let delay = cmdline::value(cmdline, "crash-delay").and_then(|v| v.parse().ok()).unwrap_or(CRASH_DELAY_S);
     let tables = |address: u64, len: usize| {
@@ -111,19 +115,34 @@ extern "sysv64" fn kernel_main(boot_info: *const BootInfo) -> ! {
         time::start(processor, acpi_clock, apic);
         threads::start();
         startup::start_all(&controllers, regions, apic);
+        program::prepare_this_cpu();
     }
+    program::start();
     #[cfg(feature = "qemu")]
     selftest::run(info, acpi_clock);
 
-    threads::spawn(Importance::Normal, first_thread).expect("there must be memory for a thread");
+    // SAFETY: as above.
+    let program = unsafe { from_loader::<u8>(info.first_program) };
+    let first = threads::spawn(Importance::Normal, move || first_thread(program));
+    first.expect("there must be memory for a thread");
     // SAFETY: this only happens once, everything has started, and the timer is free.
     unsafe { threads::run(startup::place_of(cpus::current())) }
 }
 
-fn first_thread() {
+/// `program` is the file with the first one.
+fn first_thread(program: &'static [u8]) {
     #[cfg(feature = "qemu")]
-    selftest::run_with_threads();
+    selftest::run_with_threads(program);
 
+    match Program::load("init", program, 0) {
+        Ok(program) => println!("init {}", program.run()),
+        // Restarting would not help, so this is not a crash.
+        Err(e) => {
+            println!("ALISIO CANNOT START: \\ALISIO\\INIT.ELF cannot run: {e}");
+            println!("Copy the system to the USB drive again.");
+            return qemu::exit(EXIT_FAILURE);
+        }
+    }
     println!("boot complete, nothing else to do yet");
     qemu::exit(EXIT_SUCCESS);
     println!("Hold the power button for 10 seconds to turn the computer off.");

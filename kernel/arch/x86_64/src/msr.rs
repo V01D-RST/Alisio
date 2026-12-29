@@ -2,6 +2,20 @@
 
 use core::arch::asm;
 
+// Intel SDM vol. 4, table 2-2.
+pub(crate) const SPEC_CTRL: u32 = 0x48;
+pub(crate) const PRED_CMD: u32 = 0x49;
+pub(crate) const SYSENTER_CS: u32 = 0x174;
+pub(crate) const EFER: u32 = 0xc000_0080;
+/// `SYSCALL` exists.
+pub(crate) const EFER_SYSCALL: u64 = 1 << 0;
+pub(crate) const STAR: u32 = 0xc000_0081;
+pub(crate) const LSTAR: u32 = 0xc000_0082;
+pub(crate) const FMASK: u32 = 0xc000_0084;
+pub(crate) const GS_BASE: u32 = 0xc000_0101;
+/// What `SWAPGS` exchanges with the one before.
+pub(crate) const KERNEL_GS_BASE: u32 = 0xc000_0102;
+
 /// Intel SDM vol. 2B, "RDMSR".
 ///
 /// # Safety
