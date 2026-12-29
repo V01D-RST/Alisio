@@ -1,4 +1,4 @@
-//! Exception entry: from the CPU to a [`Handler`].
+//! Exception and interrupt entry: from the CPU to a [`Handler`], and back.
 //!
 //! Section, table and figure numbers are from the Intel SDM vol. 3A, order number 253668-093.
 
@@ -7,8 +7,9 @@ use core::fmt;
 
 use crate::segments::{KERNEL_CODE, TablePointer};
 
-/// Vectors reserved for the CPU (7.2). Device interrupts come later and use the rest.
-const VECTORS: usize = 32;
+const VECTORS: usize = 256;
+/// The first ones are the CPU's own (7.2), and the rest are interrupts.
+const EXCEPTIONS: usize = 32;
 
 const NMI: usize = 2;
 const DOUBLE_FAULT: usize = 8;
@@ -63,10 +64,14 @@ impl fmt::Display for Frame {
     }
 }
 
-/// The kernel's reaction. Every exception is fatal for now, so it does not return.
+/// The kernel's reaction. Both functions run with interrupts off.
 pub trait Handler {
-    /// `fault_address` is CR2, read before anything could overwrite it.
-    fn handle(frame: &Frame, fault_address: u64) -> !;
+    /// Every exception is fatal for now, so it does not return. `fault_address` is CR2, read
+    /// before anything could overwrite it.
+    fn exception(frame: &Frame, fault_address: u64) -> !;
+
+    /// On the stack of whatever was running, which continues afterwards.
+    fn interrupt(vector: u8);
 }
 
 /// Interrupt descriptor table (7.10).
@@ -78,12 +83,15 @@ impl Idt {
     /// To be filled in by [`Self::load`].
     pub const EMPTY: Self = Self([[0; 2]; VECTORS]);
 
-    /// Sends all exceptions of this CPU to `H`.
+    /// Sends all exceptions and interrupts of this CPU to `H`.
     ///
     /// # Safety
     /// Ring 0, after [`crate::segments::CpuTables::load`].
     pub unsafe fn load<H: Handler>(&'static mut self) {
-        for (vector, (entry, stub)) in self.0.iter_mut().zip(stubs::<H>()).enumerate() {
+        let interrupts = (0..).map(interrupt_stub::<H>);
+        for (vector, (entry, stub)) in
+            self.0.iter_mut().zip(stubs::<H>().into_iter().chain(interrupts)).enumerate()
+        {
             // These can strike when the current stack is unusable (7.14.5).
             let emergency_stack = match vector {
                 NMI => 1,
@@ -113,7 +121,7 @@ const fn has_error_code(vector: u32) -> bool {
     matches!(vector, 8 | 10..=14 | 17 | 21)
 }
 
-fn stubs<H: Handler>() -> [u64; VECTORS] {
+fn stubs<H: Handler>() -> [u64; EXCEPTIONS] {
     macro_rules! table {
         ($($vector:literal)*) => { [$(stub::<H, $vector> as *const () as u64),*] };
     }
@@ -168,12 +176,106 @@ extern "sysv64" fn save_registers<H: Handler>() -> ! {
 }
 
 extern "sysv64" fn enter<H: Handler>(frame: &Frame, fault_address: u64) -> ! {
-    H::handle(frame, fault_address)
+    H::exception(frame, fault_address)
+}
+
+/// Bytes of code for each vector in [`interrupt_stubs`].
+const STUB_SIZE: usize = 16;
+
+/// Where the CPU lands for the interrupt that comes `index` after the exceptions.
+fn interrupt_stub<H: Handler>(index: u64) -> u64 {
+    interrupt_stubs::<H> as *const () as u64 + index * STUB_SIZE as u64
+}
+
+/// One entry point for each interrupt, all of the same size.
+#[unsafe(naked)]
+extern "sysv64" fn interrupt_stubs<H: Handler>() -> ! {
+    naked_asm!(
+        ".set vector, {first}",
+        ".rept {count}",
+        "2:",
+        "pushq $vector",
+        "jmp {common}",
+        ".org 2b + {size}, 0xcc", // `int3` up to the next one
+        ".set vector, vector + 1",
+        ".endr",
+        first = const EXCEPTIONS,
+        count = const VECTORS - EXCEPTIONS,
+        size = const STUB_SIZE,
+        common = sym interrupt::<H>,
+        options(att_syntax),
+    )
+}
+
+/// Saves what a function is free to change, and restores it. The CPU aligned the stack to 16
+/// bytes (7.14.2) and pushed 5 words; the vector and these make 16, so it is aligned again.
+#[unsafe(naked)]
+extern "sysv64" fn interrupt<H: Handler>() -> ! {
+    naked_asm!(
+        "push rbp",
+        "push rax",
+        "push rcx",
+        "push rdx",
+        "push rsi",
+        "push rdi",
+        "push r8",
+        "push r9",
+        "push r10",
+        "push r11",
+        "cld",
+        "mov edi, [rsp + 10 * 8]",
+        "xor ebp, ebp", // ends the frame-pointer chain
+        "call {enter}",
+        "pop r11",
+        "pop r10",
+        "pop r9",
+        "pop r8",
+        "pop rdi",
+        "pop rsi",
+        "pop rdx",
+        "pop rcx",
+        "pop rax",
+        "pop rbp",
+        "add rsp, 8", // the vector
+        "iretq",
+        enter = sym enter_interrupt::<H>,
+    )
+}
+
+extern "sysv64" fn enter_interrupt<H: Handler>(vector: u64) {
+    H::interrupt(vector as u8);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct Nothing;
+    impl Handler for Nothing {
+        fn exception(_: &Frame, _: u64) -> ! {
+            unreachable!()
+        }
+        fn interrupt(_: u8) {}
+    }
+
+    /// `push` and `jmp` (Intel SDM vol. 2).
+    #[test]
+    fn every_interrupt_has_an_entry_point_with_its_own_number() {
+        for vector in EXCEPTIONS..VECTORS {
+            let stub = interrupt_stub::<Nothing>((vector - EXCEPTIONS) as u64) as *const [u8; STUB_SIZE];
+            // SAFETY: that is code of this program.
+            let code = unsafe { *stub };
+            let (pushed, next) = match code[0] {
+                0x6a => (u32::from(code[1]), 2),
+                0x68 => (u32::from_le_bytes(code[1..5].try_into().unwrap()), 5),
+                other => panic!("vector {vector} starts with {other:#x}"),
+            };
+            assert_eq!((pushed as usize, code[next]), (vector, 0xe9));
+            let distance = i32::from_le_bytes(code[next + 1..next + 5].try_into().unwrap());
+            let target = (stub as i64 + next as i64 + 5 + i64::from(distance)) as u64;
+            assert_eq!(target, interrupt::<Nothing> as *const () as u64);
+        }
+    }
 
     #[test]
     fn a_gate_scatters_the_handler_address_as_the_cpu_expects() {

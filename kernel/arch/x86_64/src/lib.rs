@@ -1,6 +1,7 @@
 //! x86_64 hardware access: the only place, with the loader, where CPU instructions are issued.
 #![no_std]
 
+pub mod apic;
 pub mod cpu;
 pub mod exceptions;
 pub mod machine_check;

@@ -10,8 +10,9 @@ Fase actual: **1, kernel**. La fase 0 está cerrada y fusionada.
 | 4. Asignador de páginas físicas | Hecha |
 | 5. Memoria virtual del kernel | Hecha |
 | 6. Montón del kernel | Hecha |
-| 7. Detección de CPU y mitigaciones | Hecha, a falta de fusionar |
-| 8 a 17 | Sin empezar, ver [la lista](fase-1-tareas.md) |
+| 7. Detección de CPU y mitigaciones | Hecha |
+| 8. Tablas ACPI, APIC y temporizador | Hecha, a falta de fusionar |
+| 9 a 17 | Sin empezar, ver [la lista](fase-1-tareas.md) |
 
 ## Funciona
 
@@ -45,6 +46,12 @@ Todo en QEMU y **sin probar en hardware real**.
 - **Errores de hardware:** el kernel activa el aviso (*machine check*) sin depender del firmware. Un error grave termina en
   un informe con el componente, el código y la dirección. Los errores que el hardware ha corregido por su cuenta salen al
   arrancar o en el siguiente informe de fallo. Probado con errores inyectados desde QEMU.
+- **Interrupciones:** el kernel silencia lo que el firmware deje en marcha y después las activa. Una interrupción que nadie
+  ha pedido se apunta en el registro y no detiene nada. Los problemas graves que avisa el chipset (NMI) terminan en un
+  informe. Usa el modo moderno del controlador (x2APIC) si la CPU lo tiene.
+- **Reloj y temporizador:** el reloj es el contador de la CPU, con la frecuencia que ella declara o, si no la declara,
+  medida con el reloj ACPI. El temporizador usa TSC-deadline si existe y, si no, la cuenta atrás del APIC. En cada arranque se
+  comprueba que funciona. Un temporizador de 1 ms cuenta bien durante medio segundo con los dos métodos y en los dos modos.
 - **Protección de memoria comprobada**, con las tablas del kernel: no se puede escribir en código ni en constantes, tampoco
   por el mapa directo de la RAM, ni ejecutar datos, ni usar la dirección cero. Cada pila tiene su página de guarda.
 - **Imagen:** GPT y FAT32 generados por `xtask`, aceptados por `sgdisk`, `fsck.fat` y `mtools`.
@@ -53,7 +60,16 @@ Todo en QEMU y **sin probar en hardware real**.
 
 ## Límites conocidos
 
-- Toda excepción detiene el sistema, también una NMI. Las interrupciones de dispositivos siguen apagadas (tarea 8).
+- Toda excepción detiene el sistema, también una NMI. La única interrupción en uso es la del temporizador: las de los
+  dispositivos están silenciadas hasta que tengan driver.
+- x2APIC y TSC-deadline solo se pueden probar en GitHub Actions, que tiene KVM. Los escenarios exigen allí que se usen.
+- Según Intel, para recibir interrupciones de dispositivos en modo x2APIC hay que activar antes su traducción en el IOMMU
+  (VT-d). Hay que hacerlo antes del primer driver con interrupciones.
+- QEMU no imita la caché, así que no se nota si los registros de un dispositivo se mapean mal. Solo se comprueba que las
+  tablas de páginas son correctas.
+- La frecuencia medida del reloj puede desviarse unas pocas partes por cien mil, varios segundos al día. Se corregirá con la
+  hora de la red.
+- Sin tablas ACPI de interrupciones, o sin ningún reloj con el que medir, el kernel se detiene y lo explica.
 - Las vulnerabilidades solo se detectan. Las protecciones se activan en la tarea 12, cuando haya programas de los que
   protegerse.
 - Los datos de CPU de las pruebas salen del inventario del HP, de las tablas de Intel y de registros públicos de equipos
@@ -75,16 +91,16 @@ Todo en QEMU y **sin probar en hardware real**.
 - El reinicio usa el registro que indican las tablas ACPI, solo si es un puerto de E/S. Si no, el informe queda en pantalla.
 - Si el equipo se reinicia sin que el kernel detecte el fallo, no hay informe.
 - Solo se usa un núcleo. Los candados del kernel no esperan: si el montón está ocupado, pedir memoria da error y liberarla no
-  hace nada. Hoy solo puede pasar durante un fallo; hay que cambiarlo antes de usar interrupciones y varios núcleos
-  (tareas 8 y 9).
+  hace nada. Hoy solo puede pasar durante un fallo, porque las interrupciones se apagan mientras se retiene un candado; hay
+  que cambiarlo antes de usar varios núcleos (tarea 9).
 - No hay bloques contiguos de más de 2 MiB, así que una lista del kernel no puede pasar de ese tamaño.
 - No hay sustitutos temporales (`STUB`).
 
 ## Siguiente paso
 
-1. Que el usuario revise y fusione la pull request de la tarea 7.
-2. Tarea 8: tablas ACPI estáticas, APIC y temporizador. En el Lenovo y el MSI, leer el APIC en su modo antiguo puede filtrar
-   datos (AEPIC, según Intel): usar x2APIC si la CPU lo tiene.
+1. Que el usuario revise y fusione la pull request de la tarea 8.
+2. Tarea 9: varios núcleos. La lista de CPU ya sale de las tablas ACPI. Faltan los datos propios de cada núcleo, candados que
+   esperen, y comprobar que los relojes de todos van a la vez.
 
 ## Pendiente del usuario
 

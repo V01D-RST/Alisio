@@ -2,6 +2,10 @@
 //!
 //! The tables come from the firmware: every length and address in them is checked before use.
 
+mod madt;
+
+pub use madt::{InterruptControllers, NmiInput, Processor};
+
 /// Clock of the power management timer, in Hz (4.8.3.3).
 pub const TIMER_HZ: u32 = 3_579_545;
 
@@ -42,6 +46,14 @@ pub fn fixed_description<'a>(
     memory: impl Fn(u64, usize) -> Option<&'a [u8]>,
 ) -> Option<FixedDescription> {
     find_table(root, b"FACP", memory).map(FixedDescription::parse)
+}
+
+/// Reads the list of interrupt controllers, as [`fixed_description`].
+pub fn interrupt_controllers<'a>(
+    root: u64,
+    memory: impl Fn(u64, usize) -> Option<&'a [u8]>,
+) -> Option<InterruptControllers<'a>> {
+    find_table(root, b"APIC", memory).map(InterruptControllers::parse)
 }
 
 impl FixedDescription {
@@ -129,6 +141,7 @@ mod tests {
     const OTHER: usize = 0x201; // tables need not be aligned
     const FADT: usize = 0x300;
     const SIZE: usize = 0x500;
+    const MADT_LEN: usize = 44 + 8 + 12 + 6;
 
     /// Sums to zero over `[start, start + len)` by changing the byte at `at`.
     fn fix_checksum(ram: &mut [u8], start: usize, len: usize, at: usize) {
@@ -157,7 +170,11 @@ mod tests {
         ram[FADT + 128] = 0x0f; // RESET_VALUE
         change(&mut ram[FADT..FADT + 276]);
         table(&mut ram, FADT, b"FACP", 276);
-        table(&mut ram, OTHER, b"APIC", 44);
+        ram[OTHER + 40] = 1; // PCAT_COMPAT
+        put(&mut ram, OTHER + 44, &[0, 8, 0, 0, 1, 0, 0, 0]);
+        put(&mut ram, OTHER + 52, &[1, 12, 0, 0, 0, 0, 0xc0, 0xfe, 0, 0, 0, 0]);
+        put(&mut ram, OTHER + 64, &[4, 6, 0xff, 0, 0, 1]);
+        table(&mut ram, OTHER, b"APIC", MADT_LEN);
         put(&mut ram, LIST + 36, &(OTHER as u64).to_le_bytes());
         put(&mut ram, LIST + 44, &(FADT as u64).to_le_bytes());
         table(&mut ram, LIST, b"XSDT", 52);
@@ -170,11 +187,24 @@ mod tests {
         ram
     }
 
-    fn parse(ram: &[u8]) -> Option<FixedDescription> {
-        fixed_description(ROOT as u64, |at, len| {
+    fn reader<'a>(ram: &'a [u8]) -> impl Fn(u64, usize) -> Option<&'a [u8]> {
+        |at, len| {
             let at = usize::try_from(at).ok()?;
             ram.get(at..at.checked_add(len)?)
-        })
+        }
+    }
+
+    fn parse(ram: &[u8]) -> Option<FixedDescription> {
+        fixed_description(ROOT as u64, reader(ram))
+    }
+
+    #[test]
+    fn finds_the_interrupt_controllers() {
+        let mut ram = computer(|_| ());
+        let controllers = interrupt_controllers(ROOT as u64, reader(&ram)).unwrap();
+        assert_eq!(controllers.io_apics().collect::<Vec<_>>(), [0xfec0_0000]);
+        ram[OTHER + 50] ^= 1;
+        assert!(interrupt_controllers(ROOT as u64, reader(&ram)).is_none());
     }
 
     #[test]
@@ -267,7 +297,12 @@ mod tests {
             // Valid checksums let the damage reach further in.
             fix_checksum(&mut ram, FADT, 276, 9);
             fix_checksum(&mut ram, LIST, 52, 9);
+            fix_checksum(&mut ram, OTHER, MADT_LEN, 9);
             let _ = format!("{round} {:?}", parse(&ram));
+            if let Some(controllers) = interrupt_controllers(ROOT as u64, reader(&ram)) {
+                assert!(controllers.processors().count() + controllers.io_apics().count() < 20);
+                let _ = controllers.nmi_input(0);
+            }
         }
     }
 

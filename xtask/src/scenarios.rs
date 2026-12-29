@@ -34,6 +34,8 @@ struct Scenario {
     /// Must appear in the output. With [`End::TextSeen`] the first one stops the machine;
     /// on screen, all of them at once do.
     output: &'static [&'static str],
+    /// Must appear too if the machine runs on a real CPU: QEMU cannot emulate everything.
+    output_with_kvm: &'static [&'static str],
     /// Files that must appear on the drive, and texts in them. Everything else on it must
     /// stay the same, byte by byte if there are no new files.
     new_files: &'static [(&'static str, &'static [&'static str])],
@@ -61,7 +63,8 @@ const BOOT: Scenario = Scenario {
     on_screen: false,
     kernel: Kernel::Intact,
     end: End::Success,
-    output: &["Alisio loader", "Alisio kernel", "MiB usable", "boot complete"],
+    output: &["Alisio loader", "Alisio kernel", "MiB usable", "interrupts: ", "timer: ", "boot complete"],
+    output_with_kvm: &[],
     new_files: &[],
 };
 
@@ -280,6 +283,61 @@ const SCENARIOS: &[Scenario] = &[
         ..BOOT
     },
     Scenario {
+        name: "a 1 ms timer counts right",
+        cmdline: "test=timer",
+        output: &["CPUs: 4; controllers for devices: 1", "self-test: the timer is right", "boot complete"],
+        output_with_kvm: &["interrupts: x2apic", "timer: tsc-deadline"],
+        ..BOOT
+    },
+    Scenario {
+        name: "a 1 ms timer counts right without TSC-deadline",
+        cmdline: "test=timer",
+        cpu: "max,-tsc-deadline",
+        output: &["timer: countdown", "self-test: the timer is right", "boot complete"],
+        output_with_kvm: &["interrupts: x2apic"],
+        ..BOOT
+    },
+    Scenario {
+        name: "a 1 ms timer counts right without x2APIC",
+        cmdline: "test=timer",
+        cpu: "max,-x2apic",
+        output: &["interrupts: xapic", "self-test: the timer is right", "boot complete"],
+        output_with_kvm: &["timer: tsc-deadline"],
+        ..BOOT
+    },
+    Scenario {
+        name: "interrupts do not disturb the code that they interrupt",
+        cmdline: "test=interrupted-registers",
+        output: &["self-test: the registers survived", "boot complete"],
+        ..BOOT
+    },
+    Scenario {
+        name: "interrupts can use the heap",
+        cmdline: "test=interrupted-heap",
+        output: &["interrupts used the heap", "boot complete"],
+        ..BOOT
+    },
+    Scenario {
+        name: "devices that the firmware left running are silenced",
+        cmdline: "test=noisy-devices",
+        output: &["unexpected interrupt 64", "interrupts from a device, and none after", "boot complete"],
+        ..BOOT
+    },
+    Scenario {
+        name: "an unexpected interrupt is reported and ignored",
+        cmdline: "test=unexpected-interrupt",
+        output: &["unexpected interrupt 64", "unexpected interrupt 254", "boot complete"],
+        ..BOOT
+    },
+    Scenario {
+        name: "a problem announced by the chipset is reported",
+        cmdline: "test=external-nmi",
+        monitor: Some("nmi"),
+        end: End::Failure,
+        output: &["PANIC: non-maskable interrupt (NMI)"],
+        ..BOOT
+    },
+    Scenario {
         name: "a damaged kernel is refused",
         kernel: Kernel::Truncated,
         end: End::TextSeen,
@@ -381,7 +439,9 @@ fn run(scenario: &Scenario, artifacts: &Artifacts, release: &Artifacts) -> Resul
     let _ = std::fs::remove_file(&disk);
     let _ = std::fs::remove_file(&variables);
 
-    let missing: Vec<_> = scenario.output.iter().filter(|text| !output.contains(**text)).collect();
+    let with_kvm = if qemu::accelerator() == "kvm" { scenario.output_with_kvm } else { &[] };
+    let expected = scenario.output.iter().chain(with_kvm);
+    let missing: Vec<_> = expected.filter(|text| !output.contains(**text)).collect();
     if end == scenario.end && missing.is_empty() && disks.is_ok() {
         return Ok(());
     }

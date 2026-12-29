@@ -10,17 +10,22 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::arch::{asm, naked_asm};
+use core::hint::{black_box, spin_loop};
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use alisio_abi::boot::{BootInfo, DIRECT_MAP_BASE, PAGE_SIZE};
+use alisio_arch::port::{CpuPorts, PortIo};
 use alisio_arch::{cpu, machine_check};
+use alisio_kcore::acpi::TIMER_HZ;
 use alisio_kcore::cmdline;
 use alisio_kcore::page_allocator::PageAllocator;
 
 use crate::console::{self, println};
 use crate::memory::PAGES;
-use crate::stack;
+use crate::time::{self, AcpiClock};
+use crate::{interrupts, stack};
 
-pub fn run(line: &str, info: &BootInfo) {
+pub fn run(line: &str, info: &BootInfo, acpi_clock: Option<AcpiClock>) {
     let Some(test) = cmdline::value(line, "test") else { return };
     println!("self-test: {test}");
     match test {
@@ -29,9 +34,24 @@ pub fn run(line: &str, info: &BootInfo) {
         }
         "heap" => return use_heap(),
         "out-of-memory" => loop {
-            core::mem::forget(Vec::<u8>::with_capacity(1 << 20));
+            // Without `black_box`, the compiler may leave out memory that nobody uses.
+            core::mem::forget(black_box(Vec::<u8>::with_capacity(1 << 20)));
         },
         "lower-half" => return check_lower_half(),
+        "timer" => return count_ticks(&acpi_clock.expect("QEMU has one")),
+        "interrupted-registers" => return keep_registers_through_interrupts(),
+        "interrupted-heap" => return use_heap_from_interrupts(),
+        "noisy-devices" => return silence_what_the_firmware_left(),
+        "unexpected-interrupt" => {
+            // SAFETY: every vector has a handler that returns.
+            unsafe { asm!("int 0x40", "int 0xfe") };
+            assert_eq!(interrupts::UNEXPECTED.load(Ordering::Relaxed), 2);
+            return;
+        }
+        "external-nmi" => {
+            println!("self-test: waiting for the hardware");
+            cpu::halt_forever();
+        }
         "panic" => panic!("requested on the command line"),
         "stack-guard" => write_to(stack::bottom().wrapping_sub(1)),
         "busy-screen" => {
@@ -163,6 +183,151 @@ fn check_lower_half() {
     let entries = unsafe { root.read_volatile() };
     assert_eq!(entries, [0; 256]);
     println!("self-test: the lower half is empty");
+}
+
+/// The chipset's clock says how long it really was.
+fn count_ticks(clock: &AcpiClock) {
+    const MS: u32 = TIMER_HZ / 1000;
+    let start = clock.read();
+    time::start_ticks(1000);
+    loop {
+        let ticks = time::ticks();
+        let elapsed = clock.ticks_since(start);
+        let expected = u64::from(elapsed) * 1000 / u64::from(TIMER_HZ);
+        // A busy virtual machine receives some ticks late, but none is lost. If the timer
+        // were a little too fast or too slow, waiting longer would not help.
+        if elapsed > 500 * MS && ticks.abs_diff(expected) <= 1 {
+            println!("self-test: {ticks} ticks of 1 ms in {expected} ms");
+            break;
+        }
+        assert!(elapsed < 4000 * MS, "{ticks} ticks of 1 ms in {expected} ms");
+    }
+    // The count is also right if ticks always come late, two by two. A busy computer can
+    // delay any of them, but not all.
+    let first_tick = |_| {
+        let start = clock.read();
+        time::start_ticks(1000);
+        while time::ticks() == 0 {
+            spin_loop();
+        }
+        clock.ticks_since(start)
+    };
+    let fastest = (0..100).map(first_tick).min().expect("there are several") * 1000 / MS;
+    time::stop_ticks();
+    assert!((999..1500).contains(&fastest), "the first tick takes {fastest} us at least");
+    println!("self-test: the timer is right, the fastest tick took {fastest} us");
+}
+
+/// Sets up the timer of the original PC to interrupt, as some firmware does, and checks that
+/// silencing the devices is enough.
+fn silence_what_the_firmware_left() {
+    let interrupts_in_50_ms = || {
+        let before = interrupts::UNEXPECTED.load(Ordering::Relaxed);
+        time::start_ticks(1000);
+        while time::ticks() < 50 {
+            spin_loop();
+        }
+        time::stop_ticks();
+        interrupts::UNEXPECTED.load(Ordering::Relaxed) - before
+    };
+    // SAFETY: ring 0, and nothing else uses these devices.
+    let ports = unsafe { CpuPorts::new() };
+    // Taken out of the lock: while it is held, there are no interrupts.
+    let devices = interrupts::DEVICES.try_lock().and_then(|mut devices| devices.take());
+    let mut devices = devices.expect("interrupts have started");
+    // Counter 0 as a rate generator, about 1000 times per second (Intel 334659, vol. 2,
+    // 26.1). It is connected to input 2 of the I/O APIC, as the ACPI tables of QEMU say.
+    ports.write_u8(0x43, 0b0011_0100);
+    ports.write_u8(0x40, 1193u16.to_le_bytes()[0]);
+    ports.write_u8(0x40, 1193u16.to_le_bytes()[1]);
+    // The legacy controllers, through their masks (32.1.7 and 32.1.14).
+    ports.write_u8(0x21, 0);
+    ports.write_u8(0xa1, 0);
+    // SAFETY: every vector has a handler.
+    unsafe { devices.io_apics[0].unmask(2, 0x40) };
+    let noisy = interrupts_in_50_ms();
+    assert!(noisy > 10, "only {noisy}: this test proves nothing");
+    devices.silence();
+    let _ = interrupts_in_50_ms(); // one could be on its way
+    assert_eq!(interrupts_in_50_ms(), 0);
+    assert_eq!((ports.read_u8(0x21), ports.read_u8(0xa1)), (0xff, 0xff));
+    println!("self-test: {noisy} interrupts from a device, and none after silencing it");
+}
+
+/// Interrupts must be invisible to whatever they interrupt.
+fn keep_registers_through_interrupts() {
+    time::start_ticks(100);
+    let before = time::ticks();
+    let mut rounds = 0u64;
+    while time::ticks() < before + 500 {
+        // SAFETY: restores the registers that a function must not change.
+        let changed: u64 = unsafe { hold_registers() };
+        assert_eq!(changed, 0, "after {rounds} rounds");
+        rounds += 1;
+    }
+    time::stop_ticks();
+    println!("self-test: the registers survived more than 500 interrupts");
+}
+
+/// Fills the registers, waits a little and returns 0 if each one still has its own value.
+#[unsafe(naked)]
+unsafe extern "sysv64" fn hold_registers() -> u64 {
+    naked_asm!(
+        ".irp saved, rbp, rbx, r12, r13, r14, r15",
+        "pushq %\\saved",
+        ".endr",
+        "movabsq $0x1111111111111111, %rbx",
+        ".set number, 1",
+        ".irp register, rcx, rdx, rsi, rdi, rbp, r8, r9, r10, r11, r12, r13, r14, r15",
+        "leaq number(%rbx), %\\register",
+        ".set number, number + 1",
+        ".endr",
+        "movl $20000, %eax",
+        "stc",
+        "2:",
+        "decl %eax", // leaves the carry flag alone
+        "jnz 2b",
+        "setnc %al", // from here on, RAX gathers the differences
+        ".set number, 1",
+        ".irp register, rcx, rdx, rsi, rdi, rbp, r8, r9, r10, r11, r12, r13, r14, r15",
+        "subq %rbx, %\\register",
+        "xorq $number, %\\register",
+        "orq %\\register, %rax",
+        ".set number, number + 1",
+        ".endr",
+        "movabsq $0x1111111111111111, %rcx",
+        "xorq %rcx, %rbx",
+        "orq %rbx, %rax",
+        ".irp saved, r15, r14, r13, r12, rbx, rbp",
+        "popq %\\saved",
+        ".endr",
+        "ret",
+        options(att_syntax),
+    )
+}
+
+/// Whether [`on_tick`] uses the heap.
+static ALLOCATE: AtomicBool = AtomicBool::new(false);
+
+/// Runs inside the interrupt of the timer.
+pub fn on_tick() {
+    if ALLOCATE.load(Ordering::Relaxed) {
+        drop(black_box(Box::new([0u8; 100])));
+    }
+}
+
+/// The interrupted code is in the middle of using the heap most of the time.
+fn use_heap_from_interrupts() {
+    ALLOCATE.store(true, Ordering::Relaxed);
+    time::start_ticks(100);
+    let mut text = String::new();
+    while time::ticks() < 2000 {
+        text = format!("{} and {}", time::ticks(), text.len());
+        black_box(Vec::<u64>::with_capacity(text.len()));
+    }
+    time::stop_ticks();
+    ALLOCATE.store(false, Ordering::Relaxed);
+    println!("self-test: more than 2000 interrupts used the heap");
 }
 
 fn write_to(address: *mut u8) {

@@ -17,8 +17,9 @@ struct KernelHeap(Lock<Heap<KernelPages>>);
 #[global_allocator]
 static HEAP: KernelHeap = KernelHeap(Lock::new(Heap::new(KernelPages)));
 
-// The heap is only busy if a crash interrupted it. The report of the crash does not need
-// memory, but if it did, this must not wait for something that will never continue.
+// The heap is only busy if a crash interrupted it, because interrupts wait. The report of the
+// crash does not need memory, but if it did, this must not wait for something that will never
+// continue.
 //
 // SAFETY: `Heap` returns memory with the layout it is asked for and never panics to refuse
 // it: `None` becomes a null pointer.

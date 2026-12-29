@@ -12,7 +12,7 @@ use alisio_arch::{cpu, qemu};
 use alisio_kcore::exception::Exception;
 
 use crate::console::{self, println};
-use crate::{restart, stack};
+use crate::{interrupts, restart, stack};
 
 /// From here on, a CPU exception ends in a report instead of a silent reset.
 ///
@@ -33,10 +33,14 @@ pub unsafe fn catch_exceptions() {
 struct Report;
 
 impl Handler for Report {
-    fn handle(frame: &Frame, fault_address: u64) -> ! {
+    fn exception(frame: &Frame, fault_address: u64) -> ! {
         let &Frame { vector, error_code, .. } = frame;
         let cause = Exception { vector, error_code, fault_address, stack_guard: stack::guard_page() };
         stop(format_args!("{cause}\n{HardwareErrors}{frame}"))
+    }
+
+    fn interrupt(vector: u8) {
+        interrupts::handle(vector);
     }
 }
 
@@ -56,6 +60,7 @@ fn panic(info: &PanicInfo) -> ! {
 
 fn stop(report: fmt::Arguments) -> ! {
     static REPORTING: AtomicBool = AtomicBool::new(false);
+    cpu::disable_interrupts();
     // A second failure while reporting the first one must not recurse.
     if !REPORTING.swap(true, Ordering::Relaxed) {
         // SAFETY: this function does not return, so the interrupted code never continues.

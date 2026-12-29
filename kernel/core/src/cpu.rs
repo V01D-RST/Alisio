@@ -125,6 +125,7 @@ pub struct Cpu {
     capabilities: Option<u64>,
     feature_control: Option<u64>,
     native_model: u32,
+    clock_hz: Option<u64>,
 }
 
 const _: () = assert!(FEATURES.len() <= u32::BITS as usize);
@@ -166,6 +167,7 @@ impl Cpu {
             capabilities: None,
             feature_control: None,
             native_model: cpuid(0x1a, 0)[EAX],
+            clock_hz: clock_hz(cpuid(0x15, 0)),
         };
         for &(feature, _, leaf, subleaf, register, bit) in FEATURES {
             cpu.features |= (cpuid(leaf, subleaf)[register] >> bit & 1) << feature as u32;
@@ -184,6 +186,11 @@ impl Cpu {
     pub fn may_have(&self, vulnerability: Vulnerability) -> bool {
         let (.., fixed) = VULNERABILITIES[vulnerability as usize];
         self.capabilities.unwrap_or(0) & fixed != fixed
+    }
+
+    /// Frequency of the time-stamp counter, if the CPU declares it.
+    pub fn clock_hz(&self) -> Option<u64> {
+        self.clock_hz
     }
 
     /// `None` if all cores are the same, or if this kernel does not know the kind.
@@ -211,6 +218,12 @@ impl Cpu {
         let text = |bytes| str::from_utf8(bytes).ok().map(|t: &str| t.trim_matches(['\0', ' ']));
         text(&self.brand).filter(|t| !t.is_empty()).or(text(&self.vendor)).unwrap_or("unknown")
     }
+}
+
+/// Table 21-53: a crystal, and how many times faster than it the counter is.
+fn clock_hz([denominator, numerator, crystal_hz, _]: [u32; 4]) -> Option<u64> {
+    let hz = u64::from(crystal_hz) * u64::from(numerator);
+    hz.checked_div(denominator.into()).filter(|hz| *hz != 0)
 }
 
 /// The text that CPUs keep in their registers.
@@ -296,7 +309,7 @@ mod tests {
             cpu.set(0, 0, [highest[0], word(0), word(8), word(4)]);
             cpu.set(0x8000_0000, 0, [highest[1], 0, 0, 0]);
             cpu.set(1, 0, [signature, 0, 0, 0]);
-            for leaf in [6, 7, 0x1a, 0x8000_0001, 0x8000_0007] {
+            for leaf in [6, 7, 0x15, 0x1a, 0x8000_0001, 0x8000_0007] {
                 cpu.set(leaf, 0, [0; 4]);
             }
             cpu.brand("");
@@ -359,6 +372,8 @@ mod tests {
         cpu.add(&[HugePages, X2apic, TscDeadline, Umip, Hwp, Xsave, Avx, Hybrid]);
         cpu.add(&[Ibrs, Stibp, Ssbd, ArchCapabilities]);
         cpu.set(0x1a, 0, [core_type << 24 | 1, 0, 0, 0]);
+        // The log has the result, 2688 MHz. The first two numbers are a guess.
+        cpu.set(0x15, 0, [2, 140, 38_400_000, 0]);
         cpu.microcode = Some(0x3a);
         cpu.capabilities = Some(HYBRID_CAPABILITIES);
         cpu
@@ -404,6 +419,25 @@ mod tests {
         assert_eq!(identity(0x12f_0f34), (0xf + 0x12, 0xf3));
         assert_eq!(identity(0x12f_0634), (6, 0xf3));
         assert_eq!(identity(0x12f_0534), (5, 3));
+    }
+
+    #[test]
+    fn some_cpus_declare_the_frequency_of_their_clock() {
+        let frequency = |fake| Cpu::detect(&fake).clock_hz();
+        assert_eq!(frequency(lenovo(0x40)), Some(2_688_000_000));
+        // Many leave the third number out (22.7.3).
+        let hp_with = |clock| {
+            let mut cpu = hp();
+            cpu.set(0x15, 0, clock);
+            cpu
+        };
+        for incomplete in [[2, 158, 0, 0], [2, 0, 24_000_000, 0], [0, 158, 24_000_000, 0], [0; 4]] {
+            assert_eq!(frequency(hp_with(incomplete)), None, "{incomplete:?}");
+        }
+        // More than 4 GHz, and a division that is not exact.
+        assert_eq!(frequency(hp_with([3, 400, 38_400_001, 0])), Some(5_120_000_133));
+        let old = Fake::new(b"GenuineIntel", [0x14, 0x8000_0008], 0x806ea);
+        assert_eq!(frequency(Fake { microcode: Some(0), ..old }), None);
     }
 
     #[test]

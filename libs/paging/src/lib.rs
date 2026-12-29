@@ -10,8 +10,9 @@ pub const HUGE_PAGE_SIZE: u64 = 1024 * 1024 * 1024;
 
 const PRESENT: u64 = 1 << 0;
 const WRITABLE: u64 = 1 << 1;
-/// Selects entry 1 of the page attribute table (table 14-11).
-const WRITE_THROUGH: u64 = 1 << 3;
+/// Position of the number that selects an entry of the page attribute table: bits 3 and 4,
+/// PWT and PCD (table 14-11).
+const CACHING_SHIFT: u32 = 3;
 const LARGE: u64 = 1 << 7;
 const NO_EXECUTE: u64 = 1 << 63;
 const ADDRESS: u64 = 0x000f_ffff_ffff_f000;
@@ -20,8 +21,18 @@ const ADDRESS: u64 = 0x000f_ffff_ffff_f000;
 pub struct Access {
     pub writable: bool,
     pub executable: bool,
-    /// For framebuffers. Needs the page attribute table described in `alisio_abi::boot`.
-    pub write_combining: bool,
+    pub caching: Caching,
+}
+
+/// Entries of the page attribute table that `alisio_abi::boot` describes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Caching {
+    /// For RAM.
+    Normal = 0,
+    /// For framebuffers.
+    WriteCombining = 1,
+    /// For the registers of devices: every access reaches them, once and in order.
+    Uncached = 3,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -59,6 +70,16 @@ impl<F: FrameSource> PageTables<F> {
         Ok(Self { root, frames, huge_pages })
     }
 
+    /// Tables that already exist, to add to them. The CPU may be using them: it does not
+    /// remember that something was missing (5.10.4.3).
+    ///
+    /// # Safety
+    /// `root` must be the root of valid tables that `frames` gives access to, and nobody else
+    /// may be changing them.
+    pub unsafe fn open(root: u64, frames: F, huge_pages: bool) -> Self {
+        Self { root, frames, huge_pages }
+    }
+
     /// Physical address for CR3.
     pub fn root(&self) -> u64 {
         self.root
@@ -91,15 +112,12 @@ impl<F: FrameSource> PageTables<F> {
         for shift in [39, 30, 21].into_iter().filter(|shift| *shift > last) {
             table = self.next_table(table, virt >> shift)?;
         }
-        let mut entry = phys | PRESENT;
+        let mut entry = phys | PRESENT | (access.caching as u64) << CACHING_SHIFT;
         if access.writable {
             entry |= WRITABLE;
         }
         if !access.executable {
             entry |= NO_EXECUTE;
-        }
-        if access.write_combining {
-            entry |= WRITE_THROUGH;
         }
         if size > PAGE_SIZE {
             entry |= LARGE;
@@ -197,7 +215,7 @@ mod tests {
     /// Independent page walk: `(physical address, access, page size)`.
     fn walk<F: FrameSource>(tables: &PageTables<F>, virt: u64) -> Option<(u64, Access, u64)> {
         let mut table = tables.root();
-        let mut access = Access { writable: true, executable: true, write_combining: false };
+        let mut access = Access { writable: true, executable: true, caching: Caching::Normal };
         for shift in [39, 30, 21, 12] {
             let index = (virt >> shift) & 511;
             // SAFETY: tables come from `Heap` and are never freed.
@@ -209,7 +227,12 @@ mod tests {
             access.executable &= entry >> 63 == 0;
             let next = entry & 0x000f_ffff_ffff_f000;
             if shift == 12 || entry & 0x80 != 0 {
-                access.write_combining = entry & 8 != 0;
+                access.caching = [
+                    Caching::Normal,
+                    Caching::WriteCombining,
+                    Caching::Normal, /* unused */
+                    Caching::Uncached,
+                ][(entry >> 3 & 3) as usize];
                 let size = 1u64 << shift;
                 return Some((next + virt % size, access, size));
             }
@@ -218,8 +241,8 @@ mod tests {
         unreachable!()
     }
 
-    const RW: Access = Access { writable: true, executable: false, write_combining: false };
-    const RX: Access = Access { writable: false, executable: true, write_combining: false };
+    const RW: Access = Access { writable: true, executable: false, caching: Caching::Normal };
+    const RX: Access = Access { writable: false, executable: true, caching: Caching::Normal };
     const HIGH: u64 = 0xffff_ffff_8000_0000;
 
     #[test]
@@ -257,12 +280,30 @@ mod tests {
     }
 
     #[test]
-    fn write_combining_works_for_both_page_sizes() {
+    fn caching_can_be_chosen_for_both_page_sizes() {
         let mut t = tables(64);
-        let screen = Access { write_combining: true, ..RW };
-        t.map(HIGH, 0x8000_0000, LARGE_PAGE_SIZE + 0x1000, screen).unwrap();
-        assert_eq!(walk(&t, HIGH), Some((0x8000_0000, screen, LARGE_PAGE_SIZE)));
-        assert_eq!(walk(&t, HIGH + LARGE_PAGE_SIZE), Some((0x8020_0000, screen, 4096)));
+        for (caching, virt) in [(Caching::WriteCombining, HIGH), (Caching::Uncached, HIGH + 0x4000_0000)] {
+            let device = Access { caching, ..RW };
+            t.map(virt, 0x8000_0000, LARGE_PAGE_SIZE + 0x1000, device).unwrap();
+            assert_eq!(walk(&t, virt), Some((0x8000_0000, device, LARGE_PAGE_SIZE)));
+            assert_eq!(walk(&t, virt + LARGE_PAGE_SIZE), Some((0x8020_0000, device, 4096)));
+        }
+    }
+
+    #[test]
+    fn tables_in_use_can_grow() {
+        let mut t = tables(64);
+        t.map(HIGH, 0x10_0000, 0x1000, RX).unwrap();
+        let root = t.root();
+        // SAFETY: `t` is not used any more.
+        let mut t = unsafe { PageTables::open(root, Heap(1), true) };
+        t.map(HIGH + 0x1000, 0x20_0000, 0x1000, RW).unwrap(); // in the same table
+        assert_eq!(walk(&t, HIGH), Some((0x10_0000, RX, 4096)));
+        assert_eq!(walk(&t, HIGH + 0x1000), Some((0x20_0000, RW, 4096)));
+        assert_eq!(t.map(HIGH, 0, 0x1000, RW), Err(MapError::Conflict));
+        t.map(HIGH + HUGE_PAGE_SIZE, 0, HUGE_PAGE_SIZE, RW).unwrap();
+        assert_eq!(t.map(HIGH + LARGE_PAGE_SIZE, 0, 0x1000, RW), Ok(()));
+        assert_eq!(t.map(HIGH + 2 * LARGE_PAGE_SIZE, 0, 0x1000, RW), Err(MapError::OutOfMemory));
     }
 
     #[test]
