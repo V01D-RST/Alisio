@@ -6,8 +6,8 @@
 
 use core::arch::asm;
 
-use crate::msr;
 use crate::port::{CpuPorts, PortIo};
+use crate::{cpu, msr};
 
 /// `IA32_APIC_BASE` (13.4.4 and 13.12.1).
 const BASE: u32 = 0x1b;
@@ -20,12 +20,16 @@ const DEADLINE: u32 = 0x6e0;
 
 /// Offsets in memory. As MSRs, they start at 0x800 and are 16 times closer (table 13-6).
 const ID: u32 = 0x20;
+const VERSION: u32 = 0x30;
 const TASK_PRIORITY: u32 = 0x80;
 const END_OF_INTERRUPT: u32 = 0xb0;
 const SPURIOUS: u32 = 0xf0;
 /// First of eight registers with one bit for each vector.
 const IN_SERVICE: u32 = 0x100;
+const COMMAND: u32 = 0x300;
+const COMMAND_DESTINATION: u32 = 0x310;
 const LVT_TIMER: u32 = 0x320;
+const LVT_THERMAL: u32 = 0x330;
 const LVT_LINT0: u32 = 0x350;
 const LVT_LINT1: u32 = 0x360;
 const LVT_ERROR: u32 = 0x370;
@@ -34,6 +38,9 @@ const CURRENT_COUNT: u32 = 0x390;
 const DIVIDE: u32 = 0x3e0;
 
 /// Fields of the local vector table (figure 13-8).
+const DELIVERY: u32 = 0b111 << 8;
+/// To the firmware, whatever the kernel is doing: this is an SMI.
+const DELIVER_TO_FIRMWARE: u32 = 0b010 << 8;
 const DELIVER_NMI: u32 = 0b100 << 8;
 const ACTIVE_LOW: u32 = 1 << 13;
 const MASKED: u32 = 1 << 16;
@@ -48,22 +55,12 @@ pub struct LocalApic {
 }
 
 impl LocalApic {
-    /// Switches the local APIC of this CPU to x2APIC mode.
+    /// For CPUs with x2APIC mode.
     ///
     /// # Safety
-    /// The CPU must have this mode, and from here on nothing may use the registers in memory.
+    /// All CPUs must have this mode, and nothing may use the registers in memory after
+    /// [`Self::start`].
     pub unsafe fn x2apic() -> Self {
-        // SAFETY: every 64-bit CPU has this register. The mode is only changed if it is
-        // another one, and in the order that the CPU accepts (13.12.5.1).
-        unsafe {
-            let base = msr::read(BASE);
-            if base & BASE_ENABLED == 0 {
-                msr::write(BASE, base | BASE_ENABLED);
-            }
-            if base & BASE_X2APIC == 0 {
-                msr::write(BASE, base | BASE_ENABLED | BASE_X2APIC);
-            }
-        }
         Self { memory: 0 }
     }
 
@@ -74,12 +71,26 @@ impl LocalApic {
     }
 
     /// # Safety
-    /// The CPU must not have x2APIC mode, and the page at [`Self::physical_address`] must be
-    /// mapped at `registers`, uncached, for good.
+    /// The CPUs must not have x2APIC mode, and the page at [`Self::physical_address`], the
+    /// same one in all of them, must be mapped at `registers`, uncached, for good.
     pub unsafe fn in_memory(registers: *mut u32) -> Self {
-        // SAFETY: every 64-bit CPU has this register, and without x2APIC this is the only mode.
-        unsafe { msr::write(BASE, msr::read(BASE) | BASE_ENABLED) };
         Self { memory: registers.expose_provenance() }
+    }
+
+    /// Switches the APIC of this CPU to the right mode.
+    fn enter_mode(&self) {
+        // SAFETY: every 64-bit CPU has this register, and whoever created `self` promised
+        // that the CPU has the mode. It is only changed if it is another one, and in the
+        // order that the CPU accepts (13.12.5.1).
+        unsafe {
+            let base = msr::read(BASE);
+            if base & BASE_ENABLED == 0 {
+                msr::write(BASE, base | BASE_ENABLED);
+            }
+            if self.is_x2apic() && base & BASE_X2APIC == 0 {
+                msr::write(BASE, base | BASE_ENABLED | BASE_X2APIC);
+            }
+        }
     }
 
     pub fn is_x2apic(&self) -> bool {
@@ -113,7 +124,7 @@ impl LocalApic {
         }
     }
 
-    /// How the other interrupt controllers call this CPU.
+    /// How the other interrupt controllers call this CPU. Only after [`Self::start`].
     pub fn id(&self) -> u32 {
         // Figure 13-6: only 8 bits, and at the top, unless this is x2APIC mode.
         if self.is_x2apic() { self.read(ID) } else { self.read(ID) >> 24 }
@@ -128,6 +139,7 @@ impl LocalApic {
     /// binary ones, must not call [`Self::end_of_interrupt`] (13.9).
     pub unsafe fn start(&self, spurious: u8) {
         const SOFTWARE_ENABLE: u32 = 1 << 8;
+        self.enter_mode();
         // SAFETY: promised by the caller. The inputs are masked without changing the rest of
         // each register, because some vectors are errors even if masked (13.5.2).
         unsafe {
@@ -150,6 +162,22 @@ impl LocalApic {
         unsafe { self.write(register, DELIVER_NMI | polarity) };
     }
 
+    /// Whether the firmware attends to the thermal sensor of this CPU by itself.
+    pub fn firmware_has_thermal_sensor(&self) -> bool {
+        // Very old CPUs do not have that register, and fewer than these (13.4.8).
+        let registers = (self.read(VERSION) >> 16 & 0xff) + 1;
+        registers >= 6 && self.read(LVT_THERMAL) & (DELIVERY | MASKED) == DELIVER_TO_FIRMWARE
+    }
+
+    /// Gives it back to the firmware: a reset of the CPU takes it away (13.4.7.3).
+    ///
+    /// # Safety
+    /// The firmware must be ready: it must have the sensor of another CPU.
+    pub unsafe fn leave_thermal_sensor_to_firmware(&self) {
+        // SAFETY: promised by the caller.
+        unsafe { self.write(LVT_THERMAL, DELIVER_TO_FIRMWARE) };
+    }
+
     /// Whether the interrupt being handled came through here. Then it needs
     /// [`Self::end_of_interrupt`], or nothing of the same or lower priority comes again.
     pub fn is_serving(&self, vector: u8) -> bool {
@@ -160,6 +188,78 @@ impl LocalApic {
     pub fn end_of_interrupt(&self) {
         // SAFETY: 0 is the only value for this register (table 13-6).
         unsafe { self.write(END_OF_INTERRUPT, 0) };
+    }
+
+    /// Whether the CPU `id` can receive messages. The largest number means all of them.
+    pub fn reaches(&self, id: u32) -> bool {
+        id < if self.is_x2apic() { u32::MAX } else { 0xff }
+    }
+
+    /// Sends a message to the CPU `to` (13.6.1 and 13.12.9).
+    ///
+    /// # Safety
+    /// That CPU must be ready for it.
+    unsafe fn send(&self, to: u32, message: u32) {
+        const PENDING: u32 = 1 << 12;
+        const ASSERT: u32 = 1 << 14; // always, for these messages
+        let message = message | ASSERT;
+        // SAFETY: promised by the caller.
+        unsafe {
+            if self.is_x2apic() {
+                // What was written before must be visible for that CPU (13.12.3).
+                asm!("mfence", "lfence", options(nostack, preserves_flags));
+                msr::write(0x800 + COMMAND / 16, u64::from(to) << 32 | u64::from(message));
+                return;
+            }
+            // There are two registers, and an interrupt could use them in between.
+            let interrupts_were_on = cpu::disable_interrupts();
+            // The previous message leaves at once. If it does not, waiting would not help.
+            let _ = (0..1_000_000).find(|_| self.read(COMMAND) & PENDING == 0);
+            self.write(COMMAND_DESTINATION, to << 24);
+            self.write(COMMAND, message);
+            if interrupts_were_on {
+                cpu::enable_interrupts();
+            }
+        }
+    }
+
+    /// Interrupts another CPU.
+    ///
+    /// # Safety
+    /// The CPU must receive interrupts, and `vector` have a handler.
+    pub unsafe fn send_interrupt(&self, to: u32, vector: u8) {
+        // SAFETY: promised by the caller.
+        unsafe { self.send(to, vector.into()) };
+    }
+
+    /// Interrupts another CPU even if it has interrupts off.
+    ///
+    /// # Safety
+    /// NMIs must have a handler in that CPU.
+    pub unsafe fn send_nmi(&self, to: u32) {
+        // SAFETY: promised by the caller.
+        unsafe { self.send(to, DELIVER_NMI) };
+    }
+
+    /// Resets another CPU, which then waits for [`Self::send_startup`].
+    ///
+    /// # Safety
+    /// Whatever it was doing must not matter.
+    pub unsafe fn send_init(&self, to: u32) {
+        const DELIVER_INIT: u32 = 0b101 << 8;
+        // SAFETY: promised by the caller.
+        unsafe { self.send(to, DELIVER_INIT) };
+    }
+
+    /// Makes a CPU that has just been reset start on the page at that physical address. If it
+    /// is not waiting for this, it ignores it.
+    ///
+    /// # Safety
+    /// The page must be below 1 MiB and have code for this.
+    pub unsafe fn send_startup(&self, to: u32, page: u32) {
+        const DELIVER_STARTUP: u32 = 0b110 << 8;
+        // SAFETY: promised by the caller.
+        unsafe { self.send(to, DELIVER_STARTUP | page >> 12) };
     }
 
     /// From here on, the timer follows the time-stamp counter: see [`set_deadline`].
@@ -239,8 +339,6 @@ impl IoApic {
     /// Masks every input, except those that the firmware uses for itself.
     pub fn silence(&mut self) {
         const VERSION: u32 = 1;
-        const DELIVERY: u32 = 0b111 << 8;
-        const DELIVER_TO_FIRMWARE: u32 = 0b010 << 8; // SMI
         let last = self.read(VERSION) >> 16 & 0xff;
         for entry in (0..=last).map(|input| 0x10 + 2 * input) {
             let settings = self.read(entry);

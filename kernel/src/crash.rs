@@ -2,7 +2,7 @@
 
 use core::fmt;
 use core::panic::PanicInfo;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicUsize, Ordering};
 
 use alisio_abi::qemu::EXIT_FAILURE;
 use alisio_arch::exceptions::{Frame, Handler, Idt};
@@ -12,21 +12,44 @@ use alisio_arch::{cpu, qemu};
 use alisio_kcore::exception::Exception;
 
 use crate::console::{self, println};
-use crate::{interrupts, restart, stack};
+use crate::cpus::{self, PerCpu};
+use crate::once::Once;
+use crate::stack::Stacks;
+use crate::{interrupts, restart};
+
+/// The CPU that is reporting a crash, or [`NOBODY`].
+static REPORTER: AtomicUsize = AtomicUsize::new(NOBODY);
+const NOBODY: usize = usize::MAX;
 
 /// From here on, a CPU exception ends in a report instead of a silent reset.
 ///
 /// # Safety
-/// Must be called only once, by the boot CPU, on the boot stack.
+/// Must be called only once, by the first CPU, on its stack, before anything else.
 pub unsafe fn catch_exceptions() {
     static mut TABLES: CpuTables = CpuTables::EMPTY;
-    static mut IDT: Idt = Idt::EMPTY;
-    let (tables, idt) = (&raw mut TABLES, &raw mut IDT);
-    // SAFETY: this runs once, so these are the only references. The stacks come from the
-    // linker script and have no other use.
+    static FIRST_CPU: Once<PerCpu> = Once::new();
+    let tables = &raw mut TABLES;
+    // SAFETY: this runs once, so this is the only reference to the tables.
     unsafe {
-        (*tables).load(stack::emergency_tops());
-        (*idt).load::<Report>();
+        let first = FIRST_CPU.set(PerCpu::new(0, 0, Stacks::of_first_cpu()));
+        catch_exceptions_here(first, &mut *tables);
+    }
+}
+
+/// Prepares the CPU that calls it for exceptions, and gives it its own data.
+///
+/// # Safety
+/// Only once in each CPU, before anything else. `cpu` must be for this one only, and its
+/// stacks must be mapped.
+pub unsafe fn catch_exceptions_here(cpu: &'static PerCpu, tables: &'static mut CpuTables) {
+    static IDT: Once<Idt> = Once::new();
+    let idt = IDT.get().unwrap_or_else(|| IDT.set(Idt::new::<Report>()));
+    // SAFETY: promised by the caller. The order matters: loading the segments forgets which
+    // the data of this CPU is, and a report needs both.
+    unsafe {
+        tables.load(cpu.stacks.emergency_tops());
+        cpu.adopt();
+        idt.load();
     }
 }
 
@@ -35,7 +58,8 @@ struct Report;
 impl Handler for Report {
     fn exception(frame: &Frame, fault_address: u64) -> ! {
         let &Frame { vector, error_code, .. } = frame;
-        let cause = Exception { vector, error_code, fault_address, stack_guard: stack::guard_page() };
+        let stack_guard = cpus::current().stacks.guard_page();
+        let cause = Exception { vector, error_code, fault_address, stack_guard };
         stop(format_args!("{cause}\n{HardwareErrors}{frame}"))
     }
 
@@ -49,7 +73,15 @@ struct HardwareErrors;
 
 impl fmt::Display for HardwareErrors {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        machine_check::errors().try_for_each(|error| writeln!(f, "hardware error: {error}"))
+        let this = cpus::current().number;
+        let all = || machine_check::errors().map(|error| (this, error)).chain(cpus::hardware_errors());
+        for (i, (cpu, error)) in all().enumerate() {
+            // Several cores can see the same one.
+            if !all().take(i).any(|(_, earlier)| earlier == error) {
+                writeln!(f, "hardware error on CPU {cpu}: {error}")?;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -58,27 +90,41 @@ fn panic(info: &PanicInfo) -> ! {
     stop(format_args!("{info}"))
 }
 
+/// Whether the other CPUs have been told to stop. What they were doing stays half done.
+pub fn is_being_reported() -> bool {
+    REPORTER.load(Ordering::Relaxed) != NOBODY
+}
+
 fn stop(report: fmt::Arguments) -> ! {
-    static REPORTING: AtomicBool = AtomicBool::new(false);
     cpu::disable_interrupts();
-    // A second failure while reporting the first one must not recurse.
-    if !REPORTING.swap(true, Ordering::Relaxed) {
-        // SAFETY: this function does not return, so the interrupted code never continues.
-        unsafe { console::begin_report() };
-        println!("KERNEL PANIC: {report}");
-        // What follows is for the user, not for the report.
-        let sealed = console::seal_log();
-        println!("Take a photo of this screen to report the problem.");
-        if let Some(restart) = restart::prepared().filter(|_| sealed) {
-            // The firmware may prefer another disk, and we do not write its variables.
-            println!("The computer restarts in {} s.", restart.delay_s);
-            println!("Start it from the USB drive again, and this report will be saved there.");
-            qemu::exit(EXIT_FAILURE);
-            restart.after_delay();
-            println!("It did not restart.");
-        }
-        println!("Hold the power button for 10 seconds to turn the computer off.");
+    let this = cpus::current().number;
+    match REPORTER.compare_exchange(NOBODY, this, Ordering::SeqCst, Ordering::SeqCst) {
+        Ok(_) => tell(report),
+        // This is also how the others obey: they receive an NMI.
+        Err(reporter) if reporter != this => cpus::stand_aside(),
+        // A second failure while reporting the first one must not recurse.
+        Err(_) => (),
     }
     qemu::exit(EXIT_FAILURE);
     cpu::halt_forever()
+}
+
+fn tell(report: fmt::Arguments) {
+    cpus::stop_others();
+    // SAFETY: neither this function nor the others that were running continue.
+    unsafe { console::begin_report() };
+    println!("KERNEL PANIC: {report}");
+    println!("on CPU {}", cpus::current().number);
+    // What follows is for the user, not for the report.
+    let sealed = console::seal_log();
+    println!("Take a photo of this screen to report the problem.");
+    if let Some(restart) = restart::prepared().filter(|_| sealed) {
+        // The firmware may prefer another disk, and we do not write its variables.
+        println!("The computer restarts in {} s.", restart.delay_s);
+        println!("Start it from the USB drive again, and this report will be saved there.");
+        qemu::exit(EXIT_FAILURE);
+        restart.after_delay();
+        println!("It did not restart.");
+    }
+    println!("Hold the power button for 10 seconds to turn the computer off.");
 }

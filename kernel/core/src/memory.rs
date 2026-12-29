@@ -43,6 +43,20 @@ pub fn without((start, end): (u64, u64), hole: (u64, u64)) -> [(u64, u64); 2] {
     [(start, hole.0.clamp(start, end)), (hole.1.clamp(start, end), end)]
 }
 
+/// Two free pages for the other CPUs to start on. They wake up as the first PCs did, so they
+/// only reach the first megabyte, whose last part is for the screen and the firmware. The
+/// highest ones, because old firmware writes on the lowest even when it should not.
+/// `regions` must have passed [`usable_bytes`].
+pub fn low_pages(regions: &[MemoryRegion]) -> Option<[u64; 2]> {
+    const VIDEO_MEMORY: u64 = 0xa_0000;
+    let usable = |page: &u64| {
+        regions.iter().any(|r| r.kind == MemoryKind::USABLE && (r.start..r.end()).contains(page))
+    };
+    let all = (1..VIDEO_MEMORY / PAGE_SIZE).map(|number| number * PAGE_SIZE);
+    let mut pages = all.rev().filter(usable);
+    Some([pages.next()?, pages.next()?])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -74,6 +88,35 @@ mod tests {
         for (start, end) in without((10, 20), (30, 40)).into_iter().chain(without((10, 20), (0, 5))) {
             assert!(start <= end, "sizes must not be negative");
         }
+    }
+
+    /// Below 1 MiB, from the same logs as the maps in `page_allocator`, and QEMU's.
+    #[test]
+    fn other_cpus_start_on_low_pages_that_nobody_uses() {
+        let region = |start, end, kind| MemoryRegion::new(start, (end - start) / PAGE_SIZE, kind);
+        let hp = [
+            region(0, 0x5_8000, USABLE),
+            region(0x5_8000, 0x5_9000, MemoryKind::RESERVED),
+            region(0x5_9000, 0x9_e000, USABLE),
+            region(0x9_e000, 0x10_0000, MemoryKind::RESERVED),
+            region(0x10_0000, 0x4000_0000, USABLE),
+        ];
+        assert_eq!(low_pages(&hp), Some([0x9_d000, 0x9_c000]));
+        let lenovo = [region(0, 0x9_f000, USABLE), region(0x10_0000, 0x6c22_9000, USABLE)];
+        assert_eq!(low_pages(&lenovo), Some([0x9_e000, 0x9_d000]));
+        // Video memory is never RAM, whatever the map says.
+        assert_eq!(low_pages(&[region(0, 0x80_0000, USABLE)]), Some([0x9_f000, 0x9_e000]));
+        // One page at a time, and what the loader left there is not free.
+        let scattered = [
+            region(0x1000, 0x2000, USABLE),
+            region(0x2000, 0x3000, MemoryKind::BOOT_DATA),
+            region(0x3000, 0x4000, USABLE),
+        ];
+        assert_eq!(low_pages(&scattered), Some([0x3000, 0x1000]));
+        // Page 0 is special, and one is not enough.
+        assert_eq!(low_pages(&[region(0, 0x2000, USABLE)]), None);
+        assert_eq!(low_pages(&[region(0x10_0000, 0x4000_0000, USABLE)]), None);
+        assert_eq!(low_pages(&[]), None);
     }
 
     #[test]

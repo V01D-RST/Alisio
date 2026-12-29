@@ -35,6 +35,60 @@ pub unsafe fn enable_interrupts() {
     unsafe { asm!("sti", options(nostack)) };
 }
 
+/// Lets interrupts through and sleeps until one comes. If one was already waiting, it does
+/// not sleep: `sti` has no effect until after the next instruction (Intel SDM vol. 2B, "STI").
+///
+/// # Safety
+/// As [`enable_interrupts`].
+pub unsafe fn sleep() {
+    // SAFETY: promised by the caller.
+    unsafe { asm!("sti", "hlt", options(nostack)) };
+}
+
+/// Makes this CPU remember the address of its own data, whose first 8 bytes must be that
+/// address.
+///
+/// # Safety
+/// The data must be there for good.
+pub unsafe fn set_local(address: u64) {
+    /// Where the GS segment starts (Intel SDM vol. 4, table 2-2).
+    const IA32_GS_BASE: u32 = 0xc000_0101;
+    // SAFETY: every 64-bit CPU has this register, and nothing else uses the segment.
+    unsafe { msr::write(IA32_GS_BASE, address) };
+}
+
+/// What this CPU was given with [`set_local`].
+///
+/// # Safety
+/// It must have been called before.
+pub unsafe fn local() -> u64 {
+    let address: u64;
+    // SAFETY: promised by the caller. Not `pure`: it depends on which CPU this is.
+    unsafe { asm!("mov {}, gs:[0]", out(reg) address, options(readonly, nostack, preserves_flags)) };
+    address
+}
+
+/// `IA32_TSC_ADJUST`: how much the time-stamp counter of this CPU has been changed (Intel SDM
+/// vol. 3B, 20.17.3).
+const IA32_TSC_ADJUST: u32 = 0x3b;
+
+/// # Safety
+/// Bit 1 of EBX in leaf 7 must be 1.
+pub unsafe fn clock_adjustment() -> u64 {
+    // SAFETY: promised by the caller, and reading it has no effects.
+    unsafe { msr::read(IA32_TSC_ADJUST) }
+}
+
+/// Moves the time-stamp counter as much as this value differs from the previous one. With the
+/// same value in all CPUs, they all have the same time.
+///
+/// # Safety
+/// Bit 1 of EBX in leaf 7 must be 1, and nothing may be measuring time on this CPU.
+pub unsafe fn set_clock_adjustment(value: u64) {
+    // SAFETY: promised by the caller.
+    unsafe { msr::write(IA32_TSC_ADJUST, value) };
+}
+
 /// The time-stamp counter, after everything that comes before in the program (Intel SDM
 /// vol. 2B, "RDTSC").
 pub fn timestamp() -> u64 {

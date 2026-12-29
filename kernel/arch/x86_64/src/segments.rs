@@ -43,7 +43,8 @@ pub struct CpuTables {
     task_state: TaskState,
 }
 
-/// Operand of `lgdt` and `lidt` (figure 3-11).
+/// Operand of `lgdt` and `lidt` (figure 3-11). Outside 64-bit mode, the CPU only reads the
+/// first half of the address.
 #[repr(C, packed)]
 pub(crate) struct TablePointer {
     pub limit: u16,

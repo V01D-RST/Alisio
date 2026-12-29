@@ -1,4 +1,4 @@
-//! Kernel entry point and the stacks it starts with.
+//! Kernel entry point and the stacks of each CPU.
 
 use core::arch::naked_asm;
 use core::cell::UnsafeCell;
@@ -24,7 +24,8 @@ struct EmergencyStack {
     stack: Stack<EMERGENCY_SIZE>,
 }
 
-// The linker script leaves an unmapped page right below.
+// Those of the CPU that starts the system. The linker script leaves an unmapped page right
+// below the first one.
 #[unsafe(link_section = ".stack")]
 static STACK: Stack<SIZE> = Stack(UnsafeCell::new([0; SIZE]));
 #[unsafe(link_section = ".emergency_stacks")]
@@ -32,31 +33,50 @@ static EMERGENCY: [EmergencyStack; EMERGENCY_STACKS] = [const {
     EmergencyStack { _guard: [0; PAGE_SIZE as usize], stack: Stack(UnsafeCell::new([0; EMERGENCY_SIZE])) }
 }; EMERGENCY_STACKS];
 
-/// Lowest address of the stack; the byte before it is on the guard page.
-pub fn bottom() -> *mut u8 {
-    STACK.0.get().cast()
+/// Virtual address of the stacks of the other CPUs, above the screen.
+const OTHERS_BASE: u64 = 0xffff_d000_0000_0000;
+
+/// Addresses of the stacks of a CPU, each one with an unmapped page right below.
+pub struct Stacks {
+    pub main: Range<u64>,
+    pub emergency: [Range<u64>; EMERGENCY_STACKS],
 }
 
-pub fn guard_page() -> Range<u64> {
-    let end = bottom() as u64;
-    end - PAGE_SIZE..end
-}
+impl Stacks {
+    pub fn of_first_cpu() -> Self {
+        let range = |start: *mut u8, size: usize| start as u64..start as u64 + size as u64;
+        Self {
+            main: range(STACK.0.get().cast(), SIZE),
+            emergency: EMERGENCY.each_ref().map(|e| range(e.stack.0.get().cast(), EMERGENCY_SIZE)),
+        }
+    }
 
-/// Lowest address of each emergency stack; the byte before it is on its guard page.
-pub fn emergency_bottoms() -> [*mut u8; EMERGENCY_STACKS] {
-    EMERGENCY.each_ref().map(|emergency| emergency.stack.0.get().cast())
-}
+    /// Where those of any other CPU go. The caller has to map them.
+    pub fn of_other_cpu(number: usize) -> Self {
+        const GUARD: u64 = PAGE_SIZE;
+        const ALL: u64 = GUARD + SIZE as u64 + EMERGENCY_STACKS as u64 * (GUARD + EMERGENCY_SIZE as u64);
+        let mut next = OTHERS_BASE + number as u64 * ALL;
+        let mut stack = |size: usize| {
+            let start = next + GUARD;
+            next = start + size as u64;
+            start..next
+        };
+        Self { main: stack(SIZE), emergency: [(); EMERGENCY_STACKS].map(|()| stack(EMERGENCY_SIZE)) }
+    }
 
-/// Addresses just past the end of each emergency stack.
-pub fn emergency_tops() -> [u64; EMERGENCY_STACKS] {
-    emergency_bottoms().map(|bottom| bottom as u64 + EMERGENCY_SIZE as u64)
-}
+    pub fn guard_page(&self) -> Range<u64> {
+        self.main.start - PAGE_SIZE..self.main.start
+    }
 
-/// Addresses of every stack, without their guard pages.
-pub fn all() -> impl Iterator<Item = Range<u64>> {
-    let main = bottom() as u64;
-    let emergency = emergency_bottoms().map(|bottom| bottom as u64..bottom as u64 + EMERGENCY_SIZE as u64);
-    core::iter::once(main..main + SIZE as u64).chain(emergency)
+    /// Addresses just past the end of each emergency stack.
+    pub fn emergency_tops(&self) -> [u64; EMERGENCY_STACKS] {
+        self.emergency.each_ref().map(|stack| stack.end)
+    }
+
+    pub fn all(&self) -> [Range<u64>; 1 + EMERGENCY_STACKS] {
+        let [a, b, c] = &self.emergency;
+        [&self.main, a, b, c].map(Range::clone)
+    }
 }
 
 /// Entry state is described in `alisio_abi::boot`. `rdi` is passed through untouched.

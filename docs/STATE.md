@@ -11,8 +11,9 @@ Fase actual: **1, kernel**. La fase 0 está cerrada y fusionada.
 | 5. Memoria virtual del kernel | Hecha |
 | 6. Montón del kernel | Hecha |
 | 7. Detección de CPU y mitigaciones | Hecha |
-| 8. Tablas ACPI, APIC y temporizador | Hecha, a falta de fusionar |
-| 9 a 17 | Sin empezar, ver [la lista](fase-1-tareas.md) |
+| 8. Tablas ACPI, APIC y temporizador | Hecha |
+| 9. Varios núcleos | Hecha, a falta de fusionar |
+| 10 a 17 | Sin empezar, ver [la lista](fase-1-tareas.md) |
 
 ## Funciona
 
@@ -52,6 +53,15 @@ Todo en QEMU y **sin probar en hardware real**.
 - **Reloj y temporizador:** el reloj es el contador de la CPU, con la frecuencia que ella declara o, si no la declara,
   medida con el reloj ACPI. El temporizador usa TSC-deadline si existe y, si no, la cuenta atrás del APIC. En cada arranque se
   comprueba que funciona. Un temporizador de 1 ms cuenta bien durante medio segundo con los dos métodos y en los dos modos.
+- **Varios núcleos:** el kernel arranca todos los que el firmware da por activos, cada uno con sus pilas, sus datos y su
+  temporizador. Probado con 1, 4 y 8, y con números salteados. En las pruebas se reparten trabajo y usan a la vez el montón,
+  la memoria y el registro. Si uno no responde, el arranque sigue sin él y lo dice.
+- **Mismo reloj en todos los núcleos:** al arrancar se compara el de cada uno con el del primero. Si difiere y la CPU lo
+  permite, se corrige; si no, ese núcleo no se usa, porque el tiempo daría saltos al cambiar de núcleo.
+- **Fallos con varios núcleos:** el primero que falla detiene a los demás y hace el único informe, que dice en qué núcleo
+  fue. Si el hardware ha fallado, incluye lo que haya visto cada uno.
+- **Sensores térmicos:** si el firmware atiende el del primer núcleo, el kernel se lo deja igual en los demás, que lo pierden
+  al arrancar.
 - **Protección de memoria comprobada**, con las tablas del kernel: no se puede escribir en código ni en constantes, tampoco
   por el mapa directo de la RAM, ni ejecutar datos, ni usar la dirección cero. Cada pila tiene su página de guarda.
 - **Imagen:** GPT y FAT32 generados por `xtask`, aceptados por `sgdisk`, `fsck.fat` y `mtools`.
@@ -75,8 +85,12 @@ Todo en QEMU y **sin probar en hardware real**.
 - Los datos de CPU de las pruebas salen del inventario del HP, de las tablas de Intel y de registros públicos de equipos
   iguales o parecidos; los del Lenovo y el MSI están por confirmar. En QEMU no hay núcleos P y E: distinguirlos solo está
   probado con datos simulados.
-- Muchas CPU Intel avisan de un error grave a todos los núcleos a la vez, y el kernel solo prepara el que usa. Hasta la
-  tarea 9, un error así aún puede reiniciar el equipo sin informe.
+- Los demás núcleos arrancan y se quedan dormidos: solo trabajan en las pruebas. Los usará el planificador (tarea 10).
+- Corregir el reloj de un núcleo solo se puede probar en GitHub Actions. Que a un núcleo le falte una función que otro tiene
+  no se puede probar en QEMU, donde todos son iguales.
+- El kernel confía en que el firmware configura igual en todos los núcleos qué memoria usa la caché (MTRR). No lo comprueba.
+- Quien espera un candado demasiado tiempo, unos segundos, detiene el sistema y dice dónde. Es a propósito: sería un error
+  del kernel, y sin el aviso el equipo se quedaría colgado sin explicación.
 - Si las tablas nuevas del kernel fueran erróneas, el equipo se reiniciaría sin informe: durante el cambio no hay forma de
   avisar. En QEMU lo cubren los arranques de prueba.
 - La fuente solo tiene caracteres ASCII: el resto sale como un recuadro. Los mensajes del kernel están en inglés.
@@ -90,17 +104,15 @@ Todo en QEMU y **sin probar en hardware real**.
   escribir variables UEFI, que está prohibido.
 - El reinicio usa el registro que indican las tablas ACPI, solo si es un puerto de E/S. Si no, el informe queda en pantalla.
 - Si el equipo se reinicia sin que el kernel detecte el fallo, no hay informe.
-- Solo se usa un núcleo. Los candados del kernel no esperan: si el montón está ocupado, pedir memoria da error y liberarla no
-  hace nada. Hoy solo puede pasar durante un fallo, porque las interrupciones se apagan mientras se retiene un candado; hay
-  que cambiarlo antes de usar varios núcleos (tarea 9).
 - No hay bloques contiguos de más de 2 MiB, así que una lista del kernel no puede pasar de ese tamaño.
 - No hay sustitutos temporales (`STUB`).
 
 ## Siguiente paso
 
-1. Que el usuario revise y fusione la pull request de la tarea 8.
-2. Tarea 9: varios núcleos. La lista de CPU ya sale de las tablas ACPI. Faltan los datos propios de cada núcleo, candados que
-   esperen, y comprobar que los relojes de todos van a la vez.
+1. Que el usuario revise y fusione la pull request de la tarea 9.
+2. Tarea 10: hilos y planificador. Cada núcleo ya tiene sus datos (`PerCpu`), su temporizador y una forma de despertarlo, y
+   se sabe cuáles son P y cuáles E. `cpus::run_on_all` y el bucle de `cpus::idle` son provisionales: los sustituirán los
+   hilos.
 
 ## Pendiente del usuario
 
@@ -110,7 +122,7 @@ Todo en QEMU y **sin probar en hardware real**.
 ## Datos del entorno en la nube
 
 - Cada sesión empieza sin QEMU: ejecutar `tools/setup-dev.sh`.
-- No hay KVM, así que QEMU emula: sin PCID, INVPCID, x2APIC, TSC-deadline ni núcleos P/E, e imita una CPU
+- No hay KVM, así que QEMU emula: sin PCID, INVPCID, x2APIC, TSC-deadline, TSC_ADJUST ni núcleos P/E, e imita una CPU
   AMD. GitHub Actions sí tiene KVM.
 - Las cifras de tiempo de la nube y de CI no sirven como rendimiento.
 - PowerShell se descarga de `packages.microsoft.com` (paquete `powershell`).

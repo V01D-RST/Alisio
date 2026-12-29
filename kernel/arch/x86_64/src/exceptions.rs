@@ -80,17 +80,12 @@ pub trait Handler {
 pub struct Idt([[u64; 2]; VECTORS]);
 
 impl Idt {
-    /// To be filled in by [`Self::load`].
-    pub const EMPTY: Self = Self([[0; 2]; VECTORS]);
-
-    /// Sends all exceptions and interrupts of this CPU to `H`.
-    ///
-    /// # Safety
-    /// Ring 0, after [`crate::segments::CpuTables::load`].
-    pub unsafe fn load<H: Handler>(&'static mut self) {
+    /// Sends all exceptions and interrupts to `H`.
+    pub fn new<H: Handler>() -> Self {
+        let mut table = [[0; 2]; VECTORS];
         let interrupts = (0..).map(interrupt_stub::<H>);
         for (vector, (entry, stub)) in
-            self.0.iter_mut().zip(stubs::<H>().into_iter().chain(interrupts)).enumerate()
+            table.iter_mut().zip(stubs::<H>().into_iter().chain(interrupts)).enumerate()
         {
             // These can strike when the current stack is unusable (7.14.5).
             let emergency_stack = match vector {
@@ -101,8 +96,16 @@ impl Idt {
             };
             *entry = gate(stub, emergency_stack);
         }
+        Self(table)
+    }
+
+    /// Makes this CPU use the table. All of them can share it.
+    ///
+    /// # Safety
+    /// Ring 0, after [`crate::segments::CpuTables::load`].
+    pub unsafe fn load(&'static self) {
         let pointer = TablePointer { limit: size_of_val(&self.0) as u16 - 1, base: self.0.as_ptr() as u64 };
-        // SAFETY: the table is complete and, being borrowed for good, never moves or changes.
+        // SAFETY: being borrowed for good, the table never moves or changes.
         unsafe { asm!("lidt [{}]", in(reg) &raw const pointer, options(readonly, nostack, preserves_flags)) };
     }
 }

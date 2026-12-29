@@ -248,6 +248,8 @@ pub enum Drive {
 pub struct Hardware<'a> {
     /// In QEMU's words: a model, perhaps with changes.
     pub cpu: &'a str,
+    /// How many, and perhaps how they are grouped.
+    pub cpus: &'a str,
     pub memory_mib: u32,
     pub display: Display,
     pub drive: Drive,
@@ -263,7 +265,7 @@ pub fn machine(image: &Path, variables: &Path, hardware: &Hardware) -> Result<Co
     let (code, blank_variables) = firmware()?;
     std::fs::copy(blank_variables, variables).map_err(|e| format!("{}: {e}", variables.display()))?;
     let mut qemu = Command::new("qemu-system-x86_64");
-    qemu.args(["-machine", "q35", "-cpu", hardware.cpu, "-smp", "4", "-accel", accelerator()])
+    qemu.args(["-machine", "q35", "-cpu", hardware.cpu, "-smp", hardware.cpus, "-accel", accelerator()])
         .args(["-m", &hardware.memory_mib.to_string()])
         .args(["-display", "none", "-nic", "none", "-vga", "none"])
         .arg("-drive")
