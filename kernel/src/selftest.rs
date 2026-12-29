@@ -437,7 +437,8 @@ static LATE: AtomicUsize = AtomicUsize::new(0);
 
 /// Runs inside the interrupt of the timer.
 pub fn on_tick() {
-    if is_running("late-timer") {
+    // Not for long: on a real CPU, the next one would always be waiting, and nothing else would run.
+    if is_running("late-timer") && time::ticks() <= 10 {
         LATE.fetch_add(1, Ordering::Relaxed);
         time::wait(150_000);
     }
