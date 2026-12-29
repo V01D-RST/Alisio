@@ -125,7 +125,7 @@ En la fase 1, los programas de prueba se compilan junto con el kernel. La biblio
 
 El modo restringido sostiene Linux, los lenguajes, Windows y Android, pero no se usaría hasta la fase 7a. Si en el HP sale caro, lo
 sabríamos muy tarde. Por eso la **tarea 16 incluirá un prototipo mínimo** del modo restringido y de la copia de un espacio, y la
-primera prueba en el HP (tarea 17) dará su coste real.
+primera prueba en el HP dará su coste real.
 
 ## Qué nos haría cambiar de idea
 

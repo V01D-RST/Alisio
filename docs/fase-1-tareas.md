@@ -3,8 +3,8 @@
 Estado: **aprobada el 2026-12-28**. Cada fila es una issue del milestone
 ["Fase 1"](https://github.com/V01D-RST/SIOS/milestone/1); la tarea 1 es la issue #2, la 2 es la #3, y así sucesivamente.
 
-**Criterio de salida de la fase:** dos procesos de usuario se comunican y, si uno falla, no arrastra al kernel. El HP
-arranca desde USB y muestra texto en pantalla, sin acceder al disco interno.
+**Criterio de salida de la fase:** dos procesos de usuario se comunican y, si uno falla, no arrastra al kernel. El
+Lenovo arranca desde USB y muestra texto en pantalla, sin acceder a los discos internos. (Era el HP hasta el 2026-12-29.)
 
 Todas incluyen sus pruebas y se comprueban con `cargo xtask check`.
 
@@ -48,7 +48,7 @@ Todas incluyen sus pruebas y se comprueban con `cargo xtask check`.
 | N.º | Tarea | Hecha cuando | Depende de |
 |---|---|---|---|
 | 16 | Pruebas de rendimiento | Arranque, cambio de contexto, llamada y mensaje quedan en un historial, con QEMU y portátiles separados. Incluye un prototipo mínimo del modo restringido y de la copia de un espacio ([0007](adr/0007-interfaz-nativa.md)) | 15 |
-| 17 | Primera prueba en el HP | Versión preliminar en Releases con SHA-256 e instrucciones. **La haces tú**; antes, copia de seguridad y clave de BitLocker | 3, 16 |
+| 17 | Primera prueba en el Lenovo | Versión preliminar en Releases con SHA-256 e instrucciones. **La haces tú**; antes, copia de seguridad y clave de BitLocker | 3, 16 |
 
-La primera prueba en el HP puede adelantarse a la tarea 3 si quieres salir de dudas antes: solo necesita que haya texto en
+La primera prueba puede adelantarse a la tarea 3 si quieres salir de dudas antes: solo necesita que haya texto en
 pantalla y registro de fallos.

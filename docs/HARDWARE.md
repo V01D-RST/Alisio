@@ -30,7 +30,7 @@ Inventario del 2026-12-28.
 Qué cambia para el proyecto:
 
 - No lleva la AMD RX 540 que `SPEC.md` daba como posible: basta con el driver de Intel.
-- Con Secure Boot ya desactivado, la primera prueba (tarea 17) no necesita cambiarlo.
+- Con Secure Boot ya desactivado, probar en este equipo no obliga a cambiarlo.
 - El teclado PS/2 permite leer teclas sin tener antes un driver de USB.
 - Con un solo módulo, la memoria va a un canal: las medidas de rendimiento de este equipo deben anotarlo.
 - Windows no indica si la virtualización está activada, porque su propio hipervisor está en marcha. Lo dice el

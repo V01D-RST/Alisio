@@ -222,3 +222,9 @@ En esta primera sesión haz solo la fase 0:
 5. **Objetivos que cambian de fase:** brillo y fluidez se exigen desde la 6a. En la fase 4 basta la suspensión S3 donde exista; la suspensión moderna (S0) y el objetivo de batería se exigen al cerrar la 6b.
 6. **macOS** pasa a ser opcional y solo de consola.
 7. **Dependencias indirectas:** lo que arrastren los proyectos de la lista de la capa 2 queda permitido, siempre fuera del kernel y anotado en `DEPENDENCIES.md`. El resto sigue necesitando permiso.
+
+**2026-12-29:**
+
+1. **Primera prueba en el Lenovo**, no en el HP, y con ella se cierra la fase 1. El resto del criterio no cambia: arrancar desde
+   USB y mostrar texto en pantalla, sin acceder a los discos internos. Los objetivos de rendimiento se siguen midiendo en el HP,
+   cuando esté disponible.

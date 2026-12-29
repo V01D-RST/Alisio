@@ -125,7 +125,7 @@ Todo en QEMU y **sin probar en hardware real**.
   - En CPU con Meltdown, durante unas pocas instrucciones un programa podría ver el registro RAX de otro que entra al kernel en
     otra CPU, y dónde estaba.
 - **Coste de las protecciones, sin medir:** en el HP cada llamada cambia de tablas dos veces y vacía la caché de direcciones.
-  Usar PCID lo evitaría en parte. Se medirá en las tareas 16 y 17, y solo entonces se decidirá.
+  Usar PCID lo evitaría en parte. Se medirá con la tarea 16 cuando el HP esté disponible, y solo entonces se decidirá.
 - Los programas se compilan sin SSE por ahora, aunque pueden usarlo. No se les ofrece AVX-512 ni otros registros más nuevos.
   El primero siempre tiene las mismas direcciones.
 - **Objetos:**
@@ -155,7 +155,7 @@ Todo en QEMU y **sin probar en hardware real**.
 - Las pantallas con un formato de color poco habitual, o a las que el firmware no da acceso directo, no se usan. El cargador
   lo avisa.
 - El modo de escritura rápida en pantalla (*write-combining*) no se nota en QEMU: su efecto solo se verá en los portátiles.
-- La imagen de `cargo xtask image` ya muestra el registro en pantalla, pero la primera prueba en el HP es la tarea 17.
+- La imagen de `cargo xtask image` ya muestra el registro en pantalla, pero la primera prueba en un portátil es la tarea 17.
 - **Informe en el USB:** hay que comprobar en cada portátil que el firmware conserva la RAM al reiniciar. En QEMU tampoco se
   puede comprobar que los datos salen de la caché de la CPU a la RAM antes de reiniciar.
 - Tras un fallo hay que volver a elegir el USB en el menú de arranque si el equipo no lo hace solo. No se puede fijar sin
@@ -173,9 +173,9 @@ Tarea 14: canales, esperas y futex.
 
 ## Pendiente del usuario
 
-- **Dónde será la primera prueba (tarea 17).** El 2026-12-29 avisó de que no puede ser en el HP. Propuesta: hacerla en el Lenovo
-  y cerrar con ella la fase 1. Cambia un criterio aprobado, así que hace falta su confirmación. Quedarían pendientes del HP el
-  aislamiento contra Meltdown en una CPU que lo necesita, el coste de las llamadas y la decisión sobre PCID.
+- Probar en el HP cuando esté disponible. La fase 1 se cierra con el Lenovo ([`SPEC.md`](SPEC.md), sección 14). Hasta entonces
+  quedan sin comprobar el aislamiento contra Meltdown en una CPU que lo necesita y el coste de las llamadas, y sin decidir si usar
+  PCID.
 - Ejecutar el [script de inventario](../tools/hwinfo/README.md) en el MSI, cuando pueda. Los del HP y el Lenovo están en
   [`HARDWARE.md`](HARDWARE.md).
 - Antes de probar en el Lenovo: copia de seguridad, y mirar si el cifrado del dispositivo está activo y guardar su clave.
