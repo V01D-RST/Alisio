@@ -297,8 +297,14 @@ fn check_lower_half() {
 /// The chipset's clock says how long it really was.
 fn count_ticks(clock: &AcpiClock) {
     const MS: u32 = TIMER_HZ / 1000;
-    let start = clock.read();
-    time::start_ticks(1000);
+    // If the host stops this CPU between both, the difference stays for ever.
+    let start = loop {
+        let start = clock.read();
+        time::start_ticks(1000);
+        if clock.ticks_since(start) < MS / 2 {
+            break start;
+        }
+    };
     loop {
         let ticks = time::ticks();
         let elapsed = clock.ticks_since(start);

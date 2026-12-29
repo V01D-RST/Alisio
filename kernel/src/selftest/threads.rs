@@ -452,6 +452,8 @@ fn share_fairly() {
                 }
                 park(None);
             }
+            // It may have stopped without doing what it was asked for.
+            wake(this);
         });
         while go_on() {
             let before = DONE[PAIR].get();
