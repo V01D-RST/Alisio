@@ -12,7 +12,7 @@ use alloc::vec::Vec;
 use core::arch::{asm, naked_asm};
 
 use alisio_abi::boot::{BootInfo, DIRECT_MAP_BASE, PAGE_SIZE};
-use alisio_arch::cpu;
+use alisio_arch::{cpu, machine_check};
 use alisio_kcore::cmdline;
 use alisio_kcore::page_allocator::PageAllocator;
 
@@ -47,6 +47,26 @@ pub fn run(line: &str, info: &BootInfo) {
         "nmi" => unsafe { asm!("xor esp, esp", "int 2", options(noreturn)) },
         // SAFETY: as above.
         "machine-check" => unsafe { asm!("xor esp, esp", "int 18", options(noreturn)) },
+        "corrected-error" => {
+            println!("self-test: waiting for the hardware");
+            while machine_check::errors().next().is_none() {
+                core::hint::spin_loop();
+            }
+            // SAFETY: the exception has a handler.
+            unsafe { machine_check::enable(|error| println!("self-test: {error}")) };
+            assert_eq!(machine_check::errors().count(), 0);
+            return;
+        }
+        "hardware-error" => {
+            // SAFETY: the exception has a handler. Without the first call, this would only
+            // prove that the firmware had enabled everything.
+            unsafe {
+                machine_check::disable();
+                machine_check::enable(|_| ());
+            }
+            println!("self-test: waiting for the hardware");
+            cpu::halt_forever();
+        }
         "write-code" => write_to(crate::kernel_main as *const () as *mut u8),
         "code-alias" => write_to((DIRECT_MAP_BASE + info.kernel_image.addr) as *mut u8),
         "emergency-guard" => write_to(stack::emergency_bottoms()[1].wrapping_sub(1)),

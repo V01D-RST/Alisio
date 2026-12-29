@@ -7,6 +7,7 @@ use core::ptr::NonNull;
 use alisio_abi::boot::{BootInfo, DIRECT_MAP_BASE, FRAMEBUFFER_BASE, MemoryRegion, PAGE_SIZE, ram_ranges};
 use alisio_arch::cpu;
 use alisio_heap::PageSource;
+use alisio_kcore::cpu::{Cpu, Feature};
 use alisio_kcore::memory::without;
 use alisio_kcore::page_allocator::{LOWEST, Layout, PageAllocator};
 use alisio_paging::{Access, FrameSource, MapError, PageTables, for_each_table};
@@ -26,11 +27,11 @@ pub static PAGES: Lock<Option<PageAllocator<'static>>> = Lock::new(None);
 /// # Safety
 /// Only once, on the boot stack. `info` and `regions` must be what the loader left, already
 /// checked, and nothing else may be using the memory they call usable.
-pub unsafe fn take_over(info: &BootInfo, regions: &[MemoryRegion]) {
+pub unsafe fn take_over(info: &BootInfo, regions: &[MemoryRegion], processor: &Cpu) {
     // SAFETY: promised by the caller.
     let mut pages = unsafe { free_memory(regions) };
     let before = pages.free_pages();
-    let root = build_tables(info, regions, &mut pages).expect("the kernel must fit in memory");
+    let root = build_tables(info, regions, &mut pages, processor).expect("the kernel must fit in memory");
     let ours = before - pages.free_pages();
 
     let old_root = cpu::page_tables();
@@ -73,8 +74,9 @@ fn build_tables(
     info: &BootInfo,
     regions: &[MemoryRegion],
     pages: &mut PageAllocator,
+    processor: &Cpu,
 ) -> Result<u64, MapError> {
-    let mut tables = PageTables::new(Frames(pages), cpu::has_huge_pages())?;
+    let mut tables = PageTables::new(Frames(pages), processor.has(Feature::HugePages))?;
     let image = info.kernel_image;
     for ram in ram_ranges(regions) {
         // Not the kernel: it would be a way around the permissions of its own mapping.

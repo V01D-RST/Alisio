@@ -6,17 +6,22 @@ use std::time::{Duration, Instant};
 
 use crate::build::{self, Artifacts};
 use crate::image;
-use crate::qemu::{self, Display, Drive, End, Hardware, Watch};
+use crate::qemu::{self, Display, Drive, End, Hardware, MonitorSocket, Watch};
 
 /// Generous: software emulation on a busy CI machine is slow.
 const TIME_LIMIT: Duration = Duration::from_secs(60);
 
 /// The loader asks for a key after saving a crash report.
 const KEY_REQUEST: &str = "Press any key";
+/// The kernel is ready for [`Scenario::monitor`].
+const MONITOR_REQUEST: &str = "self-test: waiting for the hardware";
 
 struct Scenario {
     name: &'static str,
     cmdline: &'static str,
+    cpu: &'static str,
+    /// Command to give QEMU when the kernel is ready for it.
+    monitor: Option<&'static str>,
     memory_mib: u32,
     display: Display,
     drive: Drive,
@@ -47,6 +52,8 @@ enum Kernel {
 const BOOT: Scenario = Scenario {
     name: "boots and reports success",
     cmdline: "",
+    cpu: "max",
+    monitor: None,
     memory_mib: 512,
     display: Display::Default,
     drive: Drive::Usb,
@@ -237,6 +244,41 @@ const SCENARIOS: &[Scenario] = &[
         "test=machine-check",
         &["PANIC: machine check (#MC)", "rsp 0000000000000000"],
     ),
+    // Only Intel CPUs tell the revision of their microcode, and in software emulation QEMU
+    // pretends to be AMD.
+    Scenario {
+        name: "the CPU of the HP is recognised",
+        cpu: "max,vendor=GenuineIntel,family=6,model=142,stepping=10,ucode-rev=0xf600000000,\
+              model-id=Intel(R) Core(TM) i7-8650U CPU @ 1.90GHz",
+        output: &[
+            "cpu: Intel(R) Core(TM) i7-8650U CPU @ 1.90GHz, family 6 model 142 stepping 10, microcode 0xf6",
+            "cpu features: ",
+            "cpu vulnerabilities assumed: spectre-v1 spectre-v2 ",
+            "boot complete",
+        ],
+        ..BOOT
+    },
+    Scenario {
+        name: "a corrected hardware error is noticed once",
+        cmdline: "test=corrected-error",
+        // Bank 2: a valid error, corrected, with an address.
+        monitor: Some("mce 0 2 0x9400000000000135 0 0x12345680 0"),
+        output: &["self-test: bank 2, status 0x9400000000000135, address 0x12345680", "boot complete"],
+        ..BOOT
+    },
+    Scenario {
+        name: "a real hardware error is reported with its details",
+        cmdline: "test=hardware-error",
+        // Bank 4: a valid error, not corrected, with an address, that damaged the CPU's state.
+        monitor: Some("mce 0 4 0xb600000000000135 0x5 0x12345680 0"),
+        end: End::Failure,
+        output: &[
+            "PANIC: machine check (#MC)",
+            "hardware error: bank 4, status 0xb600000000000135, address 0x12345680",
+            "rip ",
+        ],
+        ..BOOT
+    },
     Scenario {
         name: "a damaged kernel is refused",
         kernel: Kernel::Truncated,
@@ -303,6 +345,7 @@ fn run(scenario: &Scenario, artifacts: &Artifacts, release: &Artifacts) -> Resul
         std::fs::copy(&disk, decoy).map_err(|e| e.to_string())?;
     }
     let hardware = Hardware {
+        cpu: scenario.cpu,
         memory_mib: scenario.memory_mib,
         display: scenario.display,
         drive: scenario.drive,
@@ -314,9 +357,19 @@ fn run(scenario: &Scenario, artifacts: &Artifacts, release: &Artifacts) -> Resul
         qemu::watch_screen(machine, &dir.join(format!("{id}.ppm")), scenario.output, TIME_LIMIT)
     } else {
         let stop_at = if scenario.end == End::TextSeen { scenario.output.first().copied() } else { None };
-        let machine = qemu::with_serial(machine);
+        let monitor = MonitorSocket::new();
+        let machine = qemu::with_serial(machine, &monitor);
         let machine = if scenario.restarts { machine } else { qemu::with_verdict(machine) };
-        let watch = Watch { stop_at, press_key_at: Some(KEY_REQUEST), echo: false };
+        // If this fails, the kernel waits for nothing and the scenario runs out of time.
+        let run_command = || {
+            let _ = monitor.connect().map(|mut m| m.run(scenario.monitor.unwrap_or_default()));
+        };
+        let watch = Watch {
+            stop_at,
+            press_key_at: Some(KEY_REQUEST),
+            call_at: Some((MONITOR_REQUEST, &run_command)),
+            echo: false,
+        };
         qemu::supervise(machine, watch, TIME_LIMIT)
     };
     let mut disks = image::check_changes(&disk, &before, scenario.new_files);
@@ -365,6 +418,7 @@ pub fn run_interactive(cmdline: &str) -> Result<(), String> {
     let disk = dir.join("run.img");
     write_image(&disk, &artifacts.loader, Some(&artifacts.kernel), cmdline)?;
     let hardware = Hardware {
+        cpu: BOOT.cpu,
         memory_mib: 2048,
         display: Display::Default,
         drive: Drive::Usb,
@@ -372,7 +426,8 @@ pub fn run_interactive(cmdline: &str) -> Result<(), String> {
         restarts: false,
     };
     let machine = qemu::machine(&disk, &dir.join("run.vars"), &hardware)?;
-    let machine = qemu::with_verdict(qemu::with_serial(machine));
+    let monitor = MonitorSocket::new();
+    let machine = qemu::with_verdict(qemu::with_serial(machine, &monitor));
     let (end, _) = qemu::supervise(machine, Watch { echo: true, ..Watch::default() }, TIME_LIMIT);
     println!("\n== machine ended: {end:?} ({})", qemu::accelerator());
     if end == End::Success { Ok(()) } else { Err("the kernel did not report success".into()) }

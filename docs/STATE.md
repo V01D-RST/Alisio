@@ -9,8 +9,9 @@ Fase actual: **1, kernel**. La fase 0 está cerrada y fusionada.
 | 3. Registro de fallos en el USB | Hecha |
 | 4. Asignador de páginas físicas | Hecha |
 | 5. Memoria virtual del kernel | Hecha |
-| 6. Montón del kernel | Hecha, a falta de fusionar |
-| 7 a 17 | Sin empezar, ver [la lista](fase-1-tareas.md) |
+| 6. Montón del kernel | Hecha |
+| 7. Detección de CPU y mitigaciones | Hecha, a falta de fusionar |
+| 8 a 17 | Sin empezar, ver [la lista](fase-1-tareas.md) |
 
 ## Funciona
 
@@ -38,6 +39,12 @@ Todo en QEMU y **sin probar en hardware real**.
   tiene.
 - **Montón:** el kernel ya puede usar `Box`, `Vec` y el resto de `alloc`. Quedarse sin memoria devuelve un error y no espera;
   al liberar, todo vuelve a funcionar. Detecta que algo se libere dos veces.
+- **Detección de CPU:** al arrancar, el kernel muestra el modelo, la versión del microcódigo, las funciones que usarán las
+  próximas tareas, si el núcleo es P o E, si la virtualización está activada en el firmware y qué vulnerabilidades da por
+  presentes. Solo descarta las que la CPU declara corregidas: con un microcódigo antiguo, las supone todas.
+- **Errores de hardware:** el kernel activa el aviso (*machine check*) sin depender del firmware. Un error grave termina en
+  un informe con el componente, el código y la dirección. Los errores que el hardware ha corregido por su cuenta salen al
+  arrancar o en el siguiente informe de fallo. Probado con errores inyectados desde QEMU.
 - **Protección de memoria comprobada**, con las tablas del kernel: no se puede escribir en código ni en constantes, tampoco
   por el mapa directo de la RAM, ni ejecutar datos, ni usar la dirección cero. Cada pila tiene su página de guarda.
 - **Imagen:** GPT y FAT32 generados por `xtask`, aceptados por `sgdisk`, `fsck.fat` y `mtools`.
@@ -47,8 +54,13 @@ Todo en QEMU y **sin probar en hardware real**.
 ## Límites conocidos
 
 - Toda excepción detiene el sistema, también una NMI. Las interrupciones de dispositivos siguen apagadas (tarea 8).
-- El aviso de error de hardware (*machine check*) tiene su informe, probado con una interrupción simulada. El kernel aún
-  no comprueba que el firmware lo haya activado en la CPU; sin activar, un error así reiniciaría el equipo (tarea 7).
+- Las vulnerabilidades solo se detectan. Las protecciones se activan en la tarea 12, cuando haya programas de los que
+  protegerse.
+- Los datos de CPU de las pruebas salen del inventario del HP, de las tablas de Intel y de registros públicos de equipos
+  iguales o parecidos; los del Lenovo y el MSI están por confirmar. En QEMU no hay núcleos P y E: distinguirlos solo está
+  probado con datos simulados.
+- Muchas CPU Intel avisan de un error grave a todos los núcleos a la vez, y el kernel solo prepara el que usa. Hasta la
+  tarea 9, un error así aún puede reiniciar el equipo sin informe.
 - Si las tablas nuevas del kernel fueran erróneas, el equipo se reiniciaría sin informe: durante el cambio no hay forma de
   avisar. En QEMU lo cubren los arranques de prueba.
 - La fuente solo tiene caracteres ASCII: el resto sale como un recuadro. Los mensajes del kernel están en inglés.
@@ -70,8 +82,9 @@ Todo en QEMU y **sin probar en hardware real**.
 
 ## Siguiente paso
 
-1. Que el usuario revise y fusione la pull request de la tarea 6.
-2. Tarea 7: detección de CPU y mitigaciones.
+1. Que el usuario revise y fusione la pull request de la tarea 7.
+2. Tarea 8: tablas ACPI estáticas, APIC y temporizador. En el Lenovo y el MSI, leer el APIC en su modo antiguo puede filtrar
+   datos (AEPIC, según Intel): usar x2APIC si la CPU lo tiene.
 
 ## Pendiente del usuario
 
@@ -81,6 +94,7 @@ Todo en QEMU y **sin probar en hardware real**.
 ## Datos del entorno en la nube
 
 - Cada sesión empieza sin QEMU: ejecutar `tools/setup-dev.sh`.
-- No hay KVM, así que QEMU emula: sin PCID, INVPCID, x2APIC, TSC-deadline ni núcleos P/E. GitHub Actions sí tiene KVM.
+- No hay KVM, así que QEMU emula: sin PCID, INVPCID, x2APIC, TSC-deadline ni núcleos P/E, e imita una CPU
+  AMD. GitHub Actions sí tiene KVM.
 - Las cifras de tiempo de la nube y de CI no sirven como rendimiento.
 - PowerShell se descarga de `packages.microsoft.com` (paquete `powershell`).

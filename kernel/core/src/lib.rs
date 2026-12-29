@@ -4,6 +4,7 @@
 
 pub mod acpi;
 pub mod cmdline;
+pub mod cpu;
 pub mod exception;
 pub mod font;
 pub mod memory;

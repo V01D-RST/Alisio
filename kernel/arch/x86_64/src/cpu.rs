@@ -1,7 +1,9 @@
 //! CPU control.
 
 use core::arch::asm;
-use core::arch::x86_64::__cpuid;
+use core::arch::x86_64::{__cpuid_count, CpuidResult};
+
+use crate::msr;
 
 /// Stops this CPU for good.
 pub fn halt_forever() -> ! {
@@ -20,11 +22,43 @@ pub fn write_back_caches() {
     unsafe { asm!("wbinvd", options(nostack, preserves_flags)) };
 }
 
-/// Whether one entry of a page table can map 1 GiB (Intel SDM vol. 3A, 5.1.4).
-pub fn has_huge_pages() -> bool {
-    const EXTENDED_FEATURES: u32 = 0x8000_0001;
-    const EDX_HUGE_PAGES: u32 = 1 << 26;
-    __cpuid(0x8000_0000).eax >= EXTENDED_FEATURES && __cpuid(EXTENDED_FEATURES).edx & EDX_HUGE_PAGES != 0
+/// EAX, EBX, ECX and EDX, with what this CPU says about itself (Intel SDM vol. 1, chapter 21).
+pub fn cpuid(leaf: u32, subleaf: u32) -> [u32; 4] {
+    let CpuidResult { eax, ebx, ecx, edx } = __cpuid_count(leaf, subleaf);
+    [eax, ebx, ecx, edx]
+}
+
+/// `IA32_ARCH_CAPABILITIES` (Intel SDM vol. 4, table 2-2).
+///
+/// # Safety
+/// Bit 29 of EDX in leaf 7 must be 1.
+pub unsafe fn capabilities() -> u64 {
+    // SAFETY: promised by the caller; the register is only for reading.
+    unsafe { msr::read(0x10a) }
+}
+
+/// `IA32_FEATURE_CONTROL` (Intel SDM vol. 4, table 2-2).
+///
+/// # Safety
+/// Bit 5 of ECX in leaf 1 must be 1.
+pub unsafe fn feature_control() -> u64 {
+    // SAFETY: promised by the caller, and reading it has no effects.
+    unsafe { msr::read(0x3a) }
+}
+
+/// Revision of the microcode, 0 if it was never updated. This is how the manual says to ask
+/// for it; it does not update anything (Intel SDM vol. 3A, example 12-9).
+///
+/// # Safety
+/// The CPU must be Intel's.
+pub unsafe fn microcode() -> u32 {
+    const IA32_BIOS_SIGN_ID: u32 = 0x8b;
+    // SAFETY: every Intel CPU with 64 bits has this register, which only holds the answer.
+    unsafe {
+        msr::write(IA32_BIOS_SIGN_ID, 0);
+        cpuid(1, 0);
+        (msr::read(IA32_BIOS_SIGN_ID) >> 32) as u32
+    }
 }
 
 /// Switches to other page tables, and forgets what the CPU remembered of the previous ones

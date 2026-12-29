@@ -48,12 +48,14 @@ pub struct Watch<'a> {
     pub stop_at: Option<&'a str>,
     /// Press a key every time this text appears.
     pub press_key_at: Option<&'a str>,
+    /// Call this once, when the text appears.
+    pub call_at: Option<(&'a str, &'a dyn Fn())>,
     /// Show the output as it comes.
     pub echo: bool,
 }
 
 /// Runs `command`, collecting its output, until it ends, `watch` says so or runs out of time.
-pub fn supervise(mut command: Command, watch: Watch, limit: Duration) -> (End, String) {
+pub fn supervise(mut command: Command, mut watch: Watch, limit: Duration) -> (End, String) {
     let deadline = Instant::now() + limit;
     let mut child = match command.stdin(Stdio::piped()).stdout(Stdio::piped()).spawn() {
         Ok(child) => child,
@@ -87,6 +89,9 @@ pub fn supervise(mut command: Command, watch: Watch, limit: Duration) -> (End, S
                     keys_pressed += 1;
                     let _ = keyboard.write_all(b"\r"); // fails only if the machine has just ended
                 }
+                if let Some((_, call)) = watch.call_at.take_if(|(t, _)| text.contains(*t)) {
+                    call();
+                }
             }
             Err(RecvTimeoutError::Timeout) => break Some(End::TimedOut),
             Err(RecvTimeoutError::Disconnected) => break None, // output closed: it is ending
@@ -116,13 +121,8 @@ pub fn watch_screen(
     limit: Duration,
 ) -> (End, String) {
     let deadline = Instant::now() + limit;
-    // Not next to the picture: socket paths are limited to about 100 bytes.
-    let name = format!("alisio-{}-{:?}.sock", std::process::id(), std::thread::current().id());
-    let socket = std::env::temp_dir().join(name.replace(['(', ')'], ""));
-    let _ = std::fs::remove_file(&socket); // left by a run that was killed
-    machine
-        .args(["-serial", "none", "-monitor"])
-        .arg(format!("unix:{},server=on,wait=off", socket.display()));
+    let socket = MonitorSocket::new();
+    machine.args(["-serial", "none", "-monitor", &socket.option()]);
     let mut child = match machine.stdin(Stdio::null()).spawn() {
         Ok(child) => child,
         Err(e) => return (End::Broken(format!("{:?}: {e}", machine.get_program())), String::new()),
@@ -138,7 +138,7 @@ pub fn watch_screen(
         }
         std::thread::sleep(Duration::from_millis(100));
         if monitor.is_none() {
-            monitor = Monitor::connect(&socket);
+            monitor = socket.connect();
         }
         let taken =
             monitor.as_mut().is_some_and(|m| m.run(&format!("screendump {}", picture.display())).is_ok());
@@ -151,23 +151,47 @@ pub fn watch_screen(
     };
     let _ = child.kill(); // harmless if it already ended
     let _ = child.wait();
-    let _ = std::fs::remove_file(&socket);
     (end, text)
 }
 
-/// QEMU's command prompt.
-struct Monitor(UnixStream);
+/// Where a machine of this thread listens to QEMU commands.
+pub struct MonitorSocket(PathBuf);
 
-impl Monitor {
-    fn connect(socket: &Path) -> Option<Self> {
-        let stream = UnixStream::connect(socket).ok()?;
+impl MonitorSocket {
+    pub fn new() -> Self {
+        // Not next to the disk images: socket paths are limited to about 100 bytes.
+        let name = format!("alisio-{}-{:?}.sock", std::process::id(), std::thread::current().id());
+        let path = std::env::temp_dir().join(name.replace(['(', ')'], ""));
+        let _ = std::fs::remove_file(&path); // left by a run that was killed
+        Self(path)
+    }
+
+    /// For the command line of QEMU.
+    fn option(&self) -> String {
+        format!("unix:{},server=on,wait=off", self.0.display())
+    }
+
+    /// `None` if the machine has just started or ended.
+    pub fn connect(&self) -> Option<Monitor> {
+        let stream = UnixStream::connect(&self.0).ok()?;
         stream.set_read_timeout(Some(Duration::from_secs(5))).ok()?;
-        let mut monitor = Self(stream);
+        let mut monitor = Monitor(stream);
         monitor.wait_for_prompt().ok()?;
         Some(monitor)
     }
+}
 
-    fn run(&mut self, command: &str) -> std::io::Result<()> {
+impl Drop for MonitorSocket {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0); // QEMU may have removed it
+    }
+}
+
+/// QEMU's command prompt.
+pub struct Monitor(UnixStream);
+
+impl Monitor {
+    pub fn run(&mut self, command: &str) -> std::io::Result<()> {
         writeln!(self.0, "{command}")?;
         self.wait_for_prompt()
     }
@@ -222,6 +246,8 @@ pub enum Drive {
 }
 
 pub struct Hardware<'a> {
+    /// In QEMU's words: a model, perhaps with changes.
+    pub cpu: &'a str,
     pub memory_mib: u32,
     pub display: Display,
     pub drive: Drive,
@@ -237,7 +263,7 @@ pub fn machine(image: &Path, variables: &Path, hardware: &Hardware) -> Result<Co
     let (code, blank_variables) = firmware()?;
     std::fs::copy(blank_variables, variables).map_err(|e| format!("{}: {e}", variables.display()))?;
     let mut qemu = Command::new("qemu-system-x86_64");
-    qemu.args(["-machine", "q35", "-cpu", "max", "-smp", "4", "-accel", accelerator()])
+    qemu.args(["-machine", "q35", "-cpu", hardware.cpu, "-smp", "4", "-accel", accelerator()])
         .args(["-m", &hardware.memory_mib.to_string()])
         .args(["-display", "none", "-nic", "none", "-vga", "none"])
         .arg("-drive")
@@ -276,8 +302,8 @@ pub fn machine(image: &Path, variables: &Path, hardware: &Hardware) -> Result<Co
 }
 
 /// Adds a serial port on standard input and output.
-pub fn with_serial(mut machine: Command) -> Command {
-    machine.args(["-monitor", "none", "-serial", "stdio"]);
+pub fn with_serial(mut machine: Command, monitor: &MonitorSocket) -> Command {
+    machine.args(["-monitor", &monitor.option(), "-serial", "stdio"]);
     machine
 }
 
@@ -320,6 +346,17 @@ mod tests {
         let (end, _) = shell("printf 'abc'; sleep 0.1; printf 'def'; exec sleep 60", Some("cde"), 30_000);
         assert_eq!(end, End::TextSeen);
         assert!(start.elapsed() < Duration::from_secs(10));
+    }
+
+    #[test]
+    fn something_can_be_done_once_when_a_text_appears() {
+        let calls = std::cell::Cell::new(0);
+        let call = || calls.set(calls.get() + 1);
+        let mut command = Command::new("sh");
+        command.args(["-c", "echo ready; sleep 0.1; echo ready; exit 33"]);
+        let watch = Watch { call_at: Some(("ready", &call)), ..Watch::default() };
+        assert_eq!(supervise(command, watch, Duration::from_secs(10)).0, End::Success);
+        assert_eq!(calls.get(), 1);
     }
 
     #[test]
