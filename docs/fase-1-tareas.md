@@ -47,7 +47,7 @@ Todas incluyen sus pruebas y se comprueban con `cargo xtask check`.
 
 | N.º | Tarea | Hecha cuando | Depende de |
 |---|---|---|---|
-| 16 | Pruebas de rendimiento | Arranque, cambio de contexto, llamada y mensaje quedan en un historial, con QEMU y portátiles separados | 15 |
+| 16 | Pruebas de rendimiento | Arranque, cambio de contexto, llamada y mensaje quedan en un historial, con QEMU y portátiles separados. Incluye un prototipo mínimo del modo restringido y de la copia de un espacio ([0007](adr/0007-interfaz-nativa.md)) | 15 |
 | 17 | Primera prueba en el HP | Versión preliminar en Releases con SHA-256 e instrucciones. **La haces tú**; antes, copia de seguridad y clave de BitLocker | 3, 16 |
 
 La primera prueba en el HP puede adelantarse a la tarea 3 si quieres salir de dudas antes: solo necesita que haya texto en
