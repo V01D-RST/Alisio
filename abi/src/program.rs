@@ -10,8 +10,8 @@
 //! program, with `WRFSBASE` and `WRGSBASE`.
 //!
 //! The kernel only starts the first program, at the entry point of its file and with a stack that
-//! ends at [`STACK_END`]. Until there are channels, it also gets a handle to its own process in
-//! `rsi`, and to its own space in `rdx`.
+//! ends at [`STACK_END`]. Like any other, it gets one handle, in `rsi`: a channel. There is a
+//! message there with its own process and its own space, in this order.
 //!
 //! A call is the instruction `SYSCALL`, with its number in `rax` and up to six arguments in
 //! `rdi`, `rsi`, `rdx`, `r10`, `r8` and `r9`. It leaves an [`Error`] in `rax`, which is 0 if
@@ -31,7 +31,7 @@ pub const STACK_END: u64 = ADDRESSES.end;
 /// Whole program: ends with the code that comes first, of 32 bits.
 pub const EXIT: u64 = 1;
 /// STUB: writes a line of the kernel's log. First, the address of a text in UTF-8, and then its
-/// length. Any program can do it until there are channels to ask somebody else.
+/// length. Any program can do it until there is another one to ask.
 pub const LOG: u64 = 2;
 
 /// The longest text that [`LOG`] takes, in bytes.
@@ -58,8 +58,9 @@ pub const UNMAP: u64 = 8;
 /// Space [CONTROL]. Gives a `Process` that will see it, and that has no handles nor threads.
 pub const CREATE_PROCESS: u64 = 9;
 /// Process [CONTROL], address of its code, end of its stack, number for `rdi`, handle to give it
-/// [SEND] or 0. Gives a `Thread`. The process gets another number for the handle, in `rsi`, and
-/// this one ends. If the call fails, it does not.
+/// [SEND] or 0, and 0 for a thread that is as important as this one, or [`BACKGROUND`]. Gives a
+/// `Thread`. The process gets another number for the handle, in `rsi`, and this one ends. If the
+/// call fails, it does not.
 pub const START_THREAD: u64 = 10;
 /// This thread only. The program ends with its last one.
 pub const EXIT_THREAD: u64 = 11;
@@ -68,8 +69,156 @@ pub const KILL: u64 = 12;
 /// Process or thread [WAIT]. Gives its [`Status`].
 pub const STATUS: u64 = 13;
 
+/// Nanoseconds since the computer was turned on. It never goes back.
+pub const TIME: u64 = 14;
+
+// Some calls wait. The last thing that they get is a limit, which is an instant of [`TIME`] and not
+// a duration, so that a wait can be repeated without making it longer: [`NOW`] is not to wait at
+// all, and [`NEVER`] is no limit. [`INTERRUPT`] also ends them. In both cases nothing has changed,
+// except for what [`CALL`] says.
+
+/// 0, or [`MANUAL`]. Gives an `Event`, which is not active.
+pub const CREATE_EVENT: u64 = 15;
+/// Event [SIGNAL]. Makes it active. It goes back by itself when somebody has waited for it, unless
+/// it is [`MANUAL`].
+pub const SIGNAL: u64 = 16;
+/// Event [SIGNAL]. It is not active any more.
+pub const CLEAR: u64 = 17;
+
+/// Gives the two sides of a `Channel`, one in each half of the value. What is sent in one arrives
+/// at the other. A side is closed when nobody has it.
+pub const CREATE_CHANNEL: u64 = 18;
+/// Channel [WRITE], address of a [`Letter`]. Its handles [SEND] stop being of this program. If the
+/// call fails, they do not. A channel cannot be sent through itself.
+pub const SEND: u64 = 19;
+/// Channel [READ], address for a [`Letter`], limit. Gives a `Reply` if the sender waits for an
+/// answer, or 0. If there is no memory for the handles, the message stays in the channel.
+pub const RECEIVE: u64 = 20;
+/// Channel [WRITE], address of a [`Letter`], limit. The same as [`SEND`], but it waits for the
+/// answer, which goes in the same place. Meanwhile, who has the message is as important as this
+/// thread. If there is an error and the letter is empty, it was sent, and nobody knows whether it
+/// did anything. Otherwise the letter is as it was, and its handles still are of this program.
+pub const CALL: u64 = 21;
+/// Reply [WRITE], address of a [`Letter`]. Afterwards, there is no reply any more. If the call fails
+/// there still is, and the handles of the letter still are of this program.
+pub const REPLY: u64 = 22;
+
+/// [`ANY`] or [`ALL`], address of a list of [`Condition`], how many, limit. Gives the position of
+/// what ended the wait: the first of the list, if there were several.
+pub const WAIT: u64 = 23;
+/// Address, how many, and who the others will wait for: 0 for nobody, a thread [WAIT], or
+/// [`FIRST_WOKEN`]. Wakes up threads that wait for something to change there, in the order in which
+/// they came, and gives how many. What counts is the memory and not the address, so they can be of
+/// other programs.
+pub const WAKE: u64 = 24;
+/// Address, value, size of the value, how many, another address, and who those there will wait for,
+/// as in [`WAKE`]. If the value is still there, wakes up as many threads as the lower half of the
+/// fourth number says, and makes others wait for the other address, up to its upper half. Gives how
+/// many of each, in the same way.
+pub const REQUEUE: u64 = 25;
+/// Thread [CONTROL]. Its wait ends with an error or, if it is not waiting, the next one does.
+pub const INTERRUPT: u64 = 26;
+
+/// The highest number.
+pub const LAST_CALL: u64 = INTERRUPT;
+
+/// For [`START_THREAD`]: work that nobody is waiting for.
+pub const BACKGROUND: u64 = 1;
+/// For [`CREATE_EVENT`]: it is active until [`CLEAR`], so everybody can see it.
+pub const MANUAL: u64 = 1;
+/// For [`WAKE`]: the first thread that wakes up. It cannot be a handle.
+pub const FIRST_WOKEN: u64 = 2;
+
+pub const NOW: u64 = 0;
+pub const NEVER: u64 = u64::MAX;
+
+/// For [`WAIT`]: until something in the list is ready. Only that changes: an event that goes back by
+/// itself does. With an empty list, there is only the limit.
+pub const ANY: u64 = 0;
+/// For [`WAIT`]: until everything is ready at the same instant. Before that, nothing changes. The
+/// list cannot be empty, nor have addresses.
+pub const ALL: u64 = 1;
+
+/// The longest list for [`WAIT`].
+pub const MAX_CONDITIONS: usize = 128;
+
+/// Something to wait for.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(C)]
+pub struct Condition {
+    pub kind: ConditionKind,
+    /// [WAIT]. With an address, the thread that makes this one wait, or 0. That one will be as
+    /// important as this one, and also as the others that already waited there. It only can be
+    /// said if this is the only condition.
+    pub handle: Handle,
+    /// 0 if there is no address.
+    pub address: u64,
+    pub value: u64,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(transparent)]
+pub struct ConditionKind(pub u32);
+
+impl ConditionKind {
+    /// Of an event.
+    pub const ACTIVE: Self = Self(1);
+    /// Of a process or a thread.
+    pub const ENDED: Self = Self(2);
+    /// Of a channel: there is a message, or there will never be one.
+    pub const MESSAGE: Self = Self(3);
+    /// Of a channel: the other side has room for a message, or is closed.
+    pub const ROOM: Self = Self(4);
+    /// Of a channel, the other side. Of a reply, whoever called does not wait any more.
+    pub const CLOSED: Self = Self(5);
+    /// What there is at the address is not the value, or somebody uses [`WAKE`]. The size of the
+    /// value is 1, 2, 4 or 8 bytes, and the address must be a multiple of it.
+    pub const NOT_SAME_1: Self = Self(6);
+    pub const NOT_SAME_2: Self = Self(7);
+    pub const NOT_SAME_4: Self = Self(8);
+    pub const NOT_SAME_8: Self = Self(9);
+}
+
+/// Messages that fit in each direction of a channel.
+pub const MAX_QUEUED: usize = 64;
+
+/// A message, in the memory of a program. Large things go in a `Memory`.
+#[derive(Clone)]
+#[repr(C)]
+pub struct Letter {
+    /// How many bytes and handles it has. When it is received, the other handles are 0, and the
+    /// other bytes do not change.
+    pub len: u32,
+    pub count: u32,
+    pub handles: [Handle; Self::MAX_HANDLES],
+    pub bytes: [u8; Self::MAX_LEN],
+}
+
+impl Letter {
+    pub const MAX_LEN: usize = 4096;
+    pub const MAX_HANDLES: usize = 16;
+
+    pub const EMPTY: Self =
+        Self { len: 0, count: 0, handles: [Handle(0); Self::MAX_HANDLES], bytes: [0; Self::MAX_LEN] };
+
+    /// Changes what it says. It must fit.
+    pub fn write(&mut self, bytes: &[u8], handles: &[Handle]) {
+        self.bytes[..bytes.len()].copy_from_slice(bytes);
+        self.handles[..handles.len()].copy_from_slice(handles);
+        (self.len, self.count) = (bytes.len() as u32, handles.len() as u32);
+    }
+
+    pub fn bytes(&self) -> &[u8] {
+        &self.bytes[..self.len as usize]
+    }
+
+    pub fn handles(&self) -> &[Handle] {
+        &self.handles[..self.count as usize]
+    }
+}
+
 /// Names an object, but only in the program that received it. No object is 0.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 #[repr(transparent)]
 pub struct Handle(pub u32);
 
@@ -83,7 +232,6 @@ impl Rights {
     pub const READ: Self = Self(1 << 0);
     pub const WRITE: Self = Self(1 << 1);
     pub const EXECUTE: Self = Self(1 << 2);
-    /// For events, which do not exist yet.
     pub const SIGNAL: Self = Self(1 << 3);
     pub const WAIT: Self = Self(1 << 4);
     pub const COPY: Self = Self(1 << 5);
@@ -112,7 +260,11 @@ pub mod first_rights {
     pub const MEMORY: Rights = ANY.and(Rights::READ).and(Rights::WRITE).and(Rights::EXECUTE);
     pub const SPACE: Rights = ANY.and(Rights::CONTROL);
     pub const PROCESS: Rights = ANY.and(Rights::CONTROL).and(Rights::WAIT);
-    pub const THREAD: Rights = ANY.and(Rights::WAIT);
+    pub const THREAD: Rights = ANY.and(Rights::CONTROL).and(Rights::WAIT);
+    pub const EVENT: Rights = ANY.and(Rights::SIGNAL).and(Rights::WAIT);
+    pub const CHANNEL: Rights = ANY.and(Rights::READ).and(Rights::WRITE).and(Rights::WAIT);
+    /// There can only be one.
+    pub const REPLY: Rights = Rights::SEND.and(Rights::WRITE).and(Rights::WAIT);
 }
 
 /// How a process or a thread is doing: why it ended in the upper half, and a detail in the lower.
@@ -158,4 +310,14 @@ impl Error {
     pub const OUT_OF_MEMORY: Self = Self(7);
     /// The process has ended, or is about to.
     pub const ENDED: Self = Self(8);
+    /// It was not ready before the limit.
+    pub const TIMED_OUT: Self = Self(9);
+    /// Somebody interrupted this thread.
+    pub const INTERRUPTED: Self = Self(10);
+    /// The channel has no room for more messages.
+    pub const FULL: Self = Self(11);
+    /// The other side of the channel is closed, or there will be no answer, or nobody wants it.
+    pub const CLOSED: Self = Self(12);
+    /// The value at the address is another one.
+    pub const CHANGED: Self = Self(13);
 }

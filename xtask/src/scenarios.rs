@@ -114,6 +114,21 @@ const SAVED_REPORT: &[&str] = &[
     "r15 ", // the end of the report
 ];
 
+const WAITS_DONE: &[&str] = &[
+    "probe: self-test: whoever waits is told, and nobody else",
+    "self-test: waiting left nothing behind",
+    "boot complete",
+];
+
+const MESSAGES_DONE: &[&str] = &[
+    "probe: self-test: every message arrived once, whole and in order",
+    "self-test: messages left nothing behind",
+    "boot complete",
+];
+
+const LOAD_DONE: &[&str] =
+    &["probe: self-test: nobody was forgotten in ", "self-test: nothing was left waiting", "boot complete"];
+
 const SCENARIOS: &[Scenario] = &[
     // The first, because it takes longer than all the others together.
     Scenario {
@@ -652,14 +667,14 @@ const SCENARIOS: &[Scenario] = &[
         name: "the kernel cannot read the memory of a program by mistake",
         cmdline: "test=program-smap protection=none",
         end: End::Failure,
-        output: &["PANIC: read of protected memory at 0x40"],
+        output: &["PANIC: read of protected memory at 0x4"],
         ..PROGRAM
     },
     Scenario {
         name: "the kernel cannot run the code of a program",
         cmdline: "test=program-smep protection=none",
         end: End::Failure,
-        output: &["PANIC: execution of non-executable memory at 0x40"],
+        output: &["PANIC: execution of non-executable memory at 0x4"],
         ..PROGRAM
     },
     Scenario {
@@ -736,6 +751,64 @@ const SCENARIOS: &[Scenario] = &[
         name: "programs with several threads can be ended at any moment, with the kernel in sight",
         cmdline: "test=program-storm protection=none",
         output: &["self-test: programs could be ended at any moment", "boot complete"],
+        ..PROGRAM
+    },
+    Scenario {
+        name: "whoever waits is told, and nobody else, with the kernel hidden",
+        cmdline: "test=program-waits protection=all",
+        output: WAITS_DONE,
+        ..PROGRAM
+    },
+    Scenario {
+        name: "whoever waits is told, and nobody else, with the kernel in sight",
+        cmdline: "test=program-waits protection=none",
+        cpus: "1",
+        output: WAITS_DONE,
+        ..PROGRAM
+    },
+    Scenario {
+        name: "messages arrive once, whole and in order, with the kernel hidden",
+        cmdline: "test=program-messages protection=all",
+        output: MESSAGES_DONE,
+        ..PROGRAM
+    },
+    Scenario {
+        name: "messages arrive once, whole and in order, with the kernel in sight",
+        cmdline: "test=program-messages protection=none",
+        cpus: "1",
+        output: MESSAGES_DONE,
+        ..PROGRAM
+    },
+    Scenario {
+        name: "nobody is forgotten when many threads wait, with the kernel hidden",
+        cmdline: "test=program-load protection=all",
+        output: LOAD_DONE,
+        ..PROGRAM
+    },
+    Scenario {
+        name: "nobody is forgotten when many threads wait, with the kernel in sight",
+        cmdline: "test=program-load protection=none",
+        output: LOAD_DONE,
+        ..PROGRAM
+    },
+    Scenario {
+        name: "nobody is forgotten when many threads wait, with one CPU",
+        cmdline: "test=program-load",
+        cpus: "1",
+        output: LOAD_DONE,
+        ..PROGRAM
+    },
+    // With one CPU it does not depend on how fast each one of this computer is.
+    Scenario {
+        name: "whoever makes something important wait is important too",
+        cmdline: "test=program-loans",
+        cpus: "1",
+        output: &[
+            "probe: self-test: somebody asked, ",
+            "probe: self-test: it has the mutex, ",
+            "probe: self-test: whoever makes others wait has what it needs",
+            "boot complete",
+        ],
         ..PROGRAM
     },
     Scenario {

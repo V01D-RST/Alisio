@@ -5,11 +5,16 @@ use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use alisio_abi::probe::*;
 use alisio_abi::program::*;
+use system::messages::{ask, create_channel, receive, send};
 use system::objects::*;
+use system::waits::{create_event, on};
 use system::{call, exit, log};
 
+use crate::team::{close_all, soon};
+use crate::{load, messages, waits};
+
 /// Exits at once, with the detail as its code.
-const EXITS: u64 = CHILDREN;
+pub const EXITS: u64 = CHILDREN;
 /// Its handle is for memory that it can only read, and to copy. The detail is a handle that its
 /// parent has.
 const SNOOPS: u64 = CHILDREN + 1;
@@ -18,14 +23,26 @@ const WRITES: u64 = CHILDREN + 2;
 const NEVER_ENDS: u64 = CHILDREN + 3;
 /// Only its thread ends.
 const LEAVES: u64 = CHILDREN + 4;
+/// Ends with the first number that is not 0 at the start of the memory that its parent has left.
+pub const WAITS_FOR_WORD: u64 = CHILDREN + 5;
+/// Waits for ever.
+pub const WAITS_FOR_NOTHING: u64 = CHILDREN + 6;
+/// The same, for the answer to a message in its channel.
+pub const WAITS_FOR_ANSWER: u64 = CHILDREN + 7;
+/// Answers all that comes to its channel, until the other side is closed.
+pub const ANSWERS: u64 = CHILDREN + 8;
+/// Receives a call and ends without answering.
+pub const IGNORES: u64 = CHILDREN + 9;
+/// Counts in the memory that it shares with its parent, one at a time.
+pub const SHARES: u64 = CHILDREN + 10;
 
-const PAGE: u64 = 4096;
+pub const PAGE: u64 = 4096;
 pub const RW: Rights = Rights::READ.and(Rights::WRITE);
 pub const RX: Rights = Rights::READ.and(Rights::EXECUTE);
 
 /// Addresses that nothing else uses.
-const HERE: u64 = 0x5000_0000;
-const THERE: u64 = 0x6000_0000;
+pub const HERE: u64 = 0x5000_0000;
+pub const THERE: u64 = 0x6000_0000;
 
 pub fn be_a_child(what: u64, detail: u64, given: Handle) {
     match what {
@@ -36,14 +53,26 @@ pub fn be_a_child(what: u64, detail: u64, given: Handle) {
             spin_loop();
         },
         LEAVES => exit_thread(),
+        WAITS_FOR_WORD => waits::wait_for_word(),
+        WAITS_FOR_NOTHING => {
+            system::waits::wait_any(&[], NEVER).expect("nothing ends this");
+        }
+        WAITS_FOR_ANSWER => messages::wait_for_answer(given),
+        ANSWERS => messages::answer_all(given),
+        IGNORES => messages::ignore(given),
+        SHARES => load::count_together(HERE),
         _ => panic!("nobody knows how to be the child {what}"),
     }
 }
+
+static EMPTY: Letter = Letter::EMPTY;
 
 /// Every call that takes a handle, with one that is not of this program.
 fn check_that_nothing_accepts(handle: Handle, expected: Error) {
     let number: u64 = handle.0.into();
     let read = Rights::READ.0.into();
+    let letter = &raw const EMPTY as u64;
+    let condition = on(ConditionKind::ACTIVE, handle);
     for (call_number, arguments) in [
         (CLOSE, [number, 0, 0, 0, 0, 0]),
         (COPY, [number, 0, 0, 0, 0, 0]),
@@ -53,7 +82,20 @@ fn check_that_nothing_accepts(handle: Handle, expected: Error) {
         (START_THREAD, [number, 0, 0, 0, 0, 0]),
         (KILL, [number, 0, 0, 0, 0, 0]),
         (STATUS, [number, 0, 0, 0, 0, 0]),
+        (SIGNAL, [number, 0, 0, 0, 0, 0]),
+        (CLEAR, [number, 0, 0, 0, 0, 0]),
+        (SEND, [number, letter, 0, 0, 0, 0]),
+        (RECEIVE, [number, letter, NOW, 0, 0, 0]),
+        (CALL, [number, letter, NOW, 0, 0, 0]),
+        (REPLY, [number, letter, 0, 0, 0, 0]),
+        (WAIT, [ANY, &raw const condition as u64, 1, NOW, 0, 0]),
+        (WAKE, [letter, 1, number, 0, 0, 0]),
+        (REQUEUE, [letter, 0, 4, 1, letter, number]),
+        (INTERRUPT, [number, 0, 0, 0, 0, 0]),
     ] {
+        if matches!(call_number, WAKE | REQUEUE) && number == 0 {
+            continue; // it means nobody
+        }
         // SAFETY: they must do nothing.
         let answer = unsafe { call(call_number, arguments) };
         assert_eq!(answer, Err(expected), "call {call_number} with {handle:x?}");
@@ -82,13 +124,13 @@ unsafe extern "C" {
 }
 
 /// Starts this same program again, in another process. `space` is the one of this program.
-fn start_child(space: Handle, what: u64, detail: u64, given: Option<Handle>) -> Handle {
+pub fn start_child(space: Handle, what: u64, detail: u64, given: Option<Handle>) -> Handle {
     let child = create_space().expect("there is memory");
     start_child_in(child, space, what, detail, given)
 }
 
 /// The same, in a space that may have something more.
-fn start_child_in(child: Handle, space: Handle, what: u64, detail: u64, given: Option<Handle>) -> Handle {
+pub fn start_child_in(child: Handle, space: Handle, what: u64, detail: u64, given: Option<Handle>) -> Handle {
     let [rodata, data, end] =
         [&raw const __rodata_start, &raw const __data_start, &raw const __end].map(|symbol| symbol as u64);
     for (start, end, access) in [(0x40_0000, rodata, RX), (rodata, data, Rights::READ), (data, end, RW)] {
@@ -113,21 +155,20 @@ fn start_child_in(child: Handle, space: Handle, what: u64, detail: u64, given: O
     let process = create_process(child).expect("there is memory");
     close(child).expect("it is open");
     let number = what | detail << DETAIL_SHIFT;
+    let code = crate::_start as *const () as u64;
     // SAFETY: it is another program.
-    let thread =
-        unsafe { start_thread(process, crate::_start as *const () as u64, STACK_END, number, given) };
+    let thread = unsafe {
+        start_thread(process, Start { code, stack: STACK_END, number, given, is_background: false })
+    };
     close(thread.expect("it is right")).expect("it is open");
     process
 }
 
-/// STUB: waiting without using the CPU needs channels and events, which do not exist yet.
 fn wait_for(handle: Handle) -> Status {
-    loop {
-        match status(handle).expect("it allows it") {
-            Status::NOT_ENDED => spin_loop(),
-            status => return status,
-        }
-    }
+    system::waits::wait_for(ConditionKind::ENDED, handle, soon()).expect("it ends soon");
+    let status = status(handle).expect("it allows it");
+    assert_ne!(status, Status::NOT_ENDED);
+    status
 }
 
 pub fn use_them(process: Handle, space: Handle) {
@@ -173,7 +214,7 @@ fn check_rights(process: Handle, space: Handle) {
     assert_eq!(create_process(weak_space).map(drop), denied);
     assert_eq!(kill(weak_process), denied);
     // SAFETY: as above.
-    assert_eq!(unsafe { start_thread(weak_process, 0, 0, 0, None) }.map(drop), denied);
+    assert_eq!(unsafe { start_thread(weak_process, Start::default()) }.map(drop), denied);
     assert_eq!(status(weak_process), Ok(Status::NOT_ENDED));
     assert_eq!(status(without(process, first_rights::PROCESS, Rights::WAIT)).map(drop), denied);
     for (right, access) in [(Rights::READ, Rights::READ), (Rights::WRITE, RW), (Rights::EXECUTE, RX)] {
@@ -181,9 +222,15 @@ fn check_rights(process: Handle, space: Handle) {
     }
     assert_eq!(copy(weak_memory(Rights::COPY), Rights::NONE).map(drop), denied);
     // SAFETY: as above.
-    let sent = unsafe { start_thread(process, 0, 0, 0, Some(weak_memory(Rights::SEND))) };
+    let sent = unsafe {
+        start_thread(process, Start { given: Some(weak_memory(Rights::SEND)), ..Start::default() })
+    };
     assert_eq!(sent.map(drop), denied);
     assert_eq!(copy(space, Rights(1 << 8)).map(drop), Err(Error::BAD_ARGUMENT));
+
+    // SAFETY: as above.
+    let started = unsafe { call(START_THREAD, [process.0.into(), 0, 0, 0, 0, 2]) };
+    assert_eq!(started, Err(Error::BAD_ARGUMENT), "there is no such importance");
 
     check_kinds(memory, space, process);
 }
@@ -200,7 +247,7 @@ fn check_kinds(memory: Handle, space: Handle, process: Handle) {
         assert_eq!(kill(not_process), wrong);
         assert_eq!(status(not_process).map(drop), wrong);
         // SAFETY: as above.
-        assert_eq!(unsafe { start_thread(not_process, 0, 0, 0, None) }.map(drop), wrong);
+        assert_eq!(unsafe { start_thread(not_process, Start::default()) }.map(drop), wrong);
     }
     assert_eq!(map(space, HERE, space, 0, PAGE, Rights::READ), wrong);
 }
@@ -290,7 +337,7 @@ fn check_children(space: Handle) {
         assert_eq!(status(child), Ok(Status::exited(code)));
         let memory = create_memory(PAGE).expect("there is memory");
         // SAFETY: it must do nothing.
-        let thread = unsafe { start_thread(child, 0, 0, 0, Some(memory)) };
+        let thread = unsafe { start_thread(child, Start { given: Some(memory), ..Start::default() }) };
         assert_eq!(thread, Err(Error::ENDED));
         assert_eq!(close(memory), Ok(()), "it was not sent");
         close(child).expect("it is open");
@@ -334,7 +381,18 @@ pub fn fill_the_table(space: Handle) {
     let memory = create_memory(PAGE).expect("there is memory");
     let process = create_process(create_space().expect("there is memory")).expect("there is memory");
     // SAFETY: it is another program, which ends at once because it has no code.
-    let send = |handle| unsafe { start_thread(process, HERE, 0, 0, Some(handle)) };
+    let give = |handle| unsafe {
+        start_thread(process, Start { code: HERE, given: Some(handle), ..Start::default() })
+    };
+    let [left, right] = create_channel().expect("there is memory");
+    let [client, server] = create_channel().expect("there is memory");
+    let child = start_child(space, ANSWERS, 0, Some(server));
+    let [asked, answerer] = create_channel().expect("there is memory");
+    let waiting = start_child(space, WAITS_FOR_ANSWER, 0, Some(asked));
+    let mut letter = Letter::EMPTY;
+    let [one, two] = [(); 2].map(|()| create_event(0).expect("there is memory"));
+    letter.write(b"both", &[one, two]);
+    send(left, &letter).expect("there is room");
     let mut last = memory;
     let mut count = 0;
     while let Ok(copy) = copy(memory, first_rights::MEMORY) {
@@ -344,14 +402,44 @@ pub fn fill_the_table(space: Handle) {
     assert!(count > 60_000, "only {count} handles");
     let full = Err(Error::OUT_OF_MEMORY);
     assert_eq!(create_memory(PAGE), full);
-    assert_eq!(send(last), full);
+    assert_eq!(give(last), full);
     assert_eq!(map(space, HERE, last, 0, PAGE, Rights::READ), Ok(()), "it is still here");
     // One goes, and another comes.
     close(memory).expect("it is open");
-    send(last).expect("there is room for a thread");
+    give(last).expect("there is room for a thread");
     assert_eq!(close(last), Err(Error::BAD_HANDLE), "it was sent");
-    create_memory(PAGE).expect("there is room where it was");
+    let last = create_memory(PAGE).expect("there is room where it was");
     assert_eq!(create_memory(PAGE), full);
+
+    // What goes to another program makes room for what comes.
+    letter.write(b"1234", &[last]);
+    assert_eq!(ask(client, &mut letter, soon()), Ok(()));
+    assert_eq!((letter.bytes(), letter.handles().len()), (&b"4321"[..], 1));
+    let last = letter.handles()[0];
+
+    // For one, but not for two.
+    assert_eq!(create_channel(), full.map(|handle: Handle| [handle; 2]));
+    assert_eq!(receive(right, &mut letter, NOW), full.map(Some));
+    close(last).expect("it is open");
+    assert_eq!(create_channel(), full.map(|handle: Handle| [handle; 2]));
+    assert_eq!(receive(right, &mut letter, NOW), full.map(Some));
+    let last = create_event(0).expect("they have not taken it");
+    assert_eq!(create_event(0), full);
+    close_all([last, child]);
+    assert_eq!(receive(right, &mut letter, NOW), Ok(None), "it was still in the channel");
+    assert_eq!(letter.bytes(), b"both");
+    close_all([letter.handles()[0], letter.handles()[1]]);
+    let [last, _] = create_channel().expect("there is room for two");
+    assert_eq!(create_channel(), full.map(|handle: Handle| [handle; 2]));
+
+    // What is needed to answer also takes a place.
+    system::waits::wait_for(ConditionKind::MESSAGE, answerer, soon()).expect("it asks");
+    assert_eq!(receive(answerer, &mut letter, NOW), full.map(Some));
+    close(last).expect("it is open");
+    let reply = receive(answerer, &mut letter, NOW).expect("it was still in the channel");
+    assert_eq!(create_event(0), full);
+    kill(waiting).expect("it is a process");
+    system::waits::wait_for(ConditionKind::CLOSED, reply.expect("it asks"), soon()).expect("it ends");
 }
 
 /// What two threads of the same program share.
@@ -378,8 +466,10 @@ pub fn start_second(
     let given = Some(stack);
     // As after a call, which is how a function finds it.
     let stack_end = address + STACK_SIZE - 8;
+    let start =
+        Start { code: code as *const () as u64, stack: stack_end, number, given, is_background: false };
     // SAFETY: the function never returns, and the stack is only for it.
-    unsafe { start_thread(process, code as *const () as u64, stack_end, number, given) }.expect("it is right")
+    unsafe { start_thread(process, start) }.expect("it is right")
 }
 
 fn check_threads(process: Handle, space: Handle) {

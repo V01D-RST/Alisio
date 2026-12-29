@@ -80,6 +80,11 @@ fn has_room(pages: &PageAllocator, wanted: u64) -> bool {
 /// nothing for the kernel.
 pub struct Room(u64);
 
+#[cfg(feature = "qemu")]
+pub fn promised() -> u64 {
+    PROMISED.load(Ordering::Relaxed)
+}
+
 impl Room {
     /// The most that a call needs for small things: the stack of a thread, page tables, objects,
     /// and lists of up to 32 KiB. [`KernelPages`] looks after larger ones.

@@ -8,6 +8,13 @@ pub fn scale(value: u64, by: u64, over: u64) -> u64 {
     scaled.try_into().unwrap_or(u64::MAX)
 }
 
+/// The first `value` of the other clock for which this one says at least that: [`scale`] backwards,
+/// so `by` and `over` are the same as there. `None` if there is no such number.
+pub fn first_reaching(scaled: u64, by: u64, over: u64) -> Option<u64> {
+    let value = (u128::from(scaled) * u128::from(over)).div_ceil(u128::from(by));
+    value.try_into().ok()
+}
+
 /// What another clock said, and the clock of the CPU right before and after asking.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Reading {
@@ -64,6 +71,21 @@ mod tests {
         // A century in nanoseconds: the product takes more than 64 bits.
         assert_eq!(scale(3_155_760_000_000_000_000, 3_000_000_000, 1_000_000_000), 9_467_280_000_000_000_000);
         assert_eq!(scale(u64::MAX, 3, 2), u64::MAX); // it does not fit
+    }
+
+    #[test]
+    fn a_time_is_reached_as_soon_as_it_can_and_never_before() {
+        const NANOSECONDS: u64 = 1_000_000_000;
+        for hz in [1_900_000_000, 2_111_998_123, 2_496_000_000, 3_000_000_000, 999_999_937] {
+            for limit in (1..10_000).chain((1 << 50)..(1 << 50) + 10_000) {
+                let first = first_reaching(limit, NANOSECONDS, hz).unwrap();
+                assert!(scale(first, NANOSECONDS, hz) >= limit, "{limit} at {hz} Hz is too early");
+                assert!(scale(first - 1, NANOSECONDS, hz) < limit, "{limit} at {hz} Hz is too late");
+            }
+        }
+        assert_eq!(first_reaching(0, 1, 3), Some(0));
+        assert_eq!(first_reaching(u64::MAX, 2, 3), None);
+        assert_eq!(first_reaching(u64::MAX, 3, 3), Some(u64::MAX));
     }
 
     /// The other clock advances once every `period` ticks, and something else may delay

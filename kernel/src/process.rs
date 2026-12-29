@@ -5,6 +5,7 @@
 //! how it ended.
 
 use alloc::sync::Arc;
+use alloc::vec::Vec;
 use core::fmt;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
@@ -13,6 +14,7 @@ use alisio_arch::gateway::{CALL, Registers, Stop};
 use alisio_kcore::exception::Exception;
 use alisio_kcore::handles::HandleTable;
 use alisio_kcore::scheduler::{Importance, ThreadId};
+use alisio_kcore::waits::End;
 
 use crate::calls::{self, Caller};
 use crate::console::println;
@@ -20,7 +22,8 @@ use crate::interrupts;
 use crate::lock::Lock;
 use crate::program::Presence;
 use crate::space::{Memory, Space};
-use crate::threads;
+use crate::waits::{Channel, Event, Message, Parcel, Reply, Waiter};
+use crate::{threads, waits};
 
 /// What a handle can lead to.
 #[derive(Clone)]
@@ -29,6 +32,9 @@ pub enum Object {
     Space(Arc<Space>),
     Process(Arc<Process>),
     Thread(Arc<Thread>),
+    Event(Arc<Event>),
+    Channel(Arc<Channel>),
+    Reply(Arc<Reply>),
 }
 
 /// How a program ended.
@@ -97,6 +103,8 @@ pub struct Process {
     state: Lock<State>,
     /// So that its threads find out soon.
     is_ending: AtomicBool,
+    /// Active once it is over.
+    pub over: Arc<Event>,
 }
 
 struct State {
@@ -104,6 +112,8 @@ struct State {
     space: Option<Arc<Space>>,
     /// Those that have not ended, even if they have not started yet.
     threads: usize,
+    /// Those that have started. There is always room here for all of them.
+    running: Vec<ThreadId>,
     /// Whether any thread has ended. A process without threads that never had one is waiting for
     /// the first.
     has_run: bool,
@@ -114,34 +124,54 @@ struct State {
     waiter: Option<ThreadId>,
 }
 
-/// One of the threads of a process, for those that want to know about it.
-#[derive(Default)]
+/// One of the threads of a process, for itself and for those that want to know about it.
 pub struct Thread {
+    pub importance: Importance,
+    pub waiter: Arc<Waiter>,
     has_ended: AtomicBool,
+    /// Active once it has ended.
+    pub over: Arc<Event>,
 }
 
 impl Thread {
+    pub fn new(importance: Importance) -> Self {
+        Self {
+            importance,
+            waiter: Arc::new(Waiter::new(importance)),
+            has_ended: AtomicBool::new(false),
+            over: Arc::new(Event::new(false)),
+        }
+    }
+
     pub fn status(&self) -> Status {
         if self.has_ended.load(Ordering::Acquire) { Status::ENDED } else { Status::NOT_ENDED }
     }
 }
 
 impl Process {
-    /// Without threads nor handles, but with room for the first two.
+    /// Without threads nor handles, but with room for the first ones.
     pub fn new(name: Name, space: Arc<Space>) -> Result<Self, Error> {
         static LAST: AtomicU64 = AtomicU64::new(0);
         let mut handles = HandleTable::new(LAST.fetch_add(1, Ordering::Relaxed));
-        handles.reserve(2)?;
+        handles.reserve(1)?;
+        let mut running = Vec::new();
+        running.try_reserve(1).map_err(|_| Error::OUT_OF_MEMORY)?;
         let state = State {
             space: Some(space),
             threads: 0,
+            running,
             has_run: false,
             ending: None,
             is_over: false,
             waiter: None,
         };
-        let is_ending = AtomicBool::new(false);
-        Ok(Self { name, handles: Lock::new(handles), state: Lock::new(state), is_ending })
+        let (is_ending, over) = (AtomicBool::new(false), Arc::new(Event::new(false)));
+        Ok(Self { name, handles: Lock::new(handles), state: Lock::new(state), is_ending, over })
+    }
+
+    /// Whether it was decided. Its threads must do nothing more for it.
+    pub fn is_ending(&self) -> bool {
+        self.is_ending.load(Ordering::Acquire)
     }
 
     pub fn status(&self) -> Status {
@@ -152,8 +182,8 @@ impl Process {
         }
     }
 
-    /// Ends it, unless it was already decided how. Its threads stop the next time that they enter
-    /// the kernel: at the latest, when the timer interrupts them.
+    /// Ends it, unless it was already decided how. Its threads stop waiting, or stop the next time
+    /// that they enter the kernel: at the latest, when the timer interrupts them.
     pub fn end(&self, ending: Ending) {
         let mut state = self.state.lock();
         if state.ending.is_some() {
@@ -165,6 +195,13 @@ impl Process {
         drop(state);
         if !has_threads {
             self.finish();
+        }
+        // From the last one, because when one leaves, the last one takes its place. None can come.
+        let mut next = self.state.lock().running.len();
+        while let Some(position) = next.checked_sub(1) {
+            let thread = self.state.lock().running.get(position).copied();
+            thread.into_iter().for_each(threads::wake);
+            next = position;
         }
         // Whoever started the first one tells how it ended.
         if matches!(ending, Ending::Fault { .. }) && self.name.number != 0 {
@@ -178,6 +215,9 @@ impl Process {
         if state.ending.is_some() {
             return Err(Error::ENDED);
         }
+        // As many as can be in there at once.
+        let missing = state.threads + 1 - state.running.len();
+        state.running.try_reserve(missing).map_err(|_| Error::OUT_OF_MEMORY)?;
         state.threads += 1;
         Ok(state.space.clone().expect("it stays until the process ends"))
     }
@@ -204,6 +244,7 @@ impl Process {
         state.is_over = true;
         let waiter = state.waiter.take();
         drop(state);
+        waits::with(|waits| waits.signal(&self.over));
         if let Some(waiter) = waiter {
             threads::wake(waiter);
         }
@@ -230,28 +271,31 @@ impl Process {
         thread: Arc<Thread>,
     ) -> Result<(), Error> {
         let process = self.clone();
+        let importance = thread.importance;
         let job = move || {
-            process.run(space, registers);
-            thread.has_ended.store(true, Ordering::Release);
+            process.run(space, registers, &thread);
             process.leave(true);
         };
         // If there is no memory, everything that the job had is dropped.
-        threads::spawn(Importance::Normal, job).map(drop).map_err(|_| Error::OUT_OF_MEMORY)
+        threads::spawn(importance, job).map(drop).map_err(|_| Error::OUT_OF_MEMORY)
     }
 
-    /// Runs the program in this thread until it does not have to go on.
-    pub fn run(&self, space: Arc<Space>, mut registers: Registers) {
+    /// Runs the program in this thread until it does not have to go on. `thread` is this one.
+    fn run(&self, space: Arc<Space>, mut registers: Registers, thread: &Thread) {
+        let id = threads::current();
+        self.state.lock().running.push(id);
+        waits::with(|waits| waits.start(&thread.waiter, id));
         let mut presence = Presence::new(&space);
         let presence = &raw mut presence;
         // SAFETY: it stays where it is until this thread says that it has gone, and nothing uses
         // it in any other way. The tables have all of the kernel, and `space` stays too.
         unsafe { threads::enter_program(presence) };
-        while !self.is_ending.load(Ordering::Acquire) {
+        while !self.is_ending() {
             // SAFETY: as above, and this is where that program is.
             let (stop, fault_address) = unsafe { Presence::resume(presence, &mut registers) };
             match stop.vector {
                 CALL => {
-                    let caller = Caller { process: self, space: &space };
+                    let caller = Caller { process: self, space: &space, thread };
                     if calls::answer(caller, &mut registers).is_break() {
                         break;
                     }
@@ -265,21 +309,30 @@ impl Process {
             }
         }
         threads::leave_program();
+        waits::with(|waits| waits.end(&thread.waiter));
+        let running = &mut self.state.lock().running;
+        let position = running.iter().position(|running| *running == id);
+        running.swap_remove(position.expect("it is there since it started"));
+        thread.has_ended.store(true, Ordering::Release);
+        waits::with(|waits| waits.signal(&thread.over));
     }
 
-    /// Runs the first thread in this one, and waits for the rest. The program gets its own
-    /// process and its own space, because there is nobody else to give it anything.
+    /// Runs the first thread in this one, and waits for the rest. There is nobody else to give the
+    /// program anything, so it gets a channel with a message that has its process and its space.
     pub fn run_first(self: Arc<Self>, mut registers: Registers) -> Ending {
         // It may have been ended before it could start.
         let Ok(space) = self.join() else { return self.wait() };
-        for (object, rights, register) in [
-            (Object::Process(self.clone()), first_rights::PROCESS, &mut registers.rsi),
-            (Object::Space(space.clone()), first_rights::SPACE, &mut registers.rdx),
-        ] {
-            let handle = self.handles.lock().insert(object, rights).map_err(|(_, e)| e);
-            *register = handle.expect("there is room for two").0.into();
-        }
-        self.run(space, registers);
+        let [own, others] = End::pair().map(|end| Arc::new(Channel(end)));
+        let objects = alloc::vec![
+            (Object::Process(self.clone()), first_rights::PROCESS),
+            (Object::Space(space.clone()), first_rights::SPACE),
+        ];
+        let mut parcel = Parcel::from([Message { bytes: Vec::new(), objects, reply: None }]);
+        waits::with(|waits| waits.send(&others.0, &mut parcel)).expect("there is room for one");
+        drop(others);
+        let handle = self.handles.lock().insert(Object::Channel(own), first_rights::CHANNEL);
+        registers.rsi = handle.map_err(|(_, e)| e).expect("there is room for one").0.into();
+        self.run(space, registers, &Thread::new(Importance::Normal));
         self.leave(true);
         self.wait()
     }

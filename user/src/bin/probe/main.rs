@@ -8,11 +8,17 @@ use core::mem::offset_of;
 
 use alisio_abi::boot::{DIRECT_MAP_BASE, KERNEL_BASE};
 use alisio_abi::probe::*;
-use alisio_abi::program::{ADDRESSES, EXIT, Error, Handle, LOG, LOG_LIMIT, STACK_END, STATUS};
+use alisio_abi::program::{ADDRESSES, EXIT, Error, LAST_CALL, LOG, LOG_LIMIT, STACK_END};
+use system::messages::receive_own;
+use system::objects::{close, to_handle};
 use system::{call, exit, log};
 
+mod load;
+mod messages;
 mod objects;
 mod random;
+mod team;
+mod waits;
 
 #[unsafe(naked)]
 #[unsafe(no_mangle)]
@@ -20,12 +26,15 @@ unsafe extern "sysv64" fn _start() -> ! {
     naked_asm!("xor ebp, ebp", "call {}", "ud2", sym start)
 }
 
-/// `first` and `second` are the handles of the program itself or, in a child, the one that it was
-/// given.
-extern "sysv64" fn start(number: u64, first: u64, second: u64) -> ! {
-    let handle = |number: u64| Handle(number.try_into().expect("handles have 32 bits"));
-    let (first, second) = (handle(first), handle(second));
+extern "sysv64" fn start(number: u64, given: u64) -> ! {
+    let given = to_handle(given);
     let (what, detail) = (number % (1 << DETAIL_SHIFT), number >> DETAIL_SHIFT);
+    if what >= CHILDREN {
+        objects::be_a_child(what, detail, given);
+        exit(0);
+    }
+    let [process, space] = receive_own(given).expect("the kernel left them there");
+    close(given).expect("it is open");
     match what {
         HELLO => {
             log!("hello from the test program");
@@ -34,19 +43,24 @@ extern "sysv64" fn start(number: u64, first: u64, second: u64) -> ! {
         CALLS => make_calls(),
         REGISTERS => keep_registers(detail),
         STACKS => lose_the_stack(),
-        WAIT => {
+        HARDWARE => {
             log!("self-test: waiting for the hardware");
             loop {
                 core::hint::spin_loop();
             }
         }
-        OBJECTS => objects::use_them(first, second),
-        RANDOM => random::call_anything(detail, first, second),
-        HOARD => objects::hoard(second, detail),
-        FULL => objects::fill_the_table(second),
-        STORM => random::call_at_once(detail, first, second),
-        REMOVE => objects::remove_while_in_use(first, second),
-        CHILDREN.. => objects::be_a_child(what, detail, first),
+        OBJECTS => objects::use_them(process, space),
+        RANDOM => random::call_anything(detail, process, space),
+        HOARD => objects::hoard(space, detail),
+        FULL => objects::fill_the_table(space),
+        STORM => random::call_at_once(detail, process, space),
+        REMOVE => objects::remove_while_in_use(process, space),
+        WAITS => waits::use_them(process, space),
+        MESSAGES => messages::use_them(process, space),
+        LOAD => load::share(detail, process, space),
+        LOANS => load::lend(detail, process, space),
+        WAIT_FOR_EVER if detail == 0 => objects::be_a_child(objects::WAITS_FOR_NOTHING, 0, given),
+        WAIT_FOR_EVER => messages::wait_for_answer(to_handle(0)),
         _ => panic!("nobody knows how to do {what}"),
     }
     exit(0)
@@ -55,7 +69,7 @@ extern "sysv64" fn start(number: u64, first: u64, second: u64) -> ! {
 fn make_calls() {
     // SAFETY: at most, they read memory.
     let call = |number, arguments| unsafe { call(number, arguments) };
-    for number in [0, STATUS + 1, 255, 256, LOG | 1 << 32, 1 << 63, u64::MAX] {
+    for number in [0, LAST_CALL + 1, 255, 256, LOG | 1 << 32, 1 << 63, u64::MAX] {
         assert_eq!(call(number, [0; 2]), Err(Error::UNKNOWN_CALL), "call {number:#x}");
     }
     assert_eq!(call(EXIT, [1 << 32, 0]), Err(Error::BAD_ARGUMENT));

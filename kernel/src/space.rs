@@ -19,6 +19,7 @@ use alisio_abi::boot::PAGE_SIZE;
 use alisio_abi::program::{ADDRESSES, Error, Rights};
 use alisio_arch::cpu;
 use alisio_kcore::regions::{Region, Regions};
+use alisio_kcore::waits::Word;
 use alisio_paging::{Access, Caching, LARGE_PAGE_SIZE, MapError, find, for_each_table};
 
 use crate::lock::Lock;
@@ -83,6 +84,8 @@ fn new_root(kernel_side: Option<u64>) -> Result<u64, MapError> {
 
 /// Memory that programs can use, once it is in a space. It can be in several at once.
 pub struct Memory {
+    /// Never repeated, unlike the pages.
+    id: u64,
     /// Physical addresses. They do not change while this exists.
     pages: Vec<u64>,
 }
@@ -102,7 +105,8 @@ impl Memory {
         let mut pages = Vec::new();
         pages.try_reserve_exact(count as usize).map_err(|_| Error::OUT_OF_MEMORY)?;
         pages.extend((0..count).map(|_| room.take_page()));
-        Ok(Self { pages })
+        static LAST: AtomicU64 = AtomicU64::new(0);
+        Ok(Self { id: LAST.fetch_add(1, Ordering::Relaxed) + 1, pages })
     }
 
     pub fn size(&self) -> u64 {
@@ -277,19 +281,49 @@ impl Space {
 
     /// Copies what the program has at `address`.
     pub fn read(&self, address: u64, into: &mut [u8]) -> Result<(), Error> {
-        self.for_each_part(address, into.len(), |memory, part| {
+        self.for_each_part(address, into.len(), Rights::READ, |memory, part| {
             // SAFETY: it is memory of a program, which stays while this uses it. Another CPU
             // could be writing there: nothing depends on what this reads.
             unsafe { into[part.clone()].as_mut_ptr().copy_from_nonoverlapping(memory, part.len()) };
         })
     }
 
+    /// Writes where the program could.
+    pub fn write(&self, address: u64, from: &[u8]) -> Result<(), Error> {
+        self.for_each_part(address, from.len(), Rights::WRITE, |memory, part| {
+            // SAFETY: it is memory of a program, which stays while this uses it, and where the
+            // program can write at any moment.
+            unsafe { memory.copy_from_nonoverlapping(from[part.clone()].as_ptr(), part.len()) };
+        })
+    }
+
+    /// Whether [`Self::write`] could write there now.
+    pub fn check_writable(&self, address: u64, len: usize) -> Result<(), Error> {
+        self.for_each_part(address, len, Rights::WRITE, |_, _| ())
+    }
+
+    /// Which memory the program sees at `address`, where it can read, and its physical address.
+    /// That one is good while somebody has the memory.
+    pub fn find_word(&self, address: u64) -> Result<(Word, u64, Arc<Memory>), Error> {
+        if !ADDRESSES.contains(&address) {
+            return Err(Error::BAD_ADDRESS);
+        }
+        let regions = self.regions.lock();
+        let region = regions.find(address).ok_or(Error::BAD_ADDRESS)?;
+        // As in `for_each_part`.
+        cpu::wait_for_checks();
+        let (offset, memory) = (region.offset_of(address), &region.object.memory);
+        let place = memory.pages[(offset / PAGE_SIZE) as usize] + offset % PAGE_SIZE;
+        Ok((Word { memory: memory.id, offset }, place, memory.clone()))
+    }
+
     /// Goes through memory of the program, page by page: where the kernel sees it, and which
-    /// part of the whole it is.
+    /// part of the whole it is. `needed` is what the program must be able to do there.
     fn for_each_part(
         &self,
         address: u64,
         len: usize,
+        needed: Rights,
         mut visit: impl FnMut(*mut u8, Range<usize>),
     ) -> Result<(), Error> {
         let end = address.checked_add(len as u64).ok_or(Error::BAD_ADDRESS)?;
@@ -302,6 +336,9 @@ impl Space {
             // Until the lock is released, nobody can free it.
             let regions = self.regions.lock();
             let region = regions.find(address).ok_or(Error::BAD_ADDRESS)?;
+            if needed.include(Rights::WRITE) && !region.object.access.writable {
+                return Err(Error::BAD_ADDRESS);
+            }
             // Otherwise the CPU could go on for a moment with a region that does not have it.
             cpu::wait_for_checks();
             let offset = region.offset_of(address);
@@ -339,7 +376,7 @@ impl Space {
     /// Writes even where the program cannot.
     #[cfg(feature = "qemu")]
     pub fn fill(&self, address: u64, with: &[u8]) -> Result<(), Error> {
-        self.for_each_part(address, with.len(), |memory, part| {
+        self.for_each_part(address, with.len(), Rights::READ, |memory, part| {
             // SAFETY: as in `read`.
             unsafe { memory.copy_from_nonoverlapping(with[part.clone()].as_ptr(), part.len()) };
         })

@@ -9,10 +9,12 @@ use core::fmt;
 
 use alisio_abi::program::{self, Error};
 
+pub mod messages;
 pub mod objects;
+pub mod waits;
 
-/// Defines where the program starts: a function that takes the number that it was given, and
-/// returns the code that it ends with, of 32 bits.
+/// Defines where the program starts: a function that takes the number and the handle that it was
+/// given, and returns the code that it ends with, of 32 bits.
 #[macro_export]
 macro_rules! entry {
     ($main:path) => {
@@ -20,8 +22,8 @@ macro_rules! entry {
         #[unsafe(naked)]
         #[unsafe(no_mangle)]
         unsafe extern "sysv64" fn _start() -> ! {
-            extern "sysv64" fn start(number: u64) -> ! {
-                $crate::exit($main(number))
+            extern "sysv64" fn start(number: u64, given: u64) -> ! {
+                $crate::exit($main(number, $crate::objects::to_handle(given)))
             }
             ::core::arch::naked_asm!("xor ebp, ebp", "call {}", "ud2", sym start)
         }

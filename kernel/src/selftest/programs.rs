@@ -39,6 +39,10 @@ pub fn run(test: &str, file: &'static [u8]) {
         "remove" => remove,
         "hoard" => hoard,
         "storm" => storm,
+        "waits" => waits,
+        "messages" => messages,
+        "load" => load_waits,
+        "loans" => |file| expect_success(load(file, LOANS, cpus::working().count() as u64).run()),
         "space" => space_at_once,
         _ => panic!("unknown self-test of programs {test:?}"),
     };
@@ -48,7 +52,7 @@ pub fn run(test: &str, file: &'static [u8]) {
 /// What comes from the hardware finds the CPU in the program, because the kernel does not run
 /// again: there are no other threads, nor other CPUs, and its timer is off.
 fn wait_for_the_hardware(file: &'static [u8]) {
-    let program = load(file, WAIT, 0);
+    let program = load(file, HARDWARE, 0);
     threads::sleep(1000); // so that the timer has just been set
     time::set_alarm(None);
     expect_success(program.run());
@@ -515,6 +519,40 @@ fn storm(file: &'static [u8]) {
     };
     without_leaks(1, || (0..30).for_each(round));
     println!("self-test: programs could be ended at any moment");
+}
+
+fn waits(file: &'static [u8]) {
+    without_leaks(3, || expect_success(load(file, WAITS, 0).run()));
+    [0, 1].into_iter().for_each(|what| wait_with_nothing(file, what));
+    println!("self-test: waiting left nothing behind");
+}
+
+/// If programs kept what they were promised while they wait, a few could leave nothing for the
+/// others.
+fn wait_with_nothing(file: &'static [u8], what: u64) {
+    let program = load(file, WAIT_FOR_EVER, what);
+    let process = program.process.clone();
+    let thread = threads::spawn(Normal, move || assert!(matches!(program.run(), Ending::Killed)));
+    threads::sleep(50_000);
+    // It may take longer to start to wait.
+    let limit = cpu::timestamp() + time::ticks_in(10_000_000);
+    while memory::promised() > 0 {
+        assert!(cpu::timestamp() < limit, "somebody who waits keeps {} pages", memory::promised());
+        threads::sleep(1000);
+    }
+    process.end(Ending::Killed);
+    thread.expect("there is memory").join();
+}
+
+fn messages(file: &'static [u8]) {
+    without_leaks(3, || expect_success(load(file, MESSAGES, 0).run()));
+    println!("self-test: messages left nothing behind");
+}
+
+/// More threads than CPUs wait for each other, in several programs at once.
+fn load_waits(file: &'static [u8]) {
+    without_leaks(1, || at_once(file, 1, LOAD));
+    println!("self-test: nothing was left waiting");
 }
 
 /// Several threads change a space at once. What the CPU would see must be what the kernel

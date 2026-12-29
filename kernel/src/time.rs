@@ -7,7 +7,7 @@ use alisio_arch::apic::{self, LocalApic};
 use alisio_arch::cpu;
 use alisio_arch::port::CpuPorts;
 use alisio_kcore::acpi::{TIMER_HZ, Timer};
-use alisio_kcore::clock::{Reading, lead, scale};
+use alisio_kcore::clock::{Reading, first_reaching, lead, scale};
 use alisio_kcore::cpu::{Cpu, Feature};
 
 use crate::console::println;
@@ -118,6 +118,24 @@ pub unsafe fn start_here() {
 /// Ticks of the clock in that time.
 pub fn ticks_in(microseconds: u64) -> u64 {
     clock().ticks(microseconds)
+}
+
+const NANOSECONDS: u64 = 1_000_000_000;
+
+/// Nanoseconds since the clock started, which is when the computer did.
+pub fn now() -> u64 {
+    scale(cpu::timestamp(), NANOSECONDS, clock().hz)
+}
+
+/// What the clock will say when [`now`] is that. `None` if it never will: the largest number is
+/// centuries away.
+pub fn instant(nanoseconds: u64) -> Option<u64> {
+    first_reaching(nanoseconds, NANOSECONDS, clock().hz)
+}
+
+/// Whether that time is past, if there is one.
+pub fn has_come(time: Option<u64>) -> bool {
+    time.is_some_and(|time| cpu::timestamp() >= time)
 }
 
 /// Asks for an interrupt on this CPU at that time, or for none, instead of the previous one.

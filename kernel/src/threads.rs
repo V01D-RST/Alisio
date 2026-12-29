@@ -208,6 +208,24 @@ pub fn wake(id: ThreadId) {
     reschedule(threads);
 }
 
+/// Like [`wake`], for when something else is locked. Returns whether this CPU has to
+/// [`look_again`] once nothing is.
+pub fn wake_soon(id: ThreadId) -> bool {
+    lock().change(|scheduler, now, call| scheduler.wake(id, now, call))
+}
+
+/// The same, to change what a thread is worth.
+pub fn set_importance(id: ThreadId, importance: Importance) -> bool {
+    lock().change(|scheduler, now, call| scheduler.set_importance(id, importance, now, call))
+}
+
+/// Something may have changed for this CPU.
+pub fn look_again() {
+    let mut threads = lock();
+    threads.look_again();
+    reschedule(threads);
+}
+
 pub fn sleep(microseconds: u64) {
     let until = cpu::timestamp() + time::ticks_in(microseconds);
     while cpu::timestamp() < until {
@@ -312,15 +330,28 @@ impl Threads {
     }
 
     fn wake(&mut self, id: ThreadId) {
-        let (this, now) = (cpus::current().number, cpu::timestamp());
+        if self.change(|scheduler, now, call| scheduler.wake(id, now, call)) {
+            self.look_again();
+        }
+    }
+
+    /// Changes something that can matter to several CPUs, and tells the others. Returns whether
+    /// this one has to look again too. What it runs does not change until then.
+    fn change(&mut self, job: impl FnOnce(&mut Scheduler<Thread>, u64, &mut dyn FnMut(usize))) -> bool {
+        let this = cpus::current().number;
         let mut this_too = false;
-        self.scheduler.wake(id, now, &mut |cpu| {
+        job(&mut self.scheduler, cpu::timestamp(), &mut |cpu| {
             this_too |= cpu == this;
             call(cpu, this);
         });
-        if this_too {
-            self.scheduler.update(this, now, &mut |cpu| call(cpu, this));
-        }
+        this_too
+    }
+
+    /// What this CPU runs can be another thread, so [`reschedule`] must follow before anything is
+    /// unlocked.
+    fn look_again(&mut self) {
+        let this = cpus::current().number;
+        self.scheduler.update(this, cpu::timestamp(), &mut |cpu| call(cpu, this));
     }
 }
 

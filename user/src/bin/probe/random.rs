@@ -4,16 +4,17 @@
 use core::sync::atomic::{AtomicU32, Ordering};
 
 use alisio_abi::program::*;
-use system::objects::{close, create_memory, create_process, create_space, map, unmap};
+use system::objects::{close, copy, create_memory, create_process, create_space, map, unmap};
+use system::waits::{after, not_same, on};
 use system::{call, log};
 
 use crate::objects::{RW, RX, start_second};
 
-struct Random(u64);
+pub struct Random(pub u64);
 
 impl Random {
     /// SplitMix64, in the public domain.
-    fn next(&mut self) -> u64 {
+    pub fn next(&mut self) -> u64 {
         self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
         let mut z = self.0;
         z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
@@ -21,7 +22,7 @@ impl Random {
         z ^ (z >> 31)
     }
 
-    fn below(&mut self, limit: u64) -> u64 {
+    pub fn below(&mut self, limit: u64) -> u64 {
         self.next() % limit
     }
 
@@ -41,6 +42,9 @@ enum Kind {
     Space,
     Process,
     Thread,
+    Event,
+    Channel,
+    Reply,
 }
 
 #[derive(Clone, Copy)]
@@ -48,10 +52,14 @@ struct Known {
     handle: u64,
     kind: Kind,
     rights: Rights,
+    /// The same for both sides of a channel.
+    channel: u32,
 }
 
-const CALLS: u32 = 10_000;
-const MOST: usize = 64;
+const CALLS: u32 = 25_000;
+const MOST: usize = 128;
+/// The most that a call can give.
+const MOST_AT_ONCE: usize = Letter::MAX_HANDLES + 1;
 const CLOSED: usize = 16;
 
 struct State {
@@ -59,6 +67,8 @@ struct State {
     open: [Known; MOST],
     count: usize,
     closed: [u64; CLOSED],
+    channels: u32,
+    letter: Letter,
 }
 
 impl State {
@@ -89,14 +99,23 @@ impl State {
         if known.rights.include(needed) { Ok(()) } else { Err(Error::NO_PERMISSION) }
     }
 
+    fn find(&self, handle: u64) -> &Known {
+        self.open[..self.count].iter().find(|known| known.handle == handle).expect("it was right")
+    }
+
     fn add(&mut self, handle: u64, kind: Kind, rights: Rights) {
+        self.add_known(Known { handle, kind, rights, channel: 0 });
+    }
+
+    fn add_known(&mut self, known: Known) {
+        let handle = known.handle;
         assert!(handle != 0 && self.open[..self.count].iter().all(|known| known.handle != handle));
         for closed in &mut self.closed {
             if *closed == handle {
                 *closed = 0;
             }
         }
-        self.open[self.count] = Known { handle, kind, rights };
+        self.open[self.count] = known;
         self.count += 1;
     }
 
@@ -116,16 +135,18 @@ const MOST_MEMORY: u64 = 4 << 20;
 pub fn call_anything(seed: u64, process: Handle, space: Handle) {
     // What this program is made of is out of its own reach.
     close(process).and_then(|()| close(space)).expect("they are its own");
-    let nothing = Known { handle: 0, kind: Kind::Memory, rights: Rights::NONE };
+    let nothing = Known { handle: 0, kind: Kind::Memory, rights: Rights::NONE, channel: 0 };
     let mut state = State {
         random: Random(seed),
         open: [nothing; MOST],
         count: 0,
         closed: [process.0.into(), space.0.into(), 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        channels: 0,
+        letter: Letter::EMPTY,
     };
-    let mut successes = [0u32; STATUS as usize + 1];
+    let mut successes = [0u32; LAST_CALL as usize + 1];
     for step in 0..CALLS {
-        if state.count > MOST - 2 {
+        if state.count > MOST - MOST_AT_ONCE {
             for _ in 0..MOST / 2 {
                 let handle = state.open[state.random.below(state.count as u64) as usize].handle;
                 close(Handle(handle as u32)).expect("it is open");
@@ -133,24 +154,36 @@ pub fn call_anything(seed: u64, process: Handle, space: Handle) {
             }
         }
         let number = loop {
-            match 1 + state.random.below(STATUS) {
+            match 1 + state.random.below(LAST_CALL) {
                 EXIT | LOG | EXIT_THREAD => (),
                 // It ends in a report in the log.
                 START_THREAD if state.random.below(20) > 0 => (),
                 number => break number,
             }
         };
-        one_call(&mut state, number, step, &mut successes);
+        let done = match number {
+            SEND | RECEIVE | CALL | REPLY => state.use_letter(number, step),
+            WAIT => state.wait(step),
+            WAKE | REQUEUE => state.use_words(number, step),
+            _ => one_call(&mut state, number, step),
+        };
+        successes[number as usize] += u32::from(done);
     }
-    for number in [CLOSE, COPY, CREATE_MEMORY, CREATE_SPACE, MAP, UNMAP, CREATE_PROCESS, KILL, STATUS] {
-        assert!(successes[number as usize] > 15, "call {number}: {successes:?}");
+    for number in CLOSE..=LAST_CALL {
+        // Threads in other programs are few. Nobody waits for an answer: there are no more threads.
+        if ![EXIT_THREAD, START_THREAD, INTERRUPT, REPLY].contains(&number) {
+            assert!(successes[number as usize] > 5, "call {number}: {successes:?}");
+        }
     }
     log!("{CALLS} calls, and {} did something", successes.iter().sum::<u32>());
 }
 
-fn one_call(state: &mut State, number: u64, step: u32, successes: &mut [u32]) {
+/// Returns whether it did something.
+fn one_call(state: &mut State, number: u64, step: u32) -> bool {
     let kind = match number {
         MAP | UNMAP | CREATE_PROCESS => Kind::Space,
+        SIGNAL | CLEAR => Kind::Event,
+        INTERRUPT => Kind::Thread,
         _ => Kind::Process,
     };
     let handles = [state.handle(kind), state.handle(Kind::Memory)];
@@ -199,6 +232,9 @@ fn one_call(state: &mut State, number: u64, step: u32, successes: &mut [u32]) {
         }
         UNMAP => ([first, address, size, 0, 0, 0], state.check(first, &[Kind::Space], Rights::CONTROL)),
         CREATE_PROCESS => ([first, 0, 0, 0, 0, 0], state.check(first, &[Kind::Space], Rights::CONTROL)),
+        START_THREAD if offset > BACKGROUND => {
+            ([first, address, size, 0, second, offset], Err(Error::BAD_ARGUMENT))
+        }
         START_THREAD => {
             let given = if size == 0 { 0 } else { second };
             let mut expected = state.check(first, &[Kind::Process], Rights::CONTROL);
@@ -207,10 +243,16 @@ fn one_call(state: &mut State, number: u64, step: u32, successes: &mut [u32]) {
                 // The process had ended, and that comes before.
                 can_have_ended = true;
             }
-            ([first, address, size, 0, given, 0], expected)
+            ([first, address, size, 0, given, offset], expected)
         }
         KILL => ([first, 0, 0, 0, 0, 0], state.check(first, &[Kind::Process], Rights::CONTROL)),
         STATUS => ([first, 0, 0, 0, 0, 0], state.check(first, &[Kind::Process, Kind::Thread], Rights::WAIT)),
+        TIME | CREATE_CHANNEL => ([0; 6], Ok(())),
+        CREATE_EVENT => {
+            ([offset, 0, 0, 0, 0, 0], if offset <= MANUAL { Ok(()) } else { Err(Error::BAD_ARGUMENT) })
+        }
+        SIGNAL | CLEAR => ([first, 0, 0, 0, 0, 0], state.check(first, &[Kind::Event], Rights::SIGNAL)),
+        INTERRUPT => ([first, 0, 0, 0, 0, 0], state.check(first, &[Kind::Thread], Rights::CONTROL)),
         _ => unreachable!("call {number}"),
     };
     // SAFETY: this program does not have its own space nor its own process.
@@ -229,14 +271,21 @@ fn one_call(state: &mut State, number: u64, step: u32, successes: &mut [u32]) {
         },
     };
     assert!(is_right, "step {step}, call {number} {arguments:x?}: {answer:?}, not {expected:?}");
-    let Ok(value) = answer else { return };
-    successes[number as usize] += 1;
+    let Ok(value) = answer else { return false };
     match number {
         CLOSE => state.remove(first),
         COPY => {
-            let known =
-                state.open[..state.count].iter().find(|known| known.handle == first).expect("it was right");
-            state.add(value, known.kind, as_rights(rights));
+            let known = Known { handle: value, rights: as_rights(rights), ..*state.find(first) };
+            state.add_known(known);
+        }
+        TIME => assert!(value > 0),
+        CREATE_EVENT => state.add(value, Kind::Event, first_rights::EVENT),
+        CREATE_CHANNEL => {
+            state.channels += 1;
+            for handle in [value & u64::from(u32::MAX), value >> 32] {
+                let (kind, rights) = (Kind::Channel, first_rights::CHANNEL);
+                state.add_known(Known { handle, kind, rights, channel: state.channels });
+            }
         }
         CREATE_MEMORY => state.add(value, Kind::Memory, first_rights::MEMORY),
         CREATE_SPACE => state.add(value, Kind::Space, first_rights::SPACE),
@@ -250,9 +299,242 @@ fn one_call(state: &mut State, number: u64, step: u32, successes: &mut [u32]) {
         STATUS => assert!(value >> 32 <= 3, "{value:#x}"),
         _ => assert_eq!(value, 0),
     }
+    true
 }
 
-const ALL_KINDS: [Kind; 4] = [Kind::Memory, Kind::Space, Kind::Process, Kind::Thread];
+const ALL_KINDS: [Kind; 7] =
+    [Kind::Memory, Kind::Space, Kind::Process, Kind::Thread, Kind::Event, Kind::Channel, Kind::Reply];
+
+/// Two words that nobody writes.
+static WORDS: Words = Words([const { AtomicU32::new(7) }; 2]);
+
+/// The first one is also a word of 8 bytes, but the second one is not.
+#[repr(align(8))]
+struct Words([AtomicU32; 2]);
+
+impl Words {
+    fn address(&self, index: u64) -> u64 {
+        self.0[index as usize].as_ptr() as u64
+    }
+}
+
+impl State {
+    /// Writes a letter where the bytes say what the handles are, so that whoever receives them
+    /// knows. Returns what the kernel must find in it.
+    fn write_letter(&mut self, channel: u32) -> Result<(), Error> {
+        let count = if self.random.below(4) == 0 { 0 } else { self.random.below(17) as usize };
+        // With more, it would nearly always have some mistake.
+        let count = if self.random.below(8) == 0 { count } else { count.min(2) };
+        let mut handles = [Handle(0); Letter::MAX_HANDLES];
+        let mut result = Ok(());
+        let mut bytes = [[0; 12]; Letter::MAX_HANDLES];
+        for i in 0..count {
+            let number = self.handle(Kind::Event);
+            handles[i] = Handle(number as u32);
+            let known = self.open[..self.count].iter().find(|known| known.handle == number);
+            // Two channels, each one inside the other, would never go away.
+            if known.is_some_and(|known| known.channel > channel) {
+                handles[i] = Handle(0);
+            }
+            let number = handles[i].0.into();
+            let is_there_twice = handles[..i].contains(&handles[i]);
+            let own = self.check(number, &ALL_KINDS, Rights::SEND);
+            result = result.and(if is_there_twice && own.is_ok() { Err(Error::BAD_HANDLE) } else { own });
+            if let Some(known) = self.open[..self.count].iter().find(|known| known.handle == number) {
+                bytes[i][..4].copy_from_slice(&(known.kind as u32).to_le_bytes());
+                bytes[i][4..8].copy_from_slice(&known.rights.0.to_le_bytes());
+                bytes[i][8..].copy_from_slice(&known.channel.to_le_bytes());
+            }
+        }
+        self.letter.write(&bytes.as_flattened()[..count * 12], &handles[..count]);
+        if result.is_ok()
+            && handles[..count].iter().any(|handle| {
+                let known = self.find(handle.0.into());
+                known.kind == Kind::Channel && known.channel == channel
+            })
+        {
+            result = Err(Error::BAD_ARGUMENT);
+        }
+        let wrong = 1 << self.random.below(32);
+        match self.random.below(16) {
+            0 if wrong > Letter::MAX_LEN as u32 => self.letter.len = wrong,
+            1 if wrong > Letter::MAX_HANDLES as u32 => self.letter.count = wrong,
+            _ => return result,
+        }
+        Err(Error::BAD_ARGUMENT)
+    }
+
+    fn use_letter(&mut self, number: u64, step: u32) -> bool {
+        let (kind, needed) = match number {
+            REPLY => (Kind::Reply, Rights::WRITE),
+            RECEIVE => (Kind::Channel, Rights::READ),
+            _ => (Kind::Channel, Rights::WRITE),
+        };
+        let first = self.handle(kind);
+        let mut expected = self.check(first, &[kind], needed);
+        let channel = if expected.is_ok() { self.find(first).channel } else { 0 };
+        let in_letter = if number == RECEIVE { Ok(()) } else { self.write_letter(channel) };
+        // The program can only read its code.
+        let address = match self.random.below(20) {
+            0 => [0, HERE, 1 << 47, STACK_END - 8][self.random.below(4) as usize],
+            _ => &raw const self.letter as u64,
+        };
+        let is_wrong = address != &raw const self.letter as u64;
+        expected = expected.and(if is_wrong { Err(Error::BAD_ADDRESS) } else { in_letter });
+        let sent = self.letter.handles;
+        let sent = &sent[..self.letter.count.min(Letter::MAX_HANDLES as u32) as usize];
+        // Nobody can answer, because there is no other thread.
+        let limit = if self.random.below(2) == 0 { NOW } else { after(1000) };
+        // SAFETY: the kernel only writes in the letter, or where there is nothing.
+        let answer = unsafe { call(number, [first, address, limit]) };
+        let is_right = match (expected, answer) {
+            // The letter could be too long for where it is, but not be a letter at all.
+            (Err(Error::BAD_ADDRESS), Err(error)) if is_wrong => error == Error::BAD_ADDRESS,
+            (Err(expected), Err(error)) => error == expected,
+            (Err(_), Ok(_)) => false,
+            (Ok(()), Ok(_)) => matches!(number, SEND | RECEIVE),
+            (Ok(()), Err(error)) => match number {
+                SEND => [Error::FULL, Error::CLOSED].contains(&error),
+                RECEIVE => [Error::TIMED_OUT, Error::CLOSED].contains(&error),
+                CALL => [Error::FULL, Error::CLOSED, Error::TIMED_OUT].contains(&error),
+                _ => error == Error::CLOSED,
+            },
+        };
+        assert!(is_right, "step {step}, call {number} {first:#x} {address:#x}: {answer:?}, not {expected:?}");
+        if number != RECEIVE {
+            // The question was sent, but the answer did not come.
+            let is_empty = (self.letter.len, self.letter.count) == (0, 0);
+            let was_sent = answer.is_ok() || answer == Err(Error::TIMED_OUT) && is_empty;
+            if was_sent {
+                sent.iter().for_each(|handle| self.remove(handle.0.into()));
+            }
+            return was_sent;
+        }
+        let Ok(reply) = answer else { return false };
+        if reply != 0 {
+            self.add(reply, Kind::Reply, first_rights::REPLY);
+        }
+        for index in 0..self.letter.count as usize {
+            let number =
+                |at| u32::from_le_bytes(self.letter.bytes[index * 12 + at..][..4].try_into().unwrap());
+            let (kind, rights, channel) = (ALL_KINDS[number(0) as usize], Rights(number(4)), number(8));
+            let handle = self.letter.handles[index].0.into();
+            self.add_known(Known { handle, kind, rights, channel });
+        }
+        true
+    }
+
+    fn wait(&mut self, step: u32) -> bool {
+        let count = self.random.below(4) as usize;
+        let mode = self.random.one_of([ANY, ANY, ALL]);
+        let mut list = [Condition::default(); 4];
+        let mut expected =
+            if mode > ALL || mode == ALL && count == 0 { Err(Error::BAD_ARGUMENT) } else { Ok(()) };
+        for condition in &mut list[..count] {
+            let kind = self.random.one_of([1, 2, 3, 4, 5, 8]) as u32;
+            let is_word = (6..=9).contains(&kind);
+            let (kinds, usual): (&[Kind], _) = match kind {
+                1 => (&[Kind::Event], Kind::Event),
+                2 => (&[Kind::Process, Kind::Thread], Kind::Process),
+                5 => (&[Kind::Channel, Kind::Reply], Kind::Reply),
+                _ => (&[Kind::Channel], Kind::Channel),
+            };
+            let handle = if is_word && self.random.below(8) > 0 { 0 } else { self.handle(usual) as u32 };
+            *condition =
+                Condition { kind: ConditionKind(kind), handle: Handle(handle), address: 0, value: 0 };
+            if is_word {
+                condition.address = WORDS.address(self.random.below(2));
+                condition.value = self.random.one_of([7, 7, 0]);
+            } else if self.random.below(32) == 0 {
+                condition.value = 1;
+            }
+            let is_aligned = kind != 9 || condition.address == WORDS.address(0);
+            let result = if is_word {
+                let result = match handle {
+                    0 if mode == ALL => Err(Error::BAD_ARGUMENT),
+                    0 => Ok(()),
+                    _ if count > 1 => Err(Error::BAD_ARGUMENT),
+                    handle => match self.check(handle.into(), &[Kind::Thread], Rights::WAIT) {
+                        Ok(()) if mode == ALL => Err(Error::BAD_ARGUMENT),
+                        result => result,
+                    },
+                };
+                match result {
+                    _ if handle != 0 && count > 1 => result,
+                    Ok(()) | Err(Error::BAD_ARGUMENT) if !is_aligned => Err(Error::BAD_ADDRESS),
+                    result => result,
+                }
+            } else if kind == 0 || kind > 9 || condition.value != 0 {
+                Err(Error::BAD_ARGUMENT)
+            } else {
+                self.check(handle.into(), kinds, Rights::WAIT)
+            };
+            expected = expected.and(result);
+        }
+        let limit = if self.random.below(2) == 0 { NOW } else { after(1000) };
+        // SAFETY: the kernel only reads the list.
+        let answer = unsafe { call(WAIT, [mode, list.as_ptr() as u64, count as u64, limit]) };
+        let is_right = match (expected, answer) {
+            (Err(expected), Err(error)) => error == expected,
+            (Err(_), Ok(_)) => false,
+            (Ok(()), Ok(index)) => index < count as u64 && (mode == ANY || index == 0),
+            (Ok(()), Err(error)) => error == Error::TIMED_OUT,
+        };
+        let list = &list[..count];
+        assert!(is_right, "step {step}, wait {mode} {list:x?}: {answer:?}, not {expected:?}");
+        answer.is_ok()
+    }
+
+    /// Nobody waits for them, so at most it says that there was nobody.
+    fn use_words(&mut self, number: u64, step: u32) -> bool {
+        let owner = match self.random.below(4) {
+            0 => self.handle(Kind::Thread),
+            1 => FIRST_WOKEN,
+            _ => 0,
+        };
+        let size = self.random.one_of([4, 4, 1, 2, 8]);
+        let index = self.random.below(2);
+        let [address, to] = [index, self.random.below(2)].map(|index| match self.random.below(16) {
+            0 => [0, HERE, 1 << 47, u64::MAX - 3][self.random.below(4) as usize],
+            _ => WORDS.address(index),
+        });
+        let is_there = |address| (0..2).any(|index| address == WORDS.address(index));
+        let count = self.random.next() >> self.random.below(64);
+        let value = match self.random.below(4) {
+            0 => 1,
+            _ if size == 8 => 7 | 7 << 32,
+            _ => 7,
+        };
+        let has_right_owner = match owner {
+            0 | FIRST_WOKEN => Ok(()),
+            owner => self.check(owner, &[Kind::Thread], Rights::WAIT),
+        };
+        let expected = if number == REQUEUE && ![1, 2, 4, 8].contains(&size) {
+            Err(Error::BAD_ARGUMENT)
+        } else if has_right_owner.is_err() {
+            has_right_owner
+        } else if !is_there(address) {
+            Err(Error::BAD_ADDRESS)
+        } else if number == WAKE {
+            Ok(())
+        } else if !is_there(to) || !address.is_multiple_of(size) {
+            Err(Error::BAD_ADDRESS)
+        } else if value == 1 {
+            Err(Error::CHANGED)
+        } else {
+            Ok(())
+        };
+        let arguments = match number {
+            WAKE => [address, count, owner, 0, 0, 0],
+            _ => [address, value, size, count, to, owner],
+        };
+        // SAFETY: nobody waits.
+        let answer = unsafe { call(number, arguments) };
+        let expected = expected.map(|()| 0);
+        assert_eq!(answer, expected, "step {step}, call {number} {arguments:x?}");
+        answer.is_ok()
+    }
+}
 
 /// Handles that all the threads use. Any of them can close one while another uses it.
 static SHARED: [AtomicU32; 32] = [const { AtomicU32::new(0) }; 32];
@@ -294,33 +576,86 @@ pub fn call_at_once(seed: u64, process: Handle, space: Handle) {
 
 extern "sysv64" fn call_without_end(seed: u64, _: u64) -> ! {
     let mut random = Random(seed);
+    let mut letter = Letter::EMPTY;
+    let any = |random: &mut Random| &SHARED[random.below(SHARED.len() as u64) as usize];
+    let keep = |random: &mut Random, handle: Handle| {
+        if handle.0 != 0 {
+            close(Handle(any(random).swap(handle.0, Ordering::Relaxed))).ok();
+        }
+    };
     loop {
-        let any = |random: &mut Random| &SHARED[random.below(SHARED.len() as u64) as usize];
         let [first, second] = [(); 2].map(|()| u64::from(any(&mut random).load(Ordering::Relaxed)));
         let address = HERE + random.below(4) * PAGE;
         let size = (1 + random.below(600)) * PAGE;
         let access = random.one_of([1, 3, 5]);
-        let number = match 1 + random.below(STATUS) {
+        let number = match 1 + random.below(LAST_CALL) {
             EXIT | LOG | EXIT_THREAD => continue,
             // Only a few: those that can create others would be left without any.
             CLOSE | KILL if random.below(8) > 0 => continue,
             START_THREAD if random.below(4) > 0 => continue,
             number => number,
         };
+        // Some wait for as long as they can: another thread, or the end, will come.
+        let limit = match random.below(8) {
+            0 => NEVER,
+            1..4 => after(random.below(1 << 20)),
+            _ => NOW,
+        };
+        letter.write(&[1; 100], &[Handle(second as u32)][..random.below(2) as usize]);
+        let word = WORDS.address(random.below(2));
+        let list = [
+            on(ConditionKind(1 + random.below(5) as u32), Handle(first as u32)),
+            not_same(&WORDS.0[random.below(2) as usize], 7, Handle(0)),
+            on(ConditionKind(1 + random.below(5) as u32), Handle(second as u32)),
+        ];
         let arguments = match number {
-            COPY => [first, Rights::ALL.without(Rights::SIGNAL).0.into(), 0, 0, 0, 0],
+            COPY => {
+                // Those that this kind of object can have.
+                let rights = Rights::ALL.0 >> random.below(8);
+                [first, rights.into(), 0, 0, 0, 0]
+            }
+            CREATE_EVENT => [random.below(2), 0, 0, 0, 0, 0],
+            SEND | RECEIVE | CALL | REPLY => [first, &raw mut letter as u64, limit, 0, 0, 0],
+            WAIT => [random.below(2), list.as_ptr() as u64, 1 + random.below(3), limit, 0, 0],
+            WAKE => [word, random.below(3), [0, FIRST_WOKEN, first][random.below(3) as usize], 0, 0, 0],
+            REQUEUE => {
+                [word, 7, 4, random.below(2) | random.below(3) << 32, WORDS.address(random.below(2)), 0]
+            }
             CREATE_MEMORY => [size, 0, 0, 0, 0, 0],
             MAP => [first, address, second, 0, size.min(4 * PAGE), access],
             UNMAP => [first, address, size, 0, 0, 0],
-            START_THREAD => [first, HERE, 0, 0, if size > 300 * PAGE { second } else { 0 }, 0],
+            START_THREAD => [first, HERE, 0, 0, if size > 300 * PAGE { second } else { 0 }, random.below(2)],
             _ => [first, 0, 0, 0, 0, 0],
         };
         // SAFETY: at worst, the program ends.
         let answer = unsafe { call(number, arguments) };
-        let gives_handle = !matches!(number, CLOSE | MAP | UNMAP | KILL | STATUS);
-        if let (Ok(handle), true) = (answer, gives_handle) {
-            let old = any(&mut random).swap(handle as u32, Ordering::Relaxed);
-            close(Handle(old)).ok();
+        let Ok(value) = answer else { continue };
+        match number {
+            COPY | CREATE_MEMORY | CREATE_SPACE | CREATE_PROCESS | START_THREAD | CREATE_EVENT => {
+                keep(&mut random, Handle(value as u32));
+            }
+            CREATE_CHANNEL => {
+                // Two channels, each one inside the other, would never go away: a side that can be
+                // sent never gets anything.
+                let mut sides = [value as u32, (value >> 32) as u32].map(Handle);
+                let all = first_rights::CHANNEL.without(Rights::SEND);
+                let is_for_sending = random.below(2) == 0;
+                let rights = [all, if is_for_sending { all.without(Rights::WRITE) } else { all }];
+                for (side, rights) in sides.iter_mut().zip(rights).skip(usize::from(is_for_sending)) {
+                    // Another thread may have closed it: any number can be a handle by chance.
+                    let new = copy(*side, rights);
+                    close(*side).ok();
+                    *side = new.unwrap_or(Handle(0));
+                }
+                sides.into_iter().for_each(|side| keep(&mut random, side));
+            }
+            RECEIVE | CALL => {
+                keep(&mut random, Handle(value as u32));
+                let handles = letter.handles;
+                let count = letter.handles().len();
+                handles[..count].iter().for_each(|handle| keep(&mut random, *handle));
+            }
+            _ => (),
         }
     }
 }

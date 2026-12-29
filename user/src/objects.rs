@@ -4,7 +4,7 @@ use alisio_abi::program::*;
 
 use crate::call;
 
-fn to_handle(value: u64) -> Handle {
+pub fn to_handle(value: u64) -> Handle {
     Handle(value.try_into().expect("handles have 32 bits"))
 }
 
@@ -54,18 +54,27 @@ pub fn create_process(space: Handle) -> Result<Handle, Error> {
     unsafe { call(CREATE_PROCESS, [space.0.into()]) }.map(to_handle)
 }
 
+/// How a thread starts.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Start {
+    /// Address of its code.
+    pub code: u64,
+    /// End of its stack.
+    pub stack: u64,
+    pub number: u64,
+    pub given: Option<Handle>,
+    /// Nobody is waiting for what it does. Otherwise, it is as important as this one.
+    pub is_background: bool,
+}
+
 /// # Safety
 /// If it is a thread of this program, it must be able to run that code with that stack.
-pub unsafe fn start_thread(
-    process: Handle,
-    code: u64,
-    stack: u64,
-    number: u64,
-    given: Option<Handle>,
-) -> Result<Handle, Error> {
-    let given = given.map_or(0, |handle| handle.0.into());
+pub unsafe fn start_thread(process: Handle, start: Start) -> Result<Handle, Error> {
+    let given = start.given.map_or(0, |handle| handle.0.into());
+    let importance = if start.is_background { BACKGROUND } else { 0 };
+    let arguments = [process.0.into(), start.code, start.stack, start.number, given, importance];
     // SAFETY: promised by the caller.
-    unsafe { call(START_THREAD, [process.0.into(), code, stack, number, given]) }.map(to_handle)
+    unsafe { call(START_THREAD, arguments) }.map(to_handle)
 }
 
 /// Ends this thread, and the program if there are no others.

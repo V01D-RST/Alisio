@@ -15,7 +15,7 @@ pub const REGISTERS: u64 = 2;
 /// Lets the kernel in while its stack pointer is not that of a stack.
 pub const STACKS: u64 = 3;
 /// Asks for something from outside the machine, and never ends.
-pub const WAIT: u64 = 4;
+pub const HARDWARE: u64 = 4;
 /// Uses objects well and badly, by itself and with other processes.
 pub const OBJECTS: u64 = 5;
 /// Makes thousands of calls with numbers that are right, almost right or anything, and checks
@@ -35,6 +35,19 @@ pub const FULL: u64 = 10;
 /// fault. If it ends with a code, the thread could still use it.
 pub const REMOVE: u64 = 8;
 pub const REMOVED: u64 = 0x1234_5000;
+
+/// Waits for events, for words of memory, and for others to end.
+pub const WAITS: u64 = 11;
+/// Sends messages to itself and to other processes, and answers them.
+pub const MESSAGES: u64 = 12;
+/// Many threads wait for each other in every way. If any of them is not told about something, it
+/// waits until it gives up, and that is a mistake. The detail is the seed.
+pub const LOAD: u64 = 13;
+/// Checks who has the CPU while something important waits for something that is not. The detail is
+/// how many CPUs it has to keep busy.
+pub const LOANS: u64 = 14;
+/// Waits until somebody ends it: for nothing, if the detail is 0, or for an answer.
+pub const WAIT_FOR_EVER: u64 = 15;
 
 /// From here on, what the program does when it is a child of itself.
 pub const CHILDREN: u64 = 100;

@@ -1,7 +1,10 @@
 //! What programs can ask the kernel for: see `alisio_abi::program`.
 //!
 //! First come the mistakes that can be seen in the arguments alone, then the handles, in order,
-//! and then the rest. Whatever uses memory has a [`Room`] for it.
+//! and then the rest. Whatever uses memory has a [`Room`] for it, but not while it waits.
+
+mod messages;
+mod waits;
 
 use alloc::sync::Arc;
 use core::fmt::{self, Write};
@@ -11,11 +14,14 @@ use alisio_abi::boot::PAGE_SIZE;
 use alisio_abi::program::*;
 use alisio_arch::cpu;
 use alisio_arch::gateway::Registers;
+use alisio_kcore::scheduler::Importance;
 
 use crate::console::println;
 use crate::memory::Room;
 use crate::process::{Ending, Object, Process, Thread};
 use crate::space::{Memory, Space};
+use crate::time;
+use crate::waits::{Channel, Event, Reply};
 
 /// The thread that calls.
 #[derive(Clone, Copy)]
@@ -23,6 +29,7 @@ pub struct Caller<'a> {
     pub process: &'a Process,
     /// The one that it sees.
     pub space: &'a Space,
+    pub thread: &'a Thread,
 }
 
 /// Does what the program asks for, and leaves the answer in its registers. Breaks if this thread
@@ -31,7 +38,7 @@ pub fn answer(caller: Caller, registers: &mut Registers) -> ControlFlow<()> {
     let number = registers.rax;
     let arguments = [registers.rdi, registers.rsi, registers.rdx, registers.r10, registers.r8, registers.r9];
     let [a, b, c, d, e, f] = arguments;
-    let result = if number > STATUS {
+    let result = if number > LAST_CALL {
         Err(Error::UNKNOWN_CALL)
     } else {
         // The number chooses where the CPU jumps to, so it must not be used before that.
@@ -46,10 +53,23 @@ pub fn answer(caller: Caller, registers: &mut Registers) -> ControlFlow<()> {
             MAP => caller.map([a, b, c, d, e, f]),
             UNMAP => caller.unmap(a, b, c),
             CREATE_PROCESS => caller.create_process(a),
-            START_THREAD => caller.start_thread([a, b, c, d, e]),
+            START_THREAD => caller.start_thread([a, b, c, d, e, f]),
             EXIT_THREAD => return ControlFlow::Break(()),
             KILL => caller.kill(a),
             STATUS => caller.status(a),
+            TIME => Ok(time::now()),
+            CREATE_EVENT => caller.create_event(a),
+            SIGNAL => caller.signal(a),
+            CLEAR => caller.clear(a),
+            CREATE_CHANNEL => caller.create_channel(),
+            SEND => caller.send(a, b),
+            RECEIVE => caller.receive(a, b, c),
+            CALL => caller.call(a, b, c),
+            REPLY => caller.reply(a, b),
+            WAIT => caller.wait(a, b, c, d),
+            WAKE => caller.wake(a, b, c),
+            REQUEUE => caller.requeue([a, b, c, d, e, f]),
+            INTERRUPT => caller.interrupt(a),
             _ => Err(Error::UNKNOWN_CALL),
         }
     };
@@ -91,7 +111,7 @@ macro_rules! kinds {
         })*
     };
 }
-kinds!(Memory Space Process Thread);
+kinds!(Memory Space Process Thread Event Channel Reply);
 
 impl Caller<'_> {
     fn object<T: Kind>(&self, handle: u64, needed: Rights) -> Result<Arc<T>, Error> {
@@ -178,18 +198,33 @@ impl Caller<'_> {
         self.give(Object::Process(Arc::new(process)), first_rights::PROCESS)
     }
 
-    fn start_thread(&self, [process, code, stack, number, given]: [u64; 5]) -> Answer {
+    fn start_thread(&self, [process, code, stack, number, given, importance]: [u64; 6]) -> Answer {
+        let importance = match importance {
+            0 => self.thread.importance,
+            BACKGROUND => Importance::Background,
+            _ => return Err(Error::BAD_ARGUMENT),
+        };
         let process = self.object::<Process>(process, Rights::CONTROL)?;
         let given = if given == 0 { None } else { Some(to_handle(given)?) };
         let _room = find_room()?;
         // What could be wrong with the other handle comes after this.
         let space = process.join()?;
         let mut registers = Registers { rip: code, rsp: stack, rdi: number, ..Registers::default() };
-        let result = self.send(&process, given, |handle| {
+        // Whoever waits for the answer needs what the new thread does, even before it starts.
+        let pick = |object: &Object| Reply::pick(object).map(|reply| reply.0.clone());
+        let reply = given.and_then(|given| self.process.handles.lock().get(given, Rights::SEND, pick).ok());
+        let set_holder = |holder: &Thread| {
+            if let Some(reply) = &reply {
+                crate::waits::with(|waits| waits.set_holder(reply, Some(&holder.waiter)));
+            }
+        };
+        let result = self.hand_over(&process, given, |handle| {
             registers.rsi = handle.map_or(0, |handle| handle.0.into());
-            let thread = Arc::new(Thread::default());
+            let thread = Arc::new(Thread::new(importance));
             let handle = self.give(Object::Thread(thread.clone()), first_rights::THREAD)?;
+            set_holder(&thread);
             if let Err(e) = process.clone().start_thread(space, registers, thread) {
+                set_holder(self.thread);
                 self.close(handle).ok();
                 return Err(e);
             }
@@ -203,7 +238,7 @@ impl Caller<'_> {
 
     /// Moves a handle, if there is one, to another process, or even to the same one. There it gets
     /// another number, for `job`. If that fails, the handle stays where it was.
-    fn send(
+    fn hand_over(
         &self,
         to: &Process,
         handle: Option<Handle>,
