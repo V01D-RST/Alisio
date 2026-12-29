@@ -92,7 +92,7 @@ pub unsafe fn start(processor: &Cpu, acpi: Option<AcpiClock>, apic: &'static Loc
     // SAFETY: as above.
     let adjustment = processor.has(Feature::TscAdjust).then(|| unsafe { cpu::clock_adjustment() });
     let clock = CLOCK.set(Clock { hz, alarm, adjustment });
-    let elapsed = count_ten_ticks(acpi);
+    let elapsed = measure_ticks(10, acpi);
     let mode = match clock.alarm {
         Alarm::Deadline => "tsc-deadline",
         Alarm::Countdown { .. } => "countdown",
@@ -317,20 +317,22 @@ pub fn on_timer() {
 /// Without a timer, the kernel would stop later on, while waiting for something. It is
 /// better to know why.
 pub fn check() {
-    count_ten_ticks(None);
+    measure_ticks(2, None);
 }
 
-/// Returns the microseconds that 10 ticks of 1 ms took. The time comes from the chipset, if
+/// Returns the microseconds that some ticks of 1 ms took. The time comes from the chipset, if
 /// possible, so that the log shows whether the CPU declares its true frequency.
-fn count_ten_ticks(acpi: Option<AcpiClock>) -> u64 {
+fn measure_ticks(count: u64, acpi: Option<AcpiClock>) -> u64 {
     let clock = clock();
     let acpi_start = acpi.map(|acpi| (acpi, acpi.read()));
     let start = cpu::timestamp();
     start_ticks(1000);
-    while ticks() < 10 {
-        let elapsed = cpu::timestamp() - start;
-        assert!(elapsed < clock.hz, "the timer of CPU {} does not work", cpus::current().number);
-        spin_loop();
+    let mut seen = 0;
+    while seen < count {
+        // A virtual machine on a busy computer can get all of them late, but it gets them.
+        let has_come = wait_until(2_000_000, || ticks() > seen);
+        assert!(has_come, "the timer of CPU {} does not work", cpus::current().number);
+        seen = ticks();
     }
     let elapsed = match acpi_start {
         Some((acpi, start)) => scale(acpi.ticks_since(start).into(), 1_000_000, TIMER_HZ.into()),

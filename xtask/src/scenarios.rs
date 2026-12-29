@@ -513,6 +513,18 @@ const SCENARIOS: &[Scenario] = &[
         output_with_kvm: &["timer: tsc-deadline"],
         ..BOOT
     },
+    // As in a computer that runs too many virtual machines.
+    Scenario {
+        name: "a timer that is always late is not taken for a broken one",
+        cmdline: "test=late-timer",
+        output: &["self-test: a late timer is not a broken one", "boot complete"],
+        ..BOOT
+    },
+    crash(
+        "a timer that stops is reported",
+        "test=dead-timer",
+        &["KERNEL PANIC", "the timer of CPU 0 does not work"],
+    ),
     Scenario {
         name: "interrupts do not disturb the code that they interrupt",
         cmdline: "test=interrupted-registers",
