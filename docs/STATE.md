@@ -18,7 +18,8 @@ Fase actual: **1, kernel**. La fase 0 está cerrada y fusionada.
 | 12. Entrada al sistema y espacios de memoria separados | Hecha |
 | 13. Objetos con permisos | Hecha |
 | 14. Canales, esperas y futex | Hecha |
-| 15 a 17 | Sin empezar, ver [la lista](fase-1-tareas.md) |
+| 15. Dos procesos que se comunican | Hecha |
+| 16 y 17 | Sin empezar, ver [la lista](fase-1-tareas.md) |
 
 ## Funciona
 
@@ -72,10 +73,13 @@ Todo en QEMU y **sin probar en hardware real**.
 - **Planificador:** reparte las CPU según lo que cada hilo ha usado ([decisión 0006](adr/0006-planificador.md)). Probado
   durante un minuto en QEMU, con más hilos que CPU, y con simulaciones de los tres portátiles. Los hilos normales prefieren
   los núcleos P; los de segundo plano, los E.
-- **Programas:** el kernel ejecuta el primero, `\ALISIO\INIT.ELF`, que por ahora saluda y termina. Los demás los crea un
-  programa con llamadas: el de las pruebas lanza copias de sí mismo. Cada uno tiene su memoria y uno o varios hilos, que pueden
-  cambiar de CPU. Sus registros, también los SSE y AVX, se conservan. Probado con 12 programas a la vez en 4 CPU, y sin memoria
+- **Programas:** el kernel ejecuta el primero, `\ALISIO\INIT.ELF`. Los demás los arranca un programa con llamadas, desde
+  `\ALISIO\PROGRAMS.BIN`, que trae el cargador. Cada uno tiene su memoria y uno o varios hilos, que pueden cambiar de CPU. Sus registros, también los SSE y AVX, se conservan. Probado con 12 programas a la vez en 4 CPU, y sin memoria
   suficiente para otro.
+- **Un programa falla y los demás siguen:** en cada arranque, `init` pone en marcha otro programa, le pregunta y recibe la respuesta.
+  Después le pide que falle: `init` recibe un error en vez de esperar para siempre, sabe por qué terminó y pone uno nuevo en su
+  lugar. Probado también con cientos de programas que fallan de 13 formas mientras cuatro hilos les preguntan: cada pregunta acaba
+  con su respuesta o con un error, y toda la memoria vuelve.
 - **Llamadas al sistema:** con `SYSCALL`, como dice la decisión 0007. Hay 26. Un número desconocido, una dirección que no es del
   programa o un argumento erróneo devuelven un error.
 - **Objetos con permisos:** proceso, hilo, memoria, espacio de memoria, evento, canal y respuesta. Un programa solo puede usar los
@@ -138,7 +142,9 @@ Todo en QEMU y **sin probar en hardware real**.
 - **Coste de las protecciones, sin medir:** en el HP cada llamada cambia de tablas dos veces y vacía la caché de direcciones.
   Usar PCID lo evitaría en parte. Se medirá con la tarea 16 cuando el HP esté disponible, y solo entonces se decidirá.
 - Los programas se compilan sin SSE por ahora, aunque pueden usarlo. No se les ofrece AVX-512 ni otros registros más nuevos.
-  El primero siempre tiene las mismas direcciones.
+  Cada uno tiene siempre las mismas direcciones.
+- Si `init` termina o falla, el kernel lo explica y no hace nada más: aún no hay quien ponga otro en su lugar.
+- Los archivos del USB no llevan suma de comprobación: uno cortado se detecta, pero un byte cambiado, no siempre.
 - **Objetos:**
   - La memoria se reserva entera al crearla, no al usarla, y cada objeto tiene como mucho 1 GiB.
   - Un programa puede dejar sin memoria a los demás, y los hijos siguen vivos si su padre termina. Los límites y el cierre en
@@ -184,11 +190,11 @@ Todo en QEMU y **sin probar en hardware real**.
 - Si el equipo se reinicia sin que el kernel detecte el fallo, no hay informe.
 - No hay bloques contiguos de más de 2 MiB, así que una lista del kernel no puede pasar de ese tamaño.
 - **Sustitutos temporales (`STUB`):** la llamada `LOG`, con la que cualquier programa escribe en el registro del kernel. Desaparece
-  cuando el primer programa reciba un canal para eso.
+  en la fase 2, cuando un programa se encargue de la consola.
 
 ## Siguiente paso
 
-Tarea 15: dos procesos que se comunican.
+Tarea 16: pruebas de rendimiento.
 
 ## Pendiente del usuario
 

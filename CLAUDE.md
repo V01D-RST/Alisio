@@ -39,8 +39,10 @@ pwsh -NoProfile -File tools/hwinfo/tests/Test-HardwareInventory.ps1
 - `abi/src/crash_log.rs`: formato del registro que sobrevive al reinicio. Lo escribe el kernel y lo guarda
   `boot/src/crash_report.rs`, el único código que escribe en un disco.
 - `boot/`: lógica probada en `lib.rs`; lo que toca el firmware, en `main.rs`, `firmware.rs` y `uefi.rs`.
-- `abi/src/program.rs`: contrato entre kernel y programas. `user/`: la biblioteca del sistema, `init` (el primer programa) y
-  `probe` (el de las pruebas, con un módulo por tema). Los permisos de cualquier ejecutable los comprueba `libs/elf/src/image.rs`.
+- `abi/src/program.rs`: contrato entre kernel y programas. `user/`: la biblioteca del sistema, `init` (el primer programa),
+  `adder` (el que `init` arranca y hace fallar) y `probe` (el de las pruebas, con un módulo por tema). Los permisos de cualquier ejecutable los comprueba `libs/elf/src/image.rs`.
+- `abi/src/archive.rs`: `PROGRAMS.BIN`, con los programas que arranca `init`. Los arranca `user/src/programs.rs`: el kernel solo
+  carga el primero. Un programa nuevo se añade en `user/Cargo.toml` y en `xtask/src/build.rs`.
 - `kernel/arch/x86_64/src/gateway.rs`: entrada y salida de los programas. Lo que haya en `Gateway`, en la sección `.entry` y en la
   IDT lo puede leer un programa en CPU con Meltdown: nada secreto ni de otro programa.
 - `kernel/src/program.rs` carga el primer programa y `process.rs` los ejecuta todos. `calls.rs` y `calls/` atienden sus llamadas. Los

@@ -33,7 +33,7 @@ pub const STACK_END: u64 = ADDRESSES.end;
 /// Whole program: ends with the code that comes first, of 32 bits.
 pub const EXIT: u64 = 1;
 /// STUB: writes a line of the kernel's log. First, the address of a text in UTF-8, and then its
-/// length. Any program can do it until there is another one to ask.
+/// length. Any program can do it until there is one in charge of the screen.
 pub const LOG: u64 = 2;
 
 /// The longest text that [`LOG`] takes, in bytes.

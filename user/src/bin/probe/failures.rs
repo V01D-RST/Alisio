@@ -43,13 +43,16 @@ pub fn start_them(seed: u64, own: OwnObjects) {
     replace_those_that_fail(seed, own, archive);
 }
 
-/// How many handles this program has open among the first ones. It opens enough to use all the
-/// places that were free, if there never were more than 256: see `handles` in the kernel.
+/// How many handles this program has open, if the first places of the table are always the first
+/// to be used. For that, this leaves the free ones in the same order: the last one that is closed is
+/// the next one to be opened.
 fn open_handles() -> usize {
-    const FIRST: u32 = 64;
-    let others = [(); 256].map(|()| Owned::new(create_event(0).expect("there is memory")));
-    let is_one_of_the_first = |handle: &&Owned| handle.get().0 >> 1 & 0xffff < FIRST;
-    FIRST as usize - others.iter().filter(is_one_of_the_first).count()
+    const FIRST: u32 = 128;
+    let others = [(); 2 * FIRST as usize].map(|()| create_event(0).expect("there is memory"));
+    let is_one_of_the_first = |handle: &&Handle| handle.0 >> 1 & 0xffff < FIRST;
+    let free = others.iter().filter(is_one_of_the_first).count();
+    others.into_iter().rev().for_each(|handle| close(handle).expect("it is open"));
+    FIRST as usize - free
 }
 
 fn check_what_cannot_start(space: Handle, all: &[u8]) {
