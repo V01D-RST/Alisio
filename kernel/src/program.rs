@@ -3,15 +3,14 @@
 
 use alloc::sync::Arc;
 use core::fmt;
-use core::ops::Range;
 use core::sync::atomic::Ordering;
 
 use alisio_abi::boot::PAGE_SIZE;
-use alisio_abi::program::{ADDRESSES, Error, Rights, STACK_END, STACK_SIZE};
+use alisio_abi::program::{Error, STACK_END};
 use alisio_arch::cpu;
 use alisio_arch::extended::ExtendedState;
 use alisio_arch::gateway::{self, Registers, Settings, Stop};
-use alisio_elf::image::{self, ImageError};
+use alisio_elf::image::{self, ImageError, Part};
 use alisio_elf::{Elf, ElfError};
 use alisio_kcore::cpu::Feature;
 
@@ -175,7 +174,7 @@ impl fmt::Display for LoadError {
 
 impl From<Error> for LoadError {
     fn from(e: Error) -> Self {
-        // `image::check` rules out the other reasons.
+        // `image::parts` rules out the other reasons.
         assert_eq!(e, Error::OUT_OF_MEMORY);
         Self::OutOfMemory
     }
@@ -187,46 +186,43 @@ pub struct Program {
     pub space: Arc<Space>,
     /// What its first thread starts with.
     pub registers: Registers,
+    others: Option<Others>,
 }
+
+/// The archive that the first program gets, and its length.
+pub type Others = (Arc<Memory>, u64);
 
 impl Program {
     /// Copies the executable in `file` to a new space, ready to start with `argument`.
     pub fn load(name: &'static str, file: &[u8], argument: u64) -> Result<Self, LoadError> {
         let elf = Elf::parse(file).map_err(LoadError::Corrupt)?;
-        let stack = STACK_END - STACK_SIZE..STACK_END;
-        // With a page in between that is never mapped.
-        let allowed = ADDRESSES.start..stack.start - PAGE_SIZE;
-        image::check(&elf, allowed).map_err(LoadError::Refused)?;
+        let parts = image::parts(&elf).map_err(LoadError::Refused)?;
         let _room = Room::new(Room::SMALL).ok_or(LoadError::OutOfMemory)?;
         let space = Space::new()?;
-        let add = |addresses: Range<u64>, contents: &[u8], rights| {
+        for Part { addresses, contents, rights } in parts {
             let mut memory = Memory::new(addresses.end - addresses.start)?;
             memory.fill(contents);
-            space.map(addresses, &Arc::new(memory), 0, rights)
-        };
-        for segment in elf.segments().filter(|s| s.mem_size > 0) {
-            let end = (segment.vaddr + segment.mem_size).next_multiple_of(PAGE_SIZE);
-            let mut rights = Rights::READ;
-            if segment.writable {
-                rights = rights.and(Rights::WRITE);
-            }
-            if segment.executable {
-                rights = rights.and(Rights::EXECUTE);
-            }
-            add(segment.vaddr..end, segment.data, rights)?;
+            space.map(addresses, &Arc::new(memory), 0, rights)?;
         }
-        add(stack, &[], Rights::READ.and(Rights::WRITE))?;
         let registers = Registers { rip: elf.entry(), rsp: STACK_END, rdi: argument, ..Registers::default() };
         let space = Arc::new(space);
         let process = Process::new(Name { family: name, number: 0 }, space.clone())?;
-        Ok(Self { process: Arc::new(process), space, registers })
+        Ok(Self { process: Arc::new(process), space, registers, others: None })
+    }
+
+    /// Gives it the archive with other programs, for it to start them.
+    pub fn with_others(self, archive: &[u8]) -> Result<Self, LoadError> {
+        let len = archive.len() as u64;
+        let mut memory = Memory::new(len.next_multiple_of(PAGE_SIZE))?;
+        memory.fill(archive);
+        Ok(Self { others: Some((Arc::new(memory), len)), ..self })
     }
 
     /// Runs the program, with its first thread in this one, until it ends.
     pub fn run(self) -> Ending {
-        let Self { process, space, registers } = self;
+        let Self { process, space, registers, others } = self;
         // So that its memory is free when it ends.
         drop(space);
-        process.run_first(registers)
+        process.run_first(registers, others)
     }
 }

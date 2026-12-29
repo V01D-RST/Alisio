@@ -10,6 +10,7 @@ use system::objects::*;
 use system::waits::{create_event, on};
 use system::{call, exit, log};
 
+use crate::failures::{self, FAILS};
 use crate::team::{close_all, soon};
 use crate::{load, messages, waits};
 
@@ -61,6 +62,7 @@ pub fn be_a_child(what: u64, detail: u64, given: Handle) {
         ANSWERS => messages::answer_all(given),
         IGNORES => messages::ignore(given),
         SHARES => load::count_together(HERE),
+        FAILS => failures::answer_some_and_fail(detail, given),
         _ => panic!("nobody knows how to be the child {what}"),
     }
 }

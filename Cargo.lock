@@ -64,6 +64,7 @@ name = "alisio-user"
 version = "0.0.1"
 dependencies = [
  "alisio-abi",
+ "alisio-elf",
 ]
 
 [[package]]

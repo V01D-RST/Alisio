@@ -1,6 +1,6 @@
 //! Alisio kernel.
 //!
-//! For now: checks what the loader handed over, starts all the CPUs, and runs one program.
+//! For now: checks what the loader handed over, starts all the CPUs, and runs the first program.
 #![no_std]
 #![no_main]
 
@@ -37,6 +37,7 @@ use alisio_kcore::scheduler::Importance;
 use alisio_kcore::{acpi, cmdline};
 
 use console::println;
+use process::Ending;
 use program::Program;
 use restart::Restart;
 use time::AcpiClock;
@@ -124,26 +125,31 @@ extern "sysv64" fn kernel_main(boot_info: *const BootInfo) -> ! {
     selftest::run(info, acpi_clock);
 
     // SAFETY: as above.
-    let program = unsafe { from_loader::<u8>(info.first_program) };
-    let first = threads::spawn(Importance::Normal, move || first_thread(program));
+    let programs = unsafe { [info.first_program, info.other_programs].map(|file| from_loader::<u8>(file)) };
+    let first = threads::spawn(Importance::Normal, move || first_thread(programs));
     first.expect("there must be memory for a thread");
     // SAFETY: this only happens once, everything has started, and the timer is free.
     unsafe { threads::run(startup::place_of(cpus::current())) }
 }
 
-/// `program` is the file with the first one.
-fn first_thread(program: &'static [u8]) {
+/// `first` is the file with the first program, and `others` the archive that it gets.
+fn first_thread([first, others]: [&'static [u8]; 2]) {
     #[cfg(feature = "qemu")]
-    selftest::run_with_threads(program);
+    selftest::run_with_threads(first, others);
 
-    match Program::load("init", program, 0) {
-        Ok(program) => println!("init {}", program.run()),
+    let ending = match Program::load("init", first, 0).and_then(|init| init.with_others(others)) {
+        Ok(init) => init.run(),
         // Restarting would not help, so this is not a crash.
         Err(e) => {
             println!("ALISIO CANNOT START: \\ALISIO\\INIT.ELF cannot run: {e}");
             println!("Copy the system to the USB drive again.");
             return qemu::exit(EXIT_FAILURE);
         }
+    };
+    println!("init {ending}");
+    if !matches!(ending, Ending::Exit(0)) {
+        println!("ALISIO CANNOT GO ON without its first program.");
+        return qemu::exit(EXIT_FAILURE);
     }
     println!("boot complete, nothing else to do yet");
     qemu::exit(EXIT_SUCCESS);

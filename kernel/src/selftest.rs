@@ -202,13 +202,13 @@ pub fn run(info: &BootInfo, acpi_clock: Option<AcpiClock>) {
 static NEEDS_THREADS: AtomicBool = AtomicBool::new(false);
 
 /// The rest of the tests, in the first thread. `program` is the file with the first program,
-/// which is a special one for some of them.
-pub fn run_with_threads(program: &'static [u8]) {
+/// which is a special one for some of them, and `others` the archive that it gets.
+pub fn run_with_threads(program: &'static [u8], others: &'static [u8]) {
     if let Some(Some(test)) = TEST.get()
         && NEEDS_THREADS.load(Ordering::Relaxed)
     {
         match test.strip_prefix("program-") {
-            Some(test) => programs::run(test, program),
+            Some(test) => programs::run(test, program, others),
             None => threads::run(test),
         }
     }

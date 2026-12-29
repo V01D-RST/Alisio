@@ -9,12 +9,17 @@ workspace = true
 
 [dependencies]
 alisio-abi.workspace = true
+alisio-elf.workspace = true
 
 [lib]
 name = "system"
 
 [[bin]]
 name = "init"
+test = false
+
+[[bin]]
+name = "adder"
 test = false
 
 [[bin]]

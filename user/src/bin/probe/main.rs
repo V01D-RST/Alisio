@@ -9,10 +9,11 @@ use core::mem::offset_of;
 use alisio_abi::boot::{DIRECT_MAP_BASE, KERNEL_BASE};
 use alisio_abi::probe::*;
 use alisio_abi::program::{ADDRESSES, EXIT, Error, LAST_CALL, LOG, LOG_LIMIT, STACK_END};
-use system::messages::receive_own;
+use system::messages::{Own, receive_own};
 use system::objects::{close, to_handle};
 use system::{call, exit, log};
 
+mod failures;
 mod load;
 mod messages;
 mod objects;
@@ -33,7 +34,8 @@ extern "sysv64" fn start(number: u64, given: u64) -> ! {
         objects::be_a_child(what, detail, given);
         exit(0);
     }
-    let [process, space] = receive_own(given).expect("the kernel left them there");
+    let own = receive_own(given).expect("the kernel left them there");
+    let Own { process, space, .. } = own;
     close(given).expect("it is open");
     match what {
         HELLO => {
@@ -59,6 +61,7 @@ extern "sysv64" fn start(number: u64, given: u64) -> ! {
         MESSAGES => messages::use_them(process, space),
         LOAD => load::share(detail, process, space),
         LOANS => load::lend(detail, process, space),
+        FAILURES => failures::start_them(detail, own),
         WAIT_FOR_EVER if detail == 0 => objects::be_a_child(objects::WAITS_FOR_NOTHING, 0, given),
         WAIT_FOR_EVER => messages::wait_for_answer(to_handle(0)),
         _ => panic!("nobody knows how to do {what}"),

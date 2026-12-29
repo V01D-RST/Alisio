@@ -49,5 +49,9 @@ pub const LOANS: u64 = 14;
 /// Waits until somebody ends it: for nothing, if the detail is 0, or for an answer.
 pub const WAIT_FOR_EVER: u64 = 15;
 
+/// Starts other programs, which fail in every way while they answer it, and puts others in their
+/// place. The detail is the seed. If it is 0, it only starts some and leaves them alone.
+pub const FAILURES: u64 = 16;
+
 /// From here on, what the program does when it is a child of itself.
 pub const CHILDREN: u64 = 100;
