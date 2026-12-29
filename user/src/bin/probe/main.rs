@@ -7,9 +7,12 @@ use core::arch::{asm, naked_asm};
 use core::mem::offset_of;
 
 use alisio_abi::boot::{DIRECT_MAP_BASE, KERNEL_BASE};
-use alisio_abi::probe::{CALLS, HELLO, REGISTERS, STACKS, WAIT};
-use alisio_abi::program::{ADDRESSES, Error, LOG, LOG_LIMIT, STACK_END};
+use alisio_abi::probe::*;
+use alisio_abi::program::{ADDRESSES, EXIT, Error, Handle, LOG, LOG_LIMIT, STACK_END, STATUS};
 use system::{call, exit, log};
+
+mod objects;
+mod random;
 
 #[unsafe(naked)]
 #[unsafe(no_mangle)]
@@ -17,11 +20,16 @@ unsafe extern "sysv64" fn _start() -> ! {
     naked_asm!("xor ebp, ebp", "call {}", "ud2", sym start)
 }
 
-extern "sysv64" fn start(what: u64, detail: u64) -> ! {
+/// `first` and `second` are the handles of the program itself or, in a child, the one that it was
+/// given.
+extern "sysv64" fn start(number: u64, first: u64, second: u64) -> ! {
+    let handle = |number: u64| Handle(number.try_into().expect("handles have 32 bits"));
+    let (first, second) = (handle(first), handle(second));
+    let (what, detail) = (number % (1 << DETAIL_SHIFT), number >> DETAIL_SHIFT);
     match what {
         HELLO => {
             log!("hello from the test program");
-            exit(detail);
+            exit(detail as u32);
         }
         CALLS => make_calls(),
         REGISTERS => keep_registers(detail),
@@ -32,6 +40,13 @@ extern "sysv64" fn start(what: u64, detail: u64) -> ! {
                 core::hint::spin_loop();
             }
         }
+        OBJECTS => objects::use_them(first, second),
+        RANDOM => random::call_anything(detail, first, second),
+        HOARD => objects::hoard(second),
+        FULL => objects::fill_the_table(second),
+        STORM => random::call_at_once(detail, first, second),
+        REMOVE => objects::remove_while_in_use(first, second),
+        CHILDREN.. => objects::be_a_child(what, detail, first),
         _ => panic!("nobody knows how to do {what}"),
     }
     exit(0)
@@ -40,9 +55,10 @@ extern "sysv64" fn start(what: u64, detail: u64) -> ! {
 fn make_calls() {
     // SAFETY: at most, they read memory.
     let call = |number, arguments| unsafe { call(number, arguments) };
-    for number in [0, 3, 255, 256, LOG | 1 << 32, 1 << 63, u64::MAX] {
+    for number in [0, STATUS + 1, 255, 256, LOG | 1 << 32, 1 << 63, u64::MAX] {
         assert_eq!(call(number, [0; 2]), Err(Error::UNKNOWN_CALL), "call {number:#x}");
     }
+    assert_eq!(call(EXIT, [1 << 32, 0]), Err(Error::BAD_ARGUMENT));
     let text = "a line\nKERNEL PANIC: that looks\r\x1b[like two";
     assert_eq!(log(text), Ok(()));
     let address = text.as_ptr() as u64;

@@ -12,12 +12,14 @@ use alisio_kcore::cpu::{Cpu, Feature};
 use crate::console::println;
 use crate::lock::Lock;
 use crate::once::Once;
-use crate::{memory, threads, time};
+use crate::{memory, space, threads, time};
 
 /// Vector of the timer of each CPU.
 pub const TIMER: u8 = 0xf0;
 /// Another CPU has decided something about the threads of this one.
 const WAKE: u8 = 0xf1;
+/// Another CPU has removed memory from the space of the program that is here.
+const FORGET: u8 = 0xf2;
 /// Interrupts that went away before the CPU could ask which one they were.
 const SPURIOUS: u8 = 0xff;
 
@@ -140,6 +142,14 @@ pub fn wake(apic_id: u32) {
     }
 }
 
+/// Tells the CPU `apic_id` to forget what it remembers of its page tables.
+pub fn forget_tables(apic_id: u32) {
+    if let Some(apic) = LOCAL_APIC.get() {
+        // SAFETY: as in `wake`.
+        unsafe { apic.send_interrupt(apic_id, FORGET) };
+    }
+}
+
 /// Interrupts the CPU `apic_id` whatever it is doing. During a crash, that makes it stop.
 pub fn stop(apic_id: u32) {
     if let Some(apic) = LOCAL_APIC.get() {
@@ -170,6 +180,7 @@ pub fn handle(vector: u8) {
             threads::on_interrupt(true);
         }
         WAKE => threads::on_interrupt(false),
+        FORGET => space::forget_tables_here(),
         SPURIOUS => (),
         _ => {
             if UNEXPECTED.fetch_add(1, Ordering::Relaxed) < 10 {

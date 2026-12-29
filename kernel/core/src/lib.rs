@@ -10,8 +10,12 @@ pub mod cmdline;
 pub mod cpu;
 pub mod exception;
 pub mod font;
+pub mod handles;
 pub mod memory;
 pub mod page_allocator;
 pub mod protection;
+#[cfg(test)]
+mod random;
+pub mod regions;
 pub mod scheduler;
 pub mod terminal;

@@ -1,47 +1,254 @@
 //! What programs can ask the kernel for: see `alisio_abi::program`.
+//!
+//! First come the mistakes that can be seen in the arguments alone, then the handles, in order,
+//! and then the rest. Whatever uses memory has a [`Room`] for it.
 
+use alloc::sync::Arc;
 use core::fmt::{self, Write};
+use core::ops::ControlFlow;
 
-use alisio_abi::program::{EXIT, Error, LOG, LOG_LIMIT};
+use alisio_abi::boot::PAGE_SIZE;
+use alisio_abi::program::*;
+use alisio_arch::cpu;
+use alisio_arch::gateway::Registers;
 
 use crate::console::println;
-use crate::program::{Ending, Program};
-use crate::space::BadAddress;
+use crate::memory::Room;
+use crate::process::{Ending, Object, Process, Thread};
+use crate::space::{Memory, Space};
 
-impl From<BadAddress> for Error {
-    fn from(_: BadAddress) -> Self {
-        Self::BAD_ADDRESS
-    }
+/// The thread that calls.
+#[derive(Clone, Copy)]
+pub struct Caller<'a> {
+    pub process: &'a Process,
+    /// The one that it sees.
+    pub space: &'a Space,
 }
 
-/// Does what the program asks for, and leaves the answer in its registers. Returns how it ends,
-/// if this was the last thing.
-pub fn answer(program: &mut Program) -> Option<Ending> {
-    let registers = &program.registers;
-    let result = match registers.rax {
-        EXIT => return Some(Ending::Exit(registers.rdi)),
-        LOG => log(program, registers.rdi, registers.rsi),
-        _ => Err(Error::UNKNOWN_CALL),
+/// Does what the program asks for, and leaves the answer in its registers. Breaks if this thread
+/// must not go on.
+pub fn answer(caller: Caller, registers: &mut Registers) -> ControlFlow<()> {
+    let number = registers.rax;
+    let arguments = [registers.rdi, registers.rsi, registers.rdx, registers.r10, registers.r8, registers.r9];
+    let [a, b, c, d, e, f] = arguments;
+    let result = if number > STATUS {
+        Err(Error::UNKNOWN_CALL)
+    } else {
+        // The number chooses where the CPU jumps to, so it must not be used before that.
+        cpu::wait_for_checks();
+        match number {
+            EXIT => caller.exit(a),
+            LOG => caller.log(a, b),
+            CLOSE => caller.close(a),
+            COPY => caller.copy(a, b),
+            CREATE_MEMORY => caller.create_memory(a),
+            CREATE_SPACE => caller.create_space(),
+            MAP => caller.map([a, b, c, d, e, f]),
+            UNMAP => caller.unmap(a, b, c),
+            CREATE_PROCESS => caller.create_process(a),
+            START_THREAD => caller.start_thread([a, b, c, d, e]),
+            EXIT_THREAD => return ControlFlow::Break(()),
+            KILL => caller.kill(a),
+            STATUS => caller.status(a),
+            _ => Err(Error::UNKNOWN_CALL),
+        }
     };
     let (error, value) = match result {
         Ok(value) => (Error::NONE, value),
         Err(error) => (error, 0),
     };
-    (program.registers.rax, program.registers.rdx) = (error.0, value);
-    None
+    (registers.rax, registers.rdx) = (error.0, value);
+    ControlFlow::Continue(())
 }
 
-/// STUB: see `alisio_abi::program::LOG`.
-fn log(program: &Program, address: u64, len: u64) -> Result<u64, Error> {
-    if len > LOG_LIMIT {
-        return Err(Error::BAD_ARGUMENT);
+type Answer = Result<u64, Error>;
+
+fn to_handle(number: u64) -> Result<Handle, Error> {
+    number.try_into().map(Handle).map_err(|_| Error::BAD_HANDLE)
+}
+
+fn to_rights(number: u64) -> Result<Rights, Error> {
+    let rights = number.try_into().map(Rights).ok();
+    rights.filter(|rights| Rights::ALL.include(*rights)).ok_or(Error::BAD_ARGUMENT)
+}
+
+/// For the small things that most calls need. It must last until the end of the call.
+fn find_room() -> Result<Room, Error> {
+    Room::new(Room::SMALL).ok_or(Error::OUT_OF_MEMORY)
+}
+
+/// Which kind of object a call needs.
+trait Kind: Sized {
+    fn pick(object: &Object) -> Option<&Arc<Self>>;
+}
+
+macro_rules! kinds {
+    ($($kind:ident)*) => {
+        $(impl Kind for $kind {
+            fn pick(object: &Object) -> Option<&Arc<Self>> {
+                if let Object::$kind(object) = object { Some(object) } else { None }
+            }
+        })*
+    };
+}
+kinds!(Memory Space Process Thread);
+
+impl Caller<'_> {
+    fn object<T: Kind>(&self, handle: u64, needed: Rights) -> Result<Arc<T>, Error> {
+        let object = self.process.handles.lock().get(to_handle(handle)?, needed, T::pick).cloned();
+        // Otherwise the CPU could go on for a moment as if it were of another kind.
+        cpu::wait_for_checks();
+        object
     }
-    let mut text = [0; LOG_LIMIT as usize];
-    let text = &mut text[..len as usize];
-    program.space.read(address, text)?;
-    let text = str::from_utf8(text).map_err(|_| Error::BAD_ARGUMENT)?;
-    println!("{}: {}", program.name, OneLine(text));
-    Ok(0)
+
+    /// Gives a new object to the program.
+    fn give(&self, object: Object, rights: Rights) -> Answer {
+        // If it does not fit, it is not dropped until nothing is locked.
+        let result = self.process.handles.lock().insert(object, rights);
+        result.map(|handle| handle.0.into()).map_err(|(_, e)| e)
+    }
+
+    fn exit(&self, code: u64) -> Answer {
+        let code = code.try_into().map_err(|_| Error::BAD_ARGUMENT)?;
+        self.process.end(Ending::Exit(code));
+        Ok(0)
+    }
+
+    /// STUB: see `alisio_abi::program::LOG`.
+    fn log(&self, address: u64, len: u64) -> Answer {
+        if len > LOG_LIMIT {
+            return Err(Error::BAD_ARGUMENT);
+        }
+        let mut text = [0; LOG_LIMIT as usize];
+        let text = &mut text[..len as usize];
+        self.space.read(address, text)?;
+        let text = str::from_utf8(text).map_err(|_| Error::BAD_ARGUMENT)?;
+        println!("{}: {}", self.process.name, OneLine(text));
+        Ok(0)
+    }
+
+    fn close(&self, handle: u64) -> Answer {
+        let object = self.process.handles.lock().close(to_handle(handle)?);
+        // It is dropped here, with nothing locked.
+        object.map(|_| 0)
+    }
+
+    fn copy(&self, handle: u64, rights: u64) -> Answer {
+        let (rights, handle) = (to_rights(rights)?, to_handle(handle)?);
+        let handles = &self.process.handles;
+        handles.lock().get(handle, rights.and(Rights::COPY), |_| Some(()))?;
+        let _room = find_room()?;
+        let copy = handles.lock().copy(handle, rights);
+        copy.map(|handle| handle.0.into())
+    }
+
+    fn create_memory(&self, size: u64) -> Answer {
+        if size == 0 || !size.is_multiple_of(PAGE_SIZE) {
+            return Err(Error::BAD_ARGUMENT);
+        }
+        let _room = find_room()?;
+        let memory = Memory::new(size)?;
+        self.give(Object::Memory(Arc::new(memory)), first_rights::MEMORY)
+    }
+
+    fn create_space(&self) -> Answer {
+        let _room = find_room()?;
+        self.give(Object::Space(Arc::new(Space::new()?)), first_rights::SPACE)
+    }
+
+    fn map(&self, [space, address, memory, offset, size, access]: [u64; 6]) -> Answer {
+        let access = to_rights(access)?;
+        let end = address.checked_add(size).ok_or(Error::BAD_ADDRESS)?;
+        let space = self.object::<Space>(space, Rights::CONTROL)?;
+        let memory = self.object::<Memory>(memory, access.and(Rights::READ))?;
+        let _room = find_room()?;
+        space.map(address..end, &memory, offset, access).map(|()| 0)
+    }
+
+    fn unmap(&self, space: u64, address: u64, size: u64) -> Answer {
+        let end = address.checked_add(size).ok_or(Error::BAD_ADDRESS)?;
+        let space = self.object::<Space>(space, Rights::CONTROL)?;
+        space.unmap(address..end).map(|()| 0)
+    }
+
+    fn create_process(&self, space: u64) -> Answer {
+        let space = self.object::<Space>(space, Rights::CONTROL)?;
+        let _room = find_room()?;
+        let process = Process::new(self.process.name.next(), space)?;
+        self.give(Object::Process(Arc::new(process)), first_rights::PROCESS)
+    }
+
+    fn start_thread(&self, [process, code, stack, number, given]: [u64; 5]) -> Answer {
+        let process = self.object::<Process>(process, Rights::CONTROL)?;
+        let given = if given == 0 { None } else { Some(to_handle(given)?) };
+        let _room = find_room()?;
+        // What could be wrong with the other handle comes after this.
+        let space = process.join()?;
+        let mut registers = Registers { rip: code, rsp: stack, rdi: number, ..Registers::default() };
+        let result = self.send(&process, given, |handle| {
+            registers.rsi = handle.map_or(0, |handle| handle.0.into());
+            let thread = Arc::new(Thread::default());
+            let handle = self.give(Object::Thread(thread.clone()), first_rights::THREAD)?;
+            if let Err(e) = process.clone().start_thread(space, registers, thread) {
+                self.close(handle).ok();
+                return Err(e);
+            }
+            Ok(handle)
+        });
+        if result.is_err() {
+            process.leave(false);
+        }
+        result
+    }
+
+    /// Moves a handle, if there is one, to another process, or even to the same one. There it gets
+    /// another number, for `job`. If that fails, the handle stays where it was.
+    fn send(
+        &self,
+        to: &Process,
+        handle: Option<Handle>,
+        job: impl FnOnce(Option<Handle>) -> Answer,
+    ) -> Answer {
+        let Some(handle) = handle else { return job(None) };
+        let (object, rights) = self.process.handles.lock().take(handle, Rights::SEND)?;
+        let inserted = to.handles.lock().insert(object, rights);
+        let result = match inserted {
+            Ok(there) => job(Some(there)).map_err(|e| {
+                // The other process may have closed it, if it guessed the number.
+                (to.handles.lock().close(there).ok(), e)
+            }),
+            Err((object, e)) => Err((Some(object), e)),
+        };
+        let mut handles = self.process.handles.lock();
+        match result {
+            Err((Some(object), e)) => {
+                handles.put_back(handle, object);
+                Err(e)
+            }
+            Err((None, e)) => {
+                handles.release(handle);
+                Err(e)
+            }
+            Ok(value) => {
+                handles.release(handle);
+                Ok(value)
+            }
+        }
+    }
+
+    fn kill(&self, process: u64) -> Answer {
+        self.object::<Process>(process, Rights::CONTROL)?.end(Ending::Killed);
+        Ok(0)
+    }
+
+    fn status(&self, handle: u64) -> Answer {
+        let pick = |object: &Object| match object {
+            Object::Process(process) => Some(process.status()),
+            Object::Thread(thread) => Some(thread.status()),
+            _ => None,
+        };
+        self.process.handles.lock().get(to_handle(handle)?, Rights::WAIT, pick).map(|status| status.0)
+    }
 }
 
 /// So that a program cannot write what looks like lines of the kernel.

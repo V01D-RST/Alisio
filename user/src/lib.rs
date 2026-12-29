@@ -9,8 +9,10 @@ use core::fmt;
 
 use alisio_abi::program::{self, Error};
 
+pub mod objects;
+
 /// Defines where the program starts: a function that takes the number that it was given, and
-/// returns the code that it ends with.
+/// returns the code that it ends with, of 32 bits.
 #[macro_export]
 macro_rules! entry {
     ($main:path) => {
@@ -30,20 +32,24 @@ macro_rules! entry {
 ///
 /// # Safety
 /// It must not change memory that something else is using.
-pub unsafe fn call(number: u64, arguments: [u64; 2]) -> Result<u64, Error> {
+pub unsafe fn call<const N: usize>(number: u64, arguments: [u64; N]) -> Result<u64, Error> {
+    const { assert!(N <= 6, "there are no more registers") };
+    let mut all = [0; 6];
+    all[..N].copy_from_slice(&arguments);
+    let [a, b, c, d, e, f] = all;
     let (error, value);
     // SAFETY: promised by the caller. The rest of the registers stay as they were.
     unsafe {
-        asm!("syscall", inout("rax") number => error, in("rdi") arguments[0], in("rsi") arguments[1],
-            lateout("rdx") value, out("rcx") _, out("r11") _, options(nostack));
+        asm!("syscall", inout("rax") number => error, in("rdi") a, in("rsi") b, inout("rdx") c => value,
+            in("r10") d, in("r8") e, in("r9") f, out("rcx") _, out("r11") _, options(nostack));
     }
     if error == Error::NONE.0 { Ok(value) } else { Err(Error(error)) }
 }
 
 /// Ends the program.
-pub fn exit(code: u64) -> ! {
+pub fn exit(code: u32) -> ! {
     // SAFETY: nothing continues after this.
-    let result = unsafe { call(program::EXIT, [code, 0]) };
+    let result = unsafe { call(program::EXIT, [code.into()]) };
     unreachable!("the kernel did not end the program: {result:?}")
 }
 

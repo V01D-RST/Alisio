@@ -16,7 +16,8 @@ Fase actual: **1, kernel**. La fase 0 está cerrada y fusionada.
 | 10. Hilos y planificador | Hecha |
 | 11. Interfaz nativa, solo diseño | Hecha: [decisión 0007](adr/0007-interfaz-nativa.md) |
 | 12. Entrada al sistema y espacios de memoria separados | Hecha |
-| 13 a 17 | Sin empezar, ver [la lista](fase-1-tareas.md) |
+| 13. Objetos con permisos | Hecha |
+| 14 a 17 | Sin empezar, ver [la lista](fase-1-tareas.md) |
 
 ## Funciona
 
@@ -69,11 +70,23 @@ Todo en QEMU y **sin probar en hardware real**.
 - **Planificador:** reparte las CPU según lo que cada hilo ha usado ([decisión 0006](adr/0006-planificador.md)). Probado
   durante un minuto en QEMU, con más hilos que CPU, y con simulaciones de los tres portátiles. Los hilos normales prefieren
   los núcleos P; los de segundo plano, los E.
-- **Programas:** el kernel ejecuta el primero, `\ALISIO\INIT.ELF`, que por ahora saluda y termina. Cada programa tiene su
-  memoria y su pila, y corre en un hilo que puede cambiar de CPU. Sus registros, también los SSE y AVX, se conservan. Probado
-  con 12 programas a la vez en 4 CPU, y sin memoria suficiente para otro.
-- **Llamadas al sistema:** con `SYSCALL`, como dice la decisión 0007. Hay dos: terminar y escribir en el registro. Un número
-  desconocido, una dirección que no es del programa o un texto erróneo devuelven un error.
+- **Programas:** el kernel ejecuta el primero, `\ALISIO\INIT.ELF`, que por ahora saluda y termina. Los demás los crea un
+  programa con llamadas: el de las pruebas lanza copias de sí mismo. Cada uno tiene su memoria y uno o varios hilos, que pueden
+  cambiar de CPU. Sus registros, también los SSE y AVX, se conservan. Probado con 12 programas a la vez en 4 CPU, y sin memoria
+  suficiente para otro.
+- **Llamadas al sistema:** con `SYSCALL`, como dice la decisión 0007. Hay 13. Un número desconocido, una dirección que no es del
+  programa o un argumento erróneo devuelven un error.
+- **Objetos con permisos:** proceso, hilo, memoria y espacio de memoria. Un programa solo puede usar los que le han dado, y cada
+  identificador dice para qué. Los permisos se quitan, nunca se añaden. Usar uno ajeno, cerrado, sin permiso o de otro tipo da el
+  error que toca, también con decenas de miles de llamadas al azar que la prueba compara con lo que debería pasar.
+- **Memoria compartida:** varios programas pueden ver la misma, cada uno con sus permisos. Nunca hay memoria en la que se pueda
+  escribir y ejecutar a la vez desde el mismo sitio.
+- **Quitar memoria a un programa:** cuando la llamada termina, ningún hilo puede usarla ya, en ninguna CPU. Probado con un hilo
+  que la usa sin parar mientras otro la quita, y con seis hilos que cambian el mismo espacio a la vez.
+- **Terminar un programa:** se puede en cualquier momento, aunque tenga varios hilos en medio de llamadas. Devuelve toda su
+  memoria, y quien tenga su proceso puede saber cómo acabó.
+- **Memoria reservada para el kernel:** los programas no pueden quedarse con los últimos 4 MiB. Probado con cinco que piden a la
+  vez toda la que pueden: reciben un error y el kernel sigue.
 - **Lo que un programa hace mal solo termina ese programa:** probado con 40 instrucciones prohibidas o erróneas y con
   accesos a memoria del kernel, a su propio código y a direcciones imposibles. El registro dice la causa y los registros.
 - **El kernel fuera del alcance de los programas:** en CPU con Meltdown, sus tablas solo tienen el código de entrada, la tabla
@@ -113,7 +126,13 @@ Todo en QEMU y **sin probar en hardware real**.
 - **Coste de las protecciones, sin medir:** en el HP cada llamada cambia de tablas dos veces y vacía la caché de direcciones.
   Usar PCID lo evitaría en parte. Se medirá en las tareas 16 y 17, y solo entonces se decidirá.
 - Los programas se compilan sin SSE por ahora, aunque pueden usarlo. No se les ofrece AVX-512 ni otros registros más nuevos.
-  Cada uno tiene un solo hilo y siempre las mismas direcciones.
+  El primero siempre tiene las mismas direcciones.
+- **Objetos:**
+  - La memoria se reserva entera al crearla, no al usarla, y cada objeto tiene como mucho 1 GiB.
+  - Un programa puede dejar sin memoria a los demás, y los hijos siguen vivos si su padre termina. Los límites y el cierre en
+    grupo llegan con `Group`, en la fase 2.
+  - Un hilo que solo calcula tarda hasta 3 ms en enterarse de que su programa ha terminado.
+  - Las tablas de páginas de un espacio no se liberan hasta que se libera el espacio.
 - El kernel necesita `XSAVE` y `FSGSBASE` para ejecutar programas. Los tres portátiles los tienen; sin ellos, se detiene y lo
   explica.
 - Los datos de CPU de las pruebas salen del inventario del HP, de las tablas de Intel y de registros públicos de equipos
@@ -144,11 +163,12 @@ Todo en QEMU y **sin probar en hardware real**.
 - Si el equipo se reinicia sin que el kernel detecte el fallo, no hay informe.
 - No hay bloques contiguos de más de 2 MiB, así que una lista del kernel no puede pasar de ese tamaño.
 - **Sustitutos temporales (`STUB`):** la llamada `LOG`, con la que cualquier programa escribe en el registro del kernel. Desaparece
-  cuando un programa pueda recibir un canal para eso (tareas 13 a 15).
+  cuando un programa pueda recibir un canal para eso (tareas 14 y 15). En `probe`, que solo se usa en las pruebas, esperar a
+  otro programa gasta CPU hasta que existan las esperas (tarea 14).
 
 ## Siguiente paso
 
-Tarea 13: objetos con permisos.
+Tarea 14: canales, esperas y futex.
 
 ## Pendiente del usuario
 

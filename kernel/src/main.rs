@@ -15,6 +15,7 @@ mod interrupts;
 mod lock;
 mod memory;
 mod once;
+mod process;
 mod processor;
 mod program;
 mod restart;

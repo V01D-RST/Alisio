@@ -47,8 +47,13 @@ pub struct PerCpu {
     pub protection: Once<Protection>,
     /// Address of its `Gateway`.
     pub gateway: AtomicU64,
-    /// The memory of the last program that ran here.
+    /// The space of the last program that was here: what it remembers of its page tables may be
+    /// of that one, but not of any other.
     pub last_space: AtomicU64,
+    /// How many times others have asked it to forget its page tables, and how many of those it has
+    /// already done.
+    pub forget_asked: AtomicU64,
+    pub forget_done: AtomicU64,
     pub ticks: Ticks,
     /// Where the stack that it is using starts.
     pub stack_start: AtomicU64,
@@ -71,6 +76,8 @@ impl PerCpu {
             protection: Once::new(),
             gateway: AtomicU64::new(0),
             last_space: AtomicU64::new(0),
+            forget_asked: AtomicU64::new(0),
+            forget_done: AtomicU64::new(0),
             ticks: Ticks::new(),
             hardware_error: Lock::new(None),
         }

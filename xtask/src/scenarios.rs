@@ -627,14 +627,14 @@ const SCENARIOS: &[Scenario] = &[
         name: "the kernel cannot read the memory of a program by mistake",
         cmdline: "test=program-smap protection=none",
         end: End::Failure,
-        output: &["PANIC: read of protected memory at 0x400"],
+        output: &["PANIC: read of protected memory at 0x40"],
         ..PROGRAM
     },
     Scenario {
         name: "the kernel cannot run the code of a program",
         cmdline: "test=program-smep protection=none",
         end: End::Failure,
-        output: &["PANIC: execution of non-executable memory at 0x400"],
+        output: &["PANIC: execution of non-executable memory at 0x40"],
         ..PROGRAM
     },
     Scenario {
@@ -666,6 +666,66 @@ const SCENARIOS: &[Scenario] = &[
         ..PROGRAM
     },
     Scenario {
+        name: "objects only do what a handle allows, with the kernel hidden",
+        cmdline: "test=program-objects protection=all",
+        output: OBJECTS_DONE,
+        ..PROGRAM
+    },
+    Scenario {
+        name: "objects only do what a handle allows, with the kernel in sight",
+        cmdline: "test=program-objects protection=none",
+        output: OBJECTS_DONE,
+        ..PROGRAM
+    },
+    Scenario {
+        name: "calls with random numbers do nothing wrong, with the kernel hidden",
+        cmdline: "test=program-random protection=all",
+        output: &["self-test: calls without any sense did nothing wrong", "boot complete"],
+        ..PROGRAM
+    },
+    Scenario {
+        name: "calls with random numbers do nothing wrong, with the kernel in sight",
+        cmdline: "test=program-random protection=none",
+        output: &["self-test: calls without any sense did nothing wrong", "boot complete"],
+        ..PROGRAM
+    },
+    Scenario {
+        name: "memory that was removed cannot be used from any CPU, with the kernel hidden",
+        cmdline: "test=program-remove protection=all",
+        output: &["self-test: nobody could use the memory that was removed", "boot complete"],
+        ..PROGRAM
+    },
+    Scenario {
+        name: "memory that was removed cannot be used from any CPU, with the kernel in sight",
+        cmdline: "test=program-remove protection=none",
+        output: &["self-test: nobody could use the memory that was removed", "boot complete"],
+        ..PROGRAM
+    },
+    Scenario {
+        name: "programs with several threads can be ended at any moment, with the kernel hidden",
+        cmdline: "test=program-storm protection=all",
+        output: &["self-test: programs could be ended at any moment", "boot complete"],
+        ..PROGRAM
+    },
+    Scenario {
+        name: "programs with several threads can be ended at any moment, with the kernel in sight",
+        cmdline: "test=program-storm protection=none",
+        output: &["self-test: programs could be ended at any moment", "boot complete"],
+        ..PROGRAM
+    },
+    Scenario {
+        name: "several threads can change the memory of a program at once",
+        cmdline: "test=program-space",
+        output: &["self-test: the tables are always what the kernel believes", "boot complete"],
+        ..PROGRAM
+    },
+    Scenario {
+        name: "programs that take all the memory leave some for the kernel",
+        cmdline: "test=program-hoard",
+        output: &["self-test: a program has ", "pages were left for the kernel", "boot complete"],
+        ..PROGRAM
+    },
+    Scenario {
         name: "an NMI is reported while a program runs",
         cmdline: "test=program-interrupted protection=all",
         cpus: "1",
@@ -691,6 +751,13 @@ const SCENARIOS: &[Scenario] = &[
 const PROGRAMS_APART: &[&str] = &[
     "self-test: no program noticed the others nor the kernel",
     "self-test: the kernel never uses the stack of a program",
+    "boot complete",
+];
+
+const OBJECTS_DONE: &[&str] = &[
+    "self-test: objects only do what they are asked for by whoever can",
+    " failed: write to unmapped memory at 0x50000000",
+    "self-test: the memory of all the objects came back",
     "boot complete",
 ];
 
