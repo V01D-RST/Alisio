@@ -444,8 +444,17 @@ fn remove(file: &'static [u8]) {
 fn hoard(file: &'static [u8]) {
     let before = free_pages();
     const COUNT: u64 = 5;
+    // They share this page, and the kernel sees it through a space without a program.
+    let shared = Arc::new(Memory::new(PAGE_SIZE).expect("there is memory"));
+    let share = |space: &Space| {
+        let place = HOARDERS..HOARDERS + PAGE_SIZE;
+        space.map(place, &shared, 0, Rights::READ.and(Rights::WRITE)).expect("nothing is there");
+    };
+    let window = Space::new().expect("there is memory");
+    share(&window);
     let start = |_| {
-        let program = load(file, HOARD, 0);
+        let program = load(file, HOARD, COUNT);
+        share(&program.space);
         let process = program.process.clone();
         let thread = threads::spawn(Normal, move || {
             let ending = program.run();
@@ -454,11 +463,16 @@ fn hoard(file: &'static [u8]) {
         (process, thread.expect("there is memory"))
     };
     let hoarders: Vec<_> = (0..COUNT).map(start).collect();
-    let mut last = 0;
-    while free_pages() != last {
-        last = free_pages();
-        threads::sleep(300_000);
+    // Each one counts twice, and the second time is when it cannot have more.
+    let count = || {
+        let mut number = [0; 8];
+        window.read(HOARDERS, &mut number).expect("it is there");
+        u64::from_le_bytes(number)
+    };
+    while count() < 2 * COUNT {
+        threads::sleep(1000);
     }
+    let last = free_pages();
     let kept = ONLY_FOR_KERNEL..ONLY_FOR_KERNEL + 3 * Room::SMALL;
     assert!(kept.contains(&last), "{last} pages left of {before}");
     assert!(matches!(Program::load("probe", file, HELLO), Err(LoadError::OutOfMemory)));

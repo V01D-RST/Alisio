@@ -1,6 +1,7 @@
 //! Uses the objects of the kernel as they should be used, and as they should not.
 
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::hint::spin_loop;
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use alisio_abi::probe::*;
 use alisio_abi::program::*;
@@ -32,7 +33,7 @@ pub fn be_a_child(what: u64, detail: u64, given: Handle) {
         SNOOPS => snoop(given, Handle(detail as u32)),
         WRITES => write(HERE, 1),
         NEVER_ENDS => loop {
-            core::hint::spin_loop();
+            spin_loop();
         },
         LEAVES => exit_thread(),
         _ => panic!("nobody knows how to be the child {what}"),
@@ -123,7 +124,7 @@ fn start_child_in(child: Handle, space: Handle, what: u64, detail: u64, given: O
 fn wait_for(handle: Handle) -> Status {
     loop {
         match status(handle).expect("it allows it") {
-            Status::NOT_ENDED => core::hint::spin_loop(),
+            Status::NOT_ENDED => spin_loop(),
             status => return status,
         }
     }
@@ -410,21 +411,28 @@ pub fn remove_while_in_use(process: Handle, space: Handle) {
     map(space, REMOVED, memory, 0, PAGE, RW).expect("nothing uses these addresses");
     start_second(process, space, THERE, use_removed, 0);
     while SHARED.load(Ordering::Acquire) == 0 {
-        core::hint::spin_loop();
+        spin_loop();
     }
     // SAFETY: not safe by design, the other thread must notice.
     unsafe { unmap(space, REMOVED, PAGE) }.expect("it is there");
     SHARED.store(2, Ordering::Release);
     loop {
-        core::hint::spin_loop();
+        spin_loop();
     }
 }
 
 /// Until there is nothing left, of each thing.
-pub fn hoard(space: Handle) {
+pub fn hoard(space: Handle, count: u64) {
+    // SAFETY: the kernel has put it there, for all of them, and it stays.
+    let hoarders = unsafe { &*(HOARDERS as *const AtomicU64) };
     let mut total = 0;
     let memory = create_memory(8 * PAGE).expect("there is memory");
     map(space, HERE, memory, 0, 8 * PAGE, RW).expect("nothing uses these addresses");
+    // Later there may be nothing for those that start late.
+    hoarders.fetch_add(1, Ordering::Relaxed);
+    while hoarders.load(Ordering::Relaxed) < count {
+        spin_loop();
+    }
     let mut size = 256 << 20;
     while size >= PAGE {
         match create_memory(size) {
@@ -449,8 +457,9 @@ pub fn hoard(space: Handle) {
     }
     assert_eq!(close(memory), Ok(()));
     log!("self-test: a program has {} MiB, and cannot have more", total >> 20);
+    hoarders.fetch_add(1, Ordering::Relaxed);
     // The kernel looks around meanwhile, and ends this.
     loop {
-        core::hint::spin_loop();
+        spin_loop();
     }
 }

@@ -42,7 +42,7 @@ extern "sysv64" fn start(number: u64, first: u64, second: u64) -> ! {
         }
         OBJECTS => objects::use_them(first, second),
         RANDOM => random::call_anything(detail, first, second),
-        HOARD => objects::hoard(second),
+        HOARD => objects::hoard(second, detail),
         FULL => objects::fill_the_table(second),
         STORM => random::call_at_once(detail, first, second),
         REMOVE => objects::remove_while_in_use(first, second),

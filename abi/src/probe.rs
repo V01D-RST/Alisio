@@ -21,8 +21,11 @@ pub const OBJECTS: u64 = 5;
 /// Makes thousands of calls with numbers that are right, almost right or anything, and checks
 /// that each one only does what it can. The detail is the seed.
 pub const RANDOM: u64 = 6;
-/// Keeps all the memory that it can get.
+/// Keeps all the memory that it can get. The detail is how many do the same at once: each one
+/// adds 1 to the number at [`HOARDERS`], which they share, when it is ready to start and when it
+/// has finished.
 pub const HOARD: u64 = 7;
+pub const HOARDERS: u64 = 0x1234_5000;
 /// Several threads make calls with the same objects at once, until somebody ends it. The detail
 /// is the seed.
 pub const STORM: u64 = 9;
