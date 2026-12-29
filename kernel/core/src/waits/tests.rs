@@ -2,7 +2,7 @@ extern crate std;
 use super::*;
 use crate::random::Random;
 use Importance::{Background, Normal};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::vec;
 
 /// What a message can carry here.
@@ -67,7 +67,12 @@ impl Sim {
     }
 
     fn wait(&mut self, thread: &Thread, mode: Mode, elements: Vec<Element>) -> Option<Outcome> {
-        self.waits.begin(thread, mode, elements, true).expect("there is memory")
+        self.waits.begin(thread, mode, entries(elements), true)
+    }
+
+    /// Without waiting.
+    fn look(&mut self, thread: &Thread, elements: Vec<Element>) -> Option<Outcome> {
+        self.waits.begin(thread, Mode::Any, entries(elements), false)
     }
 
     /// Must not end at once.
@@ -111,6 +116,10 @@ impl Sim {
         assert!(matches!(outcome, Ok(None)), "{outcome:?}");
         reply
     }
+}
+
+fn entries(elements: Vec<Element>) -> Vec<Entry<Thing>> {
+    elements.into_iter().map(Entry::from).collect()
 }
 
 fn event(clears: bool) -> Arc<Notice<Thing>> {
@@ -262,8 +271,8 @@ fn who_gives_up_does_not_take_anything_later() {
     sim.waits.signal(&events[1]);
     assert_ready(sim.give_up(&a), 0);
     // It does not wait at all if there is no time.
-    assert_ready(sim.waits.begin(&a, Mode::Any, vec![on(&events[0])], false).unwrap(), 0);
-    assert_outcome!(sim.waits.begin(&a, Mode::Any, vec![on(&events[0])], false), Ok(Some(Outcome::TimedOut)));
+    assert_ready(sim.look(&a, vec![on(&events[0])]), 0);
+    assert_outcome!(sim.look(&a, vec![on(&events[0])]), Some(Outcome::TimedOut));
     sim.waits.signal(&events[0]);
     assert_eq!(sim.woken().len(), 1, "only the one from before");
 }
@@ -456,15 +465,11 @@ fn words_wake_up_only_those_that_wait_for_them() {
     let [a, b, c, d] = sim.threads();
     sim.waits.world.memory.insert(8, 5);
     assert_ready(sim.wait(&a, Mode::Any, vec![same(4, 0), same(8, 4)]), 1);
-    // As many places as there are queues, so that some share one.
-    let others: Vec<_> = (0..1000).map(|i| 1000 + i * 4).collect();
     sim.park(&a, vec![same(8, 5)]);
     sim.park(&b, vec![same(4, 0), same(8, 5)]);
     sim.park(&c, vec![same(8, 5)]);
     sim.park(&d, vec![same(8, 5)]);
-    for place in others {
-        assert_eq!(sim.waits.wake(word(place), 10, Owner::Thread(None)), 0);
-    }
+    assert_eq!(sim.waits.wake(word(12), 10, Owner::Thread(None)), 0);
     assert_eq!(sim.waits.wake(Word { memory: 2, offset: 8 }, 10, Owner::Thread(None)), 0);
     assert_eq!(sim.waits.wake(word(8), 0, Owner::Thread(None)), 0);
     assert_eq!(sim.waits.wake(word(8), 2, Owner::Thread(None)), 2);
@@ -487,7 +492,7 @@ fn waiters_can_be_moved_to_another_word() {
     }
     let value = |value| Element::Same { word: word(8), place: 8, size: WordSize::Four, value, owner: None };
     let nobody = || Owner::Thread(None);
-    assert_outcome!(sim.waits.requeue(&value(1), word(2000), 1, 9, nobody()), Err(RequeueError::Changed));
+    assert_outcome!(sim.waits.requeue(&value(1), word(2000), 1, 9, nobody()), Err(Changed));
     assert_eq!(sim.woken(), []);
     assert_outcome!(sim.waits.requeue(&value(0), word(2000), 1, 2, nobody()), Ok((1, 2)));
     assert_eq!(sim.woken(), [ThreadId::for_tests(0)]);
@@ -500,37 +505,80 @@ fn waiters_can_be_moved_to_another_word() {
     // To the same one: nothing changes.
     sim.outcome(&a);
     sim.park(&a, vec![same(8, 0)]);
-    assert_outcome!(sim.waits.requeue(&value(0), word(8), 0, 9, nobody()), Ok((0, 1)));
+    assert_outcome!(sim.waits.requeue(&value(0), word(8), 0, 9, nobody()), Ok((0, 0)));
     assert_eq!(sim.waits.wake(word(8), 9, nobody()), 1);
 }
 
-/// Two words that share a queue.
-fn neighbours() -> [u64; 2] {
-    let other = (1..).map(|i| i * 4).find(|place| queue_of(word(*place)) == queue_of(word(0)));
-    [0, other.unwrap()]
+/// A thread can be several times in the same line, and leave from any place.
+#[test]
+fn nobody_is_skipped_when_a_thread_leaves_a_line() {
+    let mut sim = Sim::new();
+    let [a, b, c, d] = sim.threads();
+    let [one, other] = [event(false), event(true)];
+    for leaves in 0..4 {
+        sim.waits.clear(&one);
+        let threads = [&a, &b, &c, &d];
+        for thread in threads {
+            sim.park(thread, vec![on(&one), on(&other), on(&one), on(&one)]);
+        }
+        sim.woken();
+        sim.give_up(threads[leaves]);
+        sim.waits.signal(&other);
+        let first = (0..4).find(|i| *i != leaves).unwrap();
+        assert_eq!(sim.woken(), [ThreadId::for_tests(first as u32)]);
+        assert_ready(sim.outcome(threads[first]), 1);
+        sim.waits.signal(&one);
+        let rest: Vec<_> = (0..4).filter(|i| ![leaves, first].contains(i)).collect();
+        assert_eq!(sim.woken(), [0, 1].map(|i| ThreadId::for_tests(rest[i] as u32)));
+        rest.iter().for_each(|i| assert_ready(sim.outcome(threads[*i]), 0));
+    }
+    // With words, which only are there while somebody waits.
+    sim.park(&a, vec![same(4, 0), same(8, 0), same(4, 0)]);
+    sim.park(&b, vec![same(4, 0)]);
+    sim.park(&c, vec![same(8, 0)]);
+    assert_eq!(sim.waits.wake(word(8), 1, Owner::Thread(None)), 1);
+    assert_ready(sim.outcome(&a), 1);
+    assert_eq!(sim.waits.words.len(), 2);
+    assert_eq!(sim.waits.wake(word(4), 5, Owner::Thread(None)), 1);
+    assert_ready(sim.outcome(&b), 0);
+    sim.give_up(&c);
+    assert!(sim.waits.words.is_empty());
 }
 
-/// A thread can be several times in the same queue.
+/// While this works, nobody else in the whole system can wait for anything.
 #[test]
-fn nobody_is_skipped_when_a_thread_leaves_a_queue() {
+fn many_threads_with_long_lists_do_not_take_long() {
     let mut sim = Sim::new();
-    let [a, b, c] = sim.threads();
+    let threads: Vec<_> = (0..2000).map(|_| sim.thread(Normal)).collect();
+    let owner = sim.thread(Background);
+    let [event, missing] = [event(false), event(false)];
     let [left, right] = End::pair();
-    (0..MAX_QUEUED as u32).for_each(|number| sim.send(&left, number).unwrap());
-    sim.park(&a, vec![Element::Room(left.clone()), Element::Message(left.clone())]);
-    sim.park(&b, vec![Element::Message(left.clone())]);
-    sim.send(&right, 1).unwrap();
-    assert_ready(sim.outcome(&a), 1);
-    assert_ready(sim.outcome(&b), 0);
+    let start = std::time::Instant::now();
+    for (i, thread) in threads.iter().enumerate() {
+        // The same thing, as many times as it can be.
+        let (mode, last) = if i % 2 == 0 { (Mode::Any, &event) } else { (Mode::All, &missing) };
+        let mut list = vec![on(&event); 127];
+        list.push(on(last));
+        assert_outcome!(sim.wait(thread, mode, list), None);
+    }
+    sim.waits.signal(&event);
+    assert_eq!(sim.woken().len(), 1000);
+    sim.waits.signal(&missing);
+    assert_eq!(sim.woken().len(), 1000);
+    threads.iter().for_each(|thread| _ = sim.outcome(thread).unwrap());
 
-    let [first, second] = neighbours();
-    sim.park(&a, vec![same(first, 0), same(second, 0)]);
-    sim.park(&b, vec![same(second, 0)]);
-    sim.park(&c, vec![same(first, 0)]);
-    assert_eq!(sim.waits.wake(word(second), 5, Owner::Thread(None)), 2);
-    assert_ready(sim.outcome(&a), 1);
-    assert_ready(sim.outcome(&b), 0);
-    assert_outcome!(sim.outcome(&c), None);
+    threads.iter().for_each(|thread| sim.park(thread, vec![Element::Message(left.clone()); 128]));
+    sim.waits.close(&right);
+    threads.iter().for_each(|thread| assert_ready(sim.outcome(thread), 0));
+    threads.iter().for_each(|thread| sim.park(thread, vec![same_with_owner(4, 0, &owner)]));
+    let owned = |owner: &Thread| Owner::Thread(Some(owner.clone()));
+    assert_eq!(sim.waits.requeue(&same(4, 0), word(8), 1, usize::MAX, owned(&owner)), Ok((1, 1999)));
+    for _ in 0..999 {
+        assert_eq!(sim.waits.wake(word(8), 1, Owner::FirstWoken), 1);
+    }
+    assert_eq!(sim.waits.wake(word(8), usize::MAX, owned(&owner)), 1000);
+    // It is a small part of a second, unless the time grows with the square of something.
+    assert!(start.elapsed().as_secs() < 5, "{:?}", start.elapsed());
 }
 
 #[test]
@@ -646,10 +694,9 @@ fn a_word_can_have_an_owner() {
     assert_eq!(sim.waits.wake(word(4), 0, Owner::Thread(Some(x.clone()))), 0);
     assert_eq!(sim.importance(&x), Background);
     // Each word has its own.
-    let [first, second] = neighbours();
     sim.outcome(&c);
-    sim.park(&a, vec![same_with_owner(first, 0, &x)]);
-    sim.park(&c, vec![same_with_owner(second, 0, &y)]);
+    sim.park(&a, vec![same_with_owner(12, 0, &x)]);
+    sim.park(&c, vec![same_with_owner(16, 0, &y)]);
     assert_eq!((sim.importance(&x), sim.importance(&y)), (Normal, Normal));
 }
 
@@ -831,7 +878,7 @@ fn run(seed: u64) {
                     What::Answer(_) => unreachable!(),
                 });
                 let can_wait = below(5) > 0;
-                let outcome = sim.waits.begin(&threads[thread], mode, elements.collect(), can_wait).unwrap();
+                let outcome = sim.waits.begin(&threads[thread], mode, entries(elements.collect()), can_wait);
                 match outcome {
                     None => {
                         assert!(can_wait);
@@ -906,8 +953,8 @@ fn run(seed: u64) {
                 let woken = wake.min(waiters(&model.words[from]));
                 settle(&mut sim, &mut model, &threads, None, &mut counts);
                 let queue = &mut model.words[from];
-                let moving = count.min(queue.len());
-                assert_eq!(moved.unwrap(), (woken, moving));
+                let moving = if from == to { 0 } else { count.min(queue.len()) };
+                assert_eq!(moved, Ok((woken, moving)));
                 if from != to {
                     let moving: Vec<_> = queue.drain(..moving).collect();
                     for (thread, place) in &moving {
@@ -1051,8 +1098,15 @@ fn check(sim: &Sim, model: &Model, threads: &[Thread], step: usize) {
         };
         assert!(!is_satisfied, "step {step}: {thread} waits for {mode:?} of {list:?}, and it is there");
     }
-    let queued: usize = sim.waits.words.iter().map(VecDeque::len).sum();
-    assert_eq!(queued, model.words.iter().map(Vec::len).sum(), "step {step}");
+    for (index, model) in model.words.iter().enumerate() {
+        let mut line = Vec::new();
+        let mut next = sim.waits.first_for(word(index as u64 * 4));
+        while let Some(Spot { waiter, index }) = next {
+            line.push((threads.iter().position(|thread| Arc::ptr_eq(thread, &waiter)).unwrap(), index));
+            next = waiter.0.get(&sim.waits.key).wait.as_ref().unwrap().list[index].next.clone();
+        }
+        assert_eq!(line, *model, "step {step}");
+    }
 
     let mut expected = [false; THREADS];
     for lender in (0..THREADS).step_by(2) {

@@ -7,24 +7,25 @@
 //!
 //! Whoever waits keeps what it waits for alive. Nothing that has to do something more when it is
 //! dropped is dropped here: messages, and what they carry, go back to the caller.
+//!
+//! Programs decide how many threads wait and for how many things, and everybody else waits while
+//! this works. So those that wait are in lines where any can leave at once, and nothing goes
+//! through a line looking for somebody: whoever is the first has what it wanted, or goes away.
 
 mod shared;
 #[cfg(test)]
 #[allow(unsafe_code)]
 mod tests;
 
-use alloc::collections::{LinkedList, TryReserveError, VecDeque};
+use alloc::collections::{BTreeMap, LinkedList};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::fmt;
 
-use alisio_abi::program::Rights;
+use alisio_abi::program::{MAX_QUEUED, Rights};
 
 use crate::scheduler::{Importance, ThreadId};
 use shared::{Key, Shared};
-
-/// Messages that can be on their way in each direction of a channel.
-pub const MAX_QUEUED: usize = 64;
 
 /// What the kernel does for this, with everything locked.
 pub trait World {
@@ -73,18 +74,83 @@ struct WaiterState<O> {
     own: Importance,
     /// How many threads that are important are waiting for this one.
     lenders: usize,
-    /// Who makes this one wait, if there is only one.
-    lends_to: Option<Arc<Waiter<O>>>,
+    loan: Loan<O>,
     /// The next wait must end at once.
     is_interrupted: bool,
     wait: Option<Wait<O>>,
 }
 
+/// To whom a thread lends its importance while it waits.
+enum Loan<O> {
+    Nobody,
+    Thread(Arc<Waiter<O>>),
+    /// The owner of the word.
+    Word(Word),
+}
+
+impl<O> Clone for Loan<O> {
+    fn clone(&self) -> Self {
+        match self {
+            Self::Nobody => Self::Nobody,
+            Self::Thread(waiter) => Self::Thread(waiter.clone()),
+            Self::Word(word) => Self::Word(*word),
+        }
+    }
+}
+
 struct Wait<O> {
     mode: Mode,
-    elements: Vec<Element<O>>,
-    /// Once it has one, it is in no queue.
+    list: Vec<Entry<O>>,
+    /// Once it has one, it is in no line.
     outcome: Option<Outcome<O>>,
+}
+
+/// An element in the list of a thread, with its place in the line of those that wait for it.
+pub struct Entry<O> {
+    element: Element<O>,
+    /// If the mode is [`Mode::All`], only one of the elements is: any that is missing.
+    is_in_line: bool,
+    previous: Option<Spot<O>>,
+    next: Option<Spot<O>>,
+}
+
+impl<O> From<Element<O>> for Entry<O> {
+    fn from(element: Element<O>) -> Self {
+        Self { element, is_in_line: false, previous: None, next: None }
+    }
+}
+
+/// A position in the list of a thread.
+struct Spot<O> {
+    waiter: Arc<Waiter<O>>,
+    index: usize,
+}
+
+impl<O> Clone for Spot<O> {
+    fn clone(&self) -> Self {
+        Self { waiter: self.waiter.clone(), index: self.index }
+    }
+}
+
+/// Those that wait for the same thing, in the order in which they came.
+struct Line<O> {
+    first: Option<Spot<O>>,
+    last: Option<Spot<O>>,
+}
+
+impl<O> Line<O> {
+    const fn new() -> Self {
+        Self { first: None, last: None }
+    }
+}
+
+/// A word that somebody waits for.
+struct Place<O> {
+    line: Line<O>,
+    /// Who makes them wait.
+    owner: Option<Arc<Waiter<O>>>,
+    /// How many of them are important and do not wait for anything else.
+    lenders: usize,
 }
 
 impl<O> WaiterState<O> {
@@ -99,7 +165,7 @@ impl<O> Waiter<O> {
             id: None,
             own: importance,
             lenders: 0,
-            lends_to: None,
+            loan: Loan::Nobody,
             is_interrupted: false,
             wait: None,
         }))
@@ -113,12 +179,12 @@ struct NoticeState<O> {
     is_active: bool,
     /// By itself, for the first one that receives it.
     clears: bool,
-    queue: Queue<O>,
+    line: Line<O>,
 }
 
 impl<O> Notice<O> {
     pub const fn new(clears: bool) -> Self {
-        Self(Shared::new(NoticeState { is_active: false, clears, queue: VecDeque::new() }))
+        Self(Shared::new(NoticeState { is_active: false, clears, line: Line::new() }))
     }
 }
 
@@ -128,8 +194,17 @@ struct Side<O> {
     is_open: bool,
     /// What it can receive.
     inbox: LinkedList<Message<O>>,
-    /// Who waits for anything on this side.
-    queue: Queue<O>,
+    /// Who waits, on this side, for a message, for room, or for the other one to be closed.
+    messages: Line<O>,
+    room: Line<O>,
+    closed: Line<O>,
+}
+
+impl<O> Side<O> {
+    const fn new() -> Self {
+        let inbox = LinkedList::new();
+        Self { is_open: true, inbox, messages: Line::new(), room: Line::new(), closed: Line::new() }
+    }
 }
 
 /// One of the two sides of a channel. The side is open until [`Waits::close`], and not while
@@ -148,8 +223,7 @@ impl<O> Clone for End<O> {
 impl<O> End<O> {
     /// The two sides of a new channel.
     pub fn pair() -> [Self; 2] {
-        let side = || Shared::new(Side { is_open: true, inbox: LinkedList::new(), queue: VecDeque::new() });
-        let channel = Arc::new(Channel([side(), side()]));
+        let channel = Arc::new(Channel([Shared::new(Side::new()), Shared::new(Side::new())]));
         [false, true].map(|side| Self { channel: channel.clone(), side })
     }
 
@@ -177,12 +251,12 @@ struct ReplyState<O> {
     /// Until it stops waiting. It lends its importance to who is working on this.
     caller: Option<Arc<Waiter<O>>>,
     /// Who waits for the caller to give up.
-    queue: Queue<O>,
+    given_up: Line<O>,
 }
 
 impl<O> Reply<O> {
     pub const fn new() -> Self {
-        Self(Shared::new(ReplyState { caller: None, queue: VecDeque::new() }))
+        Self(Shared::new(ReplyState { caller: None, given_up: Line::new() }))
     }
 }
 
@@ -193,7 +267,7 @@ impl<O> Default for Reply<O> {
 }
 
 /// Some bytes of memory that programs share. They can see it at different addresses.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Word {
     /// Never reused.
     pub memory: u64,
@@ -285,12 +359,9 @@ pub enum SendError {
     Closed,
 }
 
+/// The word does not have that value any more.
 #[derive(Debug, PartialEq, Eq)]
-pub enum RequeueError {
-    /// The word does not have that value.
-    Changed,
-    OutOfMemory,
-}
+pub struct Changed;
 
 /// Who makes wait those that wait for a word, from now on.
 pub enum Owner<O> {
@@ -299,16 +370,20 @@ pub enum Owner<O> {
     FirstWoken,
 }
 
-/// Threads in the order in which they came, with the position of this in their lists.
-type Queue<O> = VecDeque<(Arc<Waiter<O>>, usize)>;
-
-const WORD_QUEUES: usize = 256;
+impl<O> Owner<O> {
+    fn known(self, first_woken: Option<Arc<Waiter<O>>>) -> Option<Arc<Waiter<O>>> {
+        match self {
+            Self::Thread(owner) => owner,
+            Self::FirstWoken => first_woken,
+        }
+    }
+}
 
 pub struct Waits<O, W> {
     pub world: W,
     key: Key,
-    /// Those that wait for words. Each word goes to one of them, which it can share with others.
-    words: [Queue<O>; WORD_QUEUES],
+    /// Only those that somebody waits for.
+    words: BTreeMap<Word, Place<O>>,
 }
 
 impl<O: Carried, W: World> Waits<O, W> {
@@ -318,7 +393,7 @@ impl<O: Carried, W: World> Waits<O, W> {
     pub const unsafe fn new(world: W) -> Self {
         // SAFETY: promised by the caller.
         let key = unsafe { Key::new() };
-        Self { world, key, words: [const { VecDeque::new() }; WORD_QUEUES] }
+        Self { world, key, words: BTreeMap::new() }
     }
 
     /// The thread exists, with its own importance.
@@ -336,46 +411,48 @@ impl<O: Carried, W: World> Waits<O, W> {
     }
 
     /// Starts to wait, unless there is an outcome at once. If `can_wait` is false, there always is.
-    /// It must not be waiting for anything else.
+    /// It must not be waiting for anything else. This uses memory for the words of the list.
     pub fn begin(
         &mut self,
         waiter: &Arc<Waiter<O>>,
         mode: Mode,
-        elements: Vec<Element<O>>,
+        list: Vec<Entry<O>>,
         can_wait: bool,
-    ) -> Result<Option<Outcome<O>>, TryReserveError> {
+    ) -> Option<Outcome<O>> {
         if self.take_interruption(waiter) {
-            return Ok(Some(Outcome::Interrupted));
+            return Some(Outcome::Interrupted);
         }
-        let is_different = |element: &Element<O>| match element {
+        let is_different = |entry: &Entry<O>| match &entry.element {
             Element::Same { place, size, value, .. } => self.world.read(*place, *size) != *value,
             element => self.is_ready(element),
         };
         let ready = match mode {
-            Mode::Any => elements.iter().position(is_different),
-            Mode::All => elements.iter().all(is_different).then_some(0),
+            Mode::Any => list.iter().position(is_different),
+            Mode::All => list.iter().all(is_different).then_some(0),
         };
         if let Some(index) = ready {
-            let outcome = self.take(waiter, mode, &elements, index);
-            if let Element::Take(end) = &elements[index] {
+            let outcome = match mode {
+                Mode::Any => self.take(waiter, &list[index].element),
+                Mode::All => list.iter().find_map(|entry| self.take(waiter, &entry.element)),
+            };
+            if let Element::Take(end) = &list[index].element {
                 self.settle(&Element::Room(end.other()));
             }
-            return Ok(Some(outcome));
+            return Some(outcome.unwrap_or(Outcome::Ready(index)));
         }
         if !can_wait {
-            return Ok(Some(Outcome::TimedOut));
+            return Some(Outcome::TimedOut);
         }
-        self.enter_queues(waiter, mode, elements)?;
-        Ok(None)
+        self.enter_lines(waiter, mode, list);
+        None
     }
 
     /// How a wait ended, if it did. If it did not, it can end now.
     pub fn finish(&mut self, waiter: &Arc<Waiter<O>>, otherwise: Option<Outcome<O>>) -> Option<Outcome<O>> {
         if waiter.0.get(&self.key).wait.as_ref()?.outcome.is_none() {
             let outcome = otherwise?;
-            self.leave_queues(waiter);
-            waiter.0.get_mut(&mut self.key).wait = None;
-            return Some(outcome);
+            self.leave_lines(waiter);
+            self.wait_of(waiter).outcome = Some(outcome);
         }
         waiter.0.get_mut(&mut self.key).wait.take()?.outcome
     }
@@ -445,8 +522,7 @@ impl<O: Carried, W: World> Waits<O, W> {
             return Ok(Some(Outcome::TimedOut));
         }
         reply.0.get_mut(&mut self.key).caller = Some(waiter.clone());
-        let elements = alloc::vec![Element::Answer(reply.clone())];
-        self.enter_queues(waiter, Mode::Any, elements).expect("it is in none");
+        self.enter_lines(waiter, Mode::Any, alloc::vec![Element::Answer(reply.clone()).into()]);
         self.send(end, parcel)?;
         Ok(None)
     }
@@ -470,7 +546,7 @@ impl<O: Carried, W: World> Waits<O, W> {
     /// Changes who is working on an answer.
     pub fn set_holder(&mut self, reply: &Reply<O>, holder: Option<&Arc<Waiter<O>>>) {
         if let Some(caller) = reply.0.get(&self.key).caller.clone() {
-            self.lend(&caller, holder.cloned());
+            self.lend(&caller, holder.map_or(Loan::Nobody, |holder| Loan::Thread(holder.clone())));
         }
     }
 
@@ -479,34 +555,24 @@ impl<O: Carried, W: World> Waits<O, W> {
         let side = end.this().get_mut(&mut self.key);
         side.is_open = false;
         let lost = core::mem::take(&mut side.inbox);
-        self.settle(&Element::Closed(end.other()));
+        for element in [Element::Message, Element::Room, Element::Closed] {
+            self.settle(&element(end.other()));
+        }
         lost
     }
 
     /// Wakes up those that wait for a word, up to `limit` and in order. Returns how many.
     pub fn wake(&mut self, word: Word, limit: usize, owner: Owner<O>) -> usize {
         let (count, first) = self.wake_first(word, limit);
-        self.set_owner(
-            word,
-            match owner {
-                Owner::Thread(owner) => owner,
-                Owner::FirstWoken => first,
-            },
-        );
+        self.set_owner(word, owner.known(first));
         count
     }
 
     fn wake_first(&mut self, word: Word, limit: usize) -> (usize, Option<Arc<Waiter<O>>>) {
         let (mut count, mut first) = (0, None);
-        let mut position = 0;
         while count < limit
-            && let Some((waiter, index)) = self.words[queue_of(word)].get(position).cloned()
+            && let Some(Spot { waiter, index }) = self.first_for(word)
         {
-            if self.word_of(&waiter, index) != Some(word) {
-                position += 1;
-                continue;
-            }
-            position -= entries_before(&self.words[queue_of(word)], position, &waiter);
             self.complete(&waiter, Outcome::Ready(index));
             first.get_or_insert(waiter);
             count += 1;
@@ -514,8 +580,13 @@ impl<O: Carried, W: World> Waits<O, W> {
         (count, first)
     }
 
+    fn first_for(&self, word: Word) -> Option<Spot<O>> {
+        self.words.get(&word)?.line.first.clone()
+    }
+
     /// If `from`, which must be a word, still has its value, wakes up the first ones that wait for
-    /// it, and makes the next ones wait for `to` instead. Returns how many of each.
+    /// it, and makes the next ones wait for `to` instead. Returns how many of each. This uses
+    /// memory for a word.
     pub fn requeue(
         &mut self,
         from: &Element<O>,
@@ -523,64 +594,46 @@ impl<O: Carried, W: World> Waits<O, W> {
         wake: usize,
         limit: usize,
         owner: Owner<O>,
-    ) -> Result<(usize, usize), RequeueError> {
+    ) -> Result<(usize, usize), Changed> {
         let Element::Same { word: from, place, size, value, .. } = *from else { panic!("it is not a word") };
         if self.world.read(place, size) != value {
-            return Err(RequeueError::Changed);
+            return Err(Changed);
         }
-        let (source, target) = (queue_of(from), queue_of(to));
-        let limit = limit.min(self.words[source].len());
-        self.words[target].try_reserve(limit).map_err(|_| RequeueError::OutOfMemory)?;
         let (woken, first) = self.wake_first(from, wake);
-        let (mut position, mut unseen, mut moved) = (0, self.words[source].len(), 0);
-        while moved < limit && unseen > 0 {
-            unseen -= 1;
-            let (waiter, index) = self.words[source][position].clone();
-            if self.word_of(&waiter, index) != Some(from) {
-                position += 1;
-                continue;
+        let mut moved = 0;
+        // Otherwise the first one would always be there.
+        let limit = if from == to { 0 } else { limit };
+        while moved < limit
+            && let Some(Spot { waiter, index }) = self.first_for(from)
+        {
+            let is_lending = matches!(waiter.0.get(&self.key).loan, Loan::Word(_));
+            self.lend(&waiter, Loan::Nobody);
+            self.leave(&waiter, index);
+            let Element::Same { word, .. } = &mut self.entry(&waiter, index).element else {
+                panic!("it waits for something else")
+            };
+            *word = to;
+            self.enter(&waiter, index);
+            if is_lending {
+                self.lend(&waiter, Loan::Word(to));
             }
             moved += 1;
-            if from == to {
-                position += 1;
-                continue;
-            }
-            let entry = self.words[source].remove(position).expect("it was there");
-            self.words[target].push_back(entry);
-            let wait = waiter.0.get_mut(&mut self.key).wait.as_mut();
-            if let Some(Element::Same { word, .. }) = wait.and_then(|wait| wait.elements.get_mut(index)) {
-                *word = to;
-            }
         }
-        self.set_owner(
-            to,
-            match owner {
-                Owner::Thread(owner) => owner,
-                Owner::FirstWoken => first,
-            },
-        );
+        self.set_owner(to, owner.known(first));
         Ok((woken, moved))
-    }
-
-    /// The word that a thread waits for in that position of its list.
-    fn word_of(&self, waiter: &Waiter<O>, index: usize) -> Option<Word> {
-        match waiter.0.get(&self.key).wait.as_ref()?.elements.get(index)? {
-            Element::Same { word, .. } => Some(*word),
-            _ => None,
-        }
     }
 
     /// Everybody who only waits for that word lends its importance to another thread.
     fn set_owner(&mut self, word: Word, owner: Option<Arc<Waiter<O>>>) {
-        let mut position = 0;
-        while let Some((waiter, index)) = self.words[queue_of(word)].get(position).cloned() {
-            position += 1;
-            let is_alone = waiter.0.get(&self.key).wait.as_ref().is_some_and(|wait| wait.elements.len() == 1);
-            if is_alone && self.word_of(&waiter, index) == Some(word) {
-                self.lend(&waiter, owner.clone());
-            }
+        let Some(place) = self.words.get_mut(&word) else { return };
+        let old = core::mem::replace(&mut place.owner, owner.clone());
+        if place.lenders > 0 {
+            // In this order, so that who is in both does not change twice.
+            owner.into_iter().for_each(|owner| self.change_lenders(Loan::Thread(owner), true));
+            old.into_iter().for_each(|old| self.change_lenders(Loan::Thread(old), false));
         }
     }
+
     fn take_interruption(&mut self, waiter: &Waiter<O>) -> bool {
         let state = waiter.0.get_mut(&mut self.key);
         assert!(state.wait.is_none(), "it was waiting");
@@ -602,167 +655,202 @@ impl<O: Carried, W: World> Waits<O, W> {
         }
     }
 
-    /// Takes what ends a wait: the element at `index`, or all of them.
-    fn take(
-        &mut self,
-        waiter: &Arc<Waiter<O>>,
-        mode: Mode,
-        elements: &[Element<O>],
-        index: usize,
-    ) -> Outcome<O> {
-        let taken = if mode == Mode::Any { &elements[index..=index] } else { elements };
-        for element in taken {
-            match element {
-                Element::Notice(notice) => {
-                    let state = notice.0.get_mut(&mut self.key);
-                    state.is_active &= !state.clears;
-                }
-                Element::Take(end) => {
-                    let message = end.this().get_mut(&mut self.key).inbox.pop_front();
-                    let Some(message) = message else { return Outcome::Closed };
-                    message.replies().for_each(|reply| self.set_holder(reply, Some(waiter)));
-                    return Outcome::Message(message);
-                }
-                _ => (),
-            }
-        }
-        Outcome::Ready(index)
-    }
-
-    /// Where a thread is while it waits for that.
-    fn queue<'a>(&'a mut self, element: &'a Element<O>) -> Option<&'a mut Queue<O>> {
+    /// Takes something that is ready. If it had a message, that is the outcome.
+    fn take(&mut self, waiter: &Arc<Waiter<O>>, element: &Element<O>) -> Option<Outcome<O>> {
         match element {
-            Element::Notice(notice) => Some(&mut notice.0.get_mut(&mut self.key).queue),
-            Element::Message(end) | Element::Take(end) | Element::Room(end) | Element::Closed(end) => {
-                Some(&mut end.this().get_mut(&mut self.key).queue)
+            Element::Notice(notice) => {
+                let state = notice.0.get_mut(&mut self.key);
+                state.is_active &= !state.clears;
+                None
             }
-            Element::GivenUp(reply) => Some(&mut reply.0.get_mut(&mut self.key).queue),
-            Element::Answer(_) => None,
-            Element::Same { word, .. } => Some(&mut self.words[queue_of(*word)]),
+            Element::Take(end) => {
+                let message = end.this().get_mut(&mut self.key).inbox.pop_front();
+                let Some(message) = message else { return Some(Outcome::Closed) };
+                message.replies().for_each(|reply| self.set_holder(reply, Some(waiter)));
+                Some(Outcome::Message(message))
+            }
+            _ => None,
         }
     }
 
-    fn enter_queues(
-        &mut self,
-        waiter: &Arc<Waiter<O>>,
-        mode: Mode,
-        elements: Vec<Element<O>>,
-    ) -> Result<(), TryReserveError> {
-        for (index, element) in elements.iter().enumerate() {
-            let Some(queue) = self.queue(element) else { continue };
-            if let Err(e) = queue.try_reserve(1) {
-                self.leave_those(waiter, &elements[..index]);
-                return Err(e);
-            }
-            queue.push_back((waiter.clone(), index));
+    fn wait_of<'a>(&'a mut self, waiter: &'a Waiter<O>) -> &'a mut Wait<O> {
+        waiter.0.get_mut(&mut self.key).wait.as_mut().expect("it is waiting")
+    }
+
+    fn entry<'a>(&'a mut self, waiter: &'a Waiter<O>, index: usize) -> &'a mut Entry<O> {
+        &mut self.wait_of(waiter).list[index]
+    }
+
+    /// Where threads are while they wait for that. If it is a word, somebody must be.
+    fn line<'a>(&'a mut self, element: &'a Element<O>) -> Option<&'a mut Line<O>> {
+        Some(match element {
+            Element::Notice(notice) => &mut notice.0.get_mut(&mut self.key).line,
+            Element::Message(end) | Element::Take(end) => &mut end.this().get_mut(&mut self.key).messages,
+            Element::Room(end) => &mut end.this().get_mut(&mut self.key).room,
+            Element::Closed(end) => &mut end.this().get_mut(&mut self.key).closed,
+            Element::GivenUp(reply) => &mut reply.0.get_mut(&mut self.key).given_up,
+            // `Reply::caller` has it.
+            Element::Answer(_) => return None,
+            Element::Same { word, .. } => &mut self.words.get_mut(word)?.line,
+        })
+    }
+
+    /// Goes to the end of the line of one of its elements.
+    fn enter(&mut self, waiter: &Arc<Waiter<O>>, index: usize) {
+        let element = self.entry(waiter, index).element.clone();
+        if let Element::Same { word, .. } = element {
+            self.words.entry(word).or_insert(Place { line: Line::new(), owner: None, lenders: 0 });
         }
-        let owner = match &elements[..] {
-            [Element::Same { word, owner, .. }] => Some((*word, owner.clone())),
+        let Some(line) = self.line(&element) else { return };
+        let spot = Spot { waiter: waiter.clone(), index };
+        let last = line.last.replace(spot.clone());
+        match &last {
+            Some(last) => self.entry(&last.waiter, last.index).next = Some(spot),
+            None => line.first = Some(spot),
+        }
+        let entry = self.entry(waiter, index);
+        (entry.is_in_line, entry.previous) = (true, last);
+    }
+
+    /// The opposite, if it is there.
+    fn leave(&mut self, waiter: &Waiter<O>, index: usize) {
+        let entry = self.entry(waiter, index);
+        if !core::mem::take(&mut entry.is_in_line) {
+            return;
+        }
+        let (element, previous, next) = (entry.element.clone(), entry.previous.take(), entry.next.take());
+        match &previous {
+            Some(spot) => self.entry(&spot.waiter, spot.index).next = next.clone(),
+            None => self.line(&element).expect("it is in it").first = next.clone(),
+        }
+        let is_empty = previous.is_none() && next.is_none();
+        match next {
+            Some(spot) => self.entry(&spot.waiter, spot.index).previous = previous,
+            None => self.line(&element).expect("it is in it").last = previous,
+        }
+        if let Element::Same { word, .. } = element
+            && is_empty
+        {
+            self.words.remove(&word);
+        }
+    }
+
+    fn enter_lines(&mut self, waiter: &Arc<Waiter<O>>, mode: Mode, list: Vec<Entry<O>>) {
+        let places = match mode {
+            Mode::Any => 0..list.len(),
+            Mode::All => {
+                let missing = list.iter().position(|entry| !self.is_ready(&entry.element));
+                let missing = missing.expect("otherwise it would not wait");
+                missing..missing + 1
+            }
+        };
+        let owner = match &list[..] {
+            [Entry { element: Element::Same { word, owner, .. }, .. }] => Some((*word, owner.clone())),
             _ => None,
         };
-        waiter.0.get_mut(&mut self.key).wait = Some(Wait { mode, elements, outcome: None });
+        waiter.0.get_mut(&mut self.key).wait = Some(Wait { mode, list, outcome: None });
+        places.for_each(|index| self.enter(waiter, index));
         if let Some((word, owner)) = owner {
             self.set_owner(word, owner);
-        }
-        Ok(())
-    }
-
-    fn leave_those(&mut self, waiter: &Arc<Waiter<O>>, elements: &[Element<O>]) {
-        for element in elements {
-            if let Some(queue) = self.queue(element) {
-                queue.retain(|(other, _)| !Arc::ptr_eq(other, waiter));
-            }
+            self.lend(waiter, Loan::Word(word));
         }
     }
 
     /// The thread does not wait for anything any more, nor lends anything.
-    fn leave_queues(&mut self, waiter: &Arc<Waiter<O>>) -> Vec<Element<O>> {
-        let wait = waiter.0.get_mut(&mut self.key).wait.as_mut().expect("it is waiting");
-        let elements = core::mem::take(&mut wait.elements);
-        self.leave_those(waiter, &elements);
-        self.lend(waiter, None);
-        if let [Element::Answer(reply)] = &elements[..] {
-            reply.0.get_mut(&mut self.key).caller = None;
-            self.settle(&Element::GivenUp(reply.clone()));
+    fn leave_lines(&mut self, waiter: &Arc<Waiter<O>>) {
+        self.lend(waiter, Loan::Nobody);
+        for index in 0..self.wait_of(waiter).list.len() {
+            self.leave(waiter, index);
         }
-        elements
+        if let Some(Element::Answer(reply)) = self.wait_of(waiter).list.first().map(|entry| &entry.element) {
+            let reply = reply.clone();
+            reply.0.get_mut(&mut self.key).caller = None;
+            self.settle(&Element::GivenUp(reply));
+        }
     }
 
     /// Ends a wait, and tells the thread.
     fn complete(&mut self, waiter: &Arc<Waiter<O>>, outcome: Outcome<O>) {
-        self.leave_queues(waiter);
+        self.leave_lines(waiter);
         self.set_outcome(waiter, outcome);
     }
 
     fn set_outcome(&mut self, waiter: &Waiter<O>, outcome: Outcome<O>) {
-        let state = waiter.0.get_mut(&mut self.key);
-        state.wait.as_mut().expect("it is waiting").outcome = Some(outcome);
-        if let Some(id) = state.id {
+        self.wait_of(waiter).outcome = Some(outcome);
+        if let Some(id) = waiter.0.get(&self.key).id {
             self.world.wake(id);
         }
     }
 
-    /// Something is ready, perhaps: ends the waits that were only missing that. The queue is the
-    /// one where `element` would be. If somebody gets a message here, there were none before, so
-    /// that does not make room for more.
+    /// Something may be ready: ends the waits that were only missing that. If somebody gets a
+    /// message here, there were none before, so that does not make room for more.
     fn settle(&mut self, element: &Element<O>) {
-        let mut position = 0;
-        while let Some((waiter, index)) = self.queue(element).and_then(|queue| queue.get(position).cloned()) {
-            let wait = waiter.0.get(&self.key).wait.as_ref().expect("it is in a queue");
-            let mode = wait.mode;
-            let is_ready = match mode {
-                Mode::Any => self.is_ready(&wait.elements[index]),
-                Mode::All => wait.elements.iter().all(|element| self.is_ready(element)),
-            };
-            if !is_ready {
-                position += 1;
+        while self.is_ready(element)
+            && let Some(Spot { waiter, index }) = self.line(element).and_then(|line| line.first.clone())
+        {
+            let Wait { mode, list, .. } = waiter.0.get(&self.key).wait.as_ref().expect("it is in a line");
+            if *mode == Mode::Any {
+                let element = list[index].element.clone();
+                self.leave_lines(&waiter);
+                let outcome = self.take(&waiter, &element);
+                self.set_outcome(&waiter, outcome.unwrap_or(Outcome::Ready(index)));
                 continue;
             }
-            let queue = self.queue(element).expect("it is there");
-            position -= entries_before(queue, position, &waiter);
-            let elements = self.leave_queues(&waiter);
-            let outcome = self.take(&waiter, mode, &elements, if mode == Mode::Any { index } else { 0 });
-            self.set_outcome(&waiter, outcome);
+            if let Some(missing) = list.iter().position(|entry| !self.is_ready(&entry.element)) {
+                self.leave(&waiter, index);
+                self.enter(&waiter, missing);
+                continue;
+            }
+            self.leave_lines(&waiter);
+            for index in 0..self.wait_of(&waiter).list.len() {
+                let element = self.entry(&waiter, index).element.clone();
+                self.take(&waiter, &element);
+            }
+            self.set_outcome(&waiter, Outcome::Ready(0));
         }
     }
 
-    /// `from`, which is waiting, makes important whoever `to` is, instead of who it was.
-    fn lend(&mut self, from: &Waiter<O>, to: Option<Arc<Waiter<O>>>) {
-        let state = from.0.get_mut(&mut self.key);
-        let old = core::mem::replace(&mut state.lends_to, to.clone());
+    /// While it waits, a thread lends its importance to somebody else than until now.
+    fn lend(&mut self, waiter: &Waiter<O>, loan: Loan<O>) {
+        let state = waiter.0.get_mut(&mut self.key);
+        let old = core::mem::replace(&mut state.loan, loan.clone());
         if state.importance() == Importance::Normal {
-            // In this order, so that who is in both does not change twice.
-            self.change_lenders(to, true);
+            // As in `set_owner`.
+            self.change_lenders(loan, true);
             self.change_lenders(old, false);
         }
     }
 
-    /// A thread has one more that lends to it, or one less. If that changes its importance, the
-    /// same happens to the one that makes it wait.
-    fn change_lenders(&mut self, mut next: Option<Arc<Waiter<O>>>, is_more: bool) {
-        while let Some(waiter) = next {
-            let state = waiter.0.get_mut(&mut self.key);
-            let before = state.importance();
-            state.lenders = if is_more { state.lenders + 1 } else { state.lenders - 1 };
-            let importance = state.importance();
-            if importance == before {
-                return;
+    /// One more lends its importance there, or one less. If that changes the importance of a
+    /// thread, the same happens where that one lends it.
+    fn change_lenders(&mut self, mut loan: Loan<O>, is_more: bool) {
+        let count = |lenders: usize| if is_more { lenders + 1 } else { lenders - 1 };
+        loop {
+            loan = match loan {
+                Loan::Nobody => return,
+                Loan::Word(word) => {
+                    let place = self.words.get_mut(&word).expect("somebody waits for it");
+                    let before = place.lenders;
+                    place.lenders = count(before);
+                    if (before > 0) == (place.lenders > 0) {
+                        return;
+                    }
+                    place.owner.clone().map_or(Loan::Nobody, Loan::Thread)
+                }
+                Loan::Thread(waiter) => {
+                    let state = waiter.0.get_mut(&mut self.key);
+                    let before = state.importance();
+                    state.lenders = count(state.lenders);
+                    let importance = state.importance();
+                    if importance == before {
+                        return;
+                    }
+                    if let Some(id) = state.id {
+                        self.world.set_importance(id, importance);
+                    }
+                    state.loan.clone()
+                }
             }
-            if let Some(id) = state.id {
-                self.world.set_importance(id, importance);
-            }
-            next = state.lends_to.clone();
         }
     }
-}
-
-/// How many times a thread is in the queue before `position`.
-fn entries_before<O>(queue: &Queue<O>, position: usize, waiter: &Arc<Waiter<O>>) -> usize {
-    queue.iter().take(position).filter(|(other, _)| Arc::ptr_eq(other, waiter)).count()
-}
-
-fn queue_of(word: Word) -> usize {
-    // Neighbours go to different queues.
-    let mixed = (word.memory << 32 ^ word.offset).wrapping_mul(0x9e37_79b9_7f4a_7c15);
-    (mixed >> 56) as usize % WORD_QUEUES
 }
