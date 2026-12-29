@@ -1,18 +1,18 @@
 //! The clock, which is the time-stamp counter of the CPU, and the timer that follows it.
 
 use core::hint::spin_loop;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use alisio_arch::apic::{self, LocalApic};
 use alisio_arch::cpu;
 use alisio_arch::port::CpuPorts;
 use alisio_kcore::acpi::{TIMER_HZ, Timer};
-use alisio_kcore::clock::{Reading, scale};
+use alisio_kcore::clock::{Reading, lead, scale};
 use alisio_kcore::cpu::{Cpu, Feature};
 
 use crate::console::println;
-use crate::interrupts;
 use crate::once::Once;
+use crate::{cpus, interrupts};
 
 /// The clock of the chipset. It is slow to read, but its frequency is always the same.
 #[derive(Clone, Copy)]
@@ -51,6 +51,8 @@ impl AcpiClock {
 struct Clock {
     hz: u64,
     alarm: Alarm,
+    /// Of the first CPU, if it has one. The others must have the same.
+    adjustment: Option<u64>,
 }
 
 /// What wakes the CPU up at a given time.
@@ -63,10 +65,10 @@ enum Alarm {
 
 static CLOCK: Once<Clock> = Once::new();
 
-/// Finds out how fast the clock is, sets the timer up and checks that it works.
+/// Finds out how fast the clock is, sets the timer of the first CPU up and checks that it works.
 ///
 /// # Safety
-/// Only once, after `interrupts::start`, which returned `apic`.
+/// Only once, on the first CPU, after `interrupts::start`, which returned `apic`.
 pub unsafe fn start(processor: &Cpu, acpi: Option<AcpiClock>, apic: &'static LocalApic) {
     let (hz, source) = match (processor.clock_hz(), acpi) {
         (Some(hz), _) => (hz, "according to the CPU"),
@@ -87,8 +89,108 @@ pub unsafe fn start(processor: &Cpu, acpi: Option<AcpiClock>, apic: &'static Loc
             Alarm::Countdown { apic, hz: measure_countdown(apic, hz) }
         }
     };
-    CLOCK.set(Clock { hz, alarm });
-    check_timer(acpi);
+    // SAFETY: as above.
+    let adjustment = processor.has(Feature::TscAdjust).then(|| unsafe { cpu::clock_adjustment() });
+    let clock = CLOCK.set(Clock { hz, alarm, adjustment });
+    let elapsed = count_ten_ticks(acpi);
+    let mode = match clock.alarm {
+        Alarm::Deadline => "tsc-deadline",
+        Alarm::Countdown { .. } => "countdown",
+    };
+    println!("timer: {mode}, 10 ticks of 1 ms took {}.{:03} ms", elapsed / 1000, elapsed % 1000);
+}
+
+/// Sets up the timer of another CPU like that of the first one.
+///
+/// # Safety
+/// After [`start`] and after `interrupts::prepare` on this CPU.
+pub unsafe fn start_here() {
+    let apic = interrupts::local_apic().expect("interrupts have started");
+    // SAFETY: this vector has a handler, and the caller promises the rest.
+    unsafe {
+        match clock().alarm {
+            Alarm::Deadline => apic.use_deadlines(interrupts::TIMER),
+            Alarm::Countdown { .. } => apic.use_countdown(interrupts::TIMER),
+        }
+    }
+}
+
+fn clock() -> &'static Clock {
+    CLOCK.get().expect("the clock has not started")
+}
+
+/// Waits without sleeping.
+pub fn wait(microseconds: u64) {
+    wait_until(microseconds, || false);
+}
+
+/// Waits without sleeping until `done`, but not longer than that. Returns whether it was done.
+pub fn wait_until(microseconds: u64, mut done: impl FnMut() -> bool) -> bool {
+    let ticks = clock().ticks(microseconds);
+    let start = cpu::timestamp();
+    loop {
+        // In this order: this CPU may have been stopped for a while in between.
+        let time_is_up = cpu::timestamp() - start >= ticks;
+        if done() {
+            return true;
+        }
+        if time_is_up {
+            return false;
+        }
+        spin_loop();
+    }
+}
+
+/// Two CPUs comparing their clocks: one asks and the other answers with its time.
+struct Conversation {
+    /// Number of the last question.
+    question: AtomicU32,
+    /// 0 if there is no answer yet.
+    answer: AtomicU64,
+}
+
+static CONVERSATION: Conversation = Conversation { question: AtomicU32::new(0), answer: AtomicU64::new(0) };
+const QUESTIONS: u32 = 100;
+
+/// Ticks that the clock of another CPU is ahead of this one, or behind if negative. That one
+/// must be running [`follow_first_cpu`].
+pub fn compare_clocks() -> i64 {
+    let ask = |number| {
+        let before = cpu::timestamp();
+        CONVERSATION.question.store(number, Ordering::Release);
+        let mut answer = 0;
+        let answered = wait_until(1_000_000, || {
+            answer = CONVERSATION.answer.swap(0, Ordering::Acquire);
+            answer != 0
+        });
+        assert!(answered, "a CPU stopped while it was starting");
+        lead(before, answer, cpu::timestamp())
+    };
+    (1..=QUESTIONS).map(ask).max_by_key(|lead| lead.unsigned_abs()).unwrap_or(0)
+}
+
+/// Sets the clock of this CPU as the first one's, if possible, and lets that one check it.
+pub fn follow_first_cpu() {
+    #[cfg(feature = "qemu")]
+    crate::selftest::disturb_clock();
+    let same_feature = cpus::current().processor.get().is_some_and(|p| p.has(Feature::TscAdjust));
+    if let Some(adjustment) = clock().adjustment.filter(|_| same_feature) {
+        // SAFETY: this CPU has the register, and its timer has not started.
+        unsafe {
+            if cpu::clock_adjustment() != adjustment {
+                cpu::set_clock_adjustment(adjustment);
+            }
+        }
+    }
+    for number in 1..=QUESTIONS {
+        while CONVERSATION.question.load(Ordering::Acquire) != number {
+            spin_loop();
+        }
+        let answer = cpu::timestamp();
+        #[cfg(feature = "qemu")]
+        let answer = crate::selftest::wrong_time(answer);
+        CONVERSATION.answer.store(answer.max(1), Ordering::Release);
+    }
 }
 
 /// Reads another clock with as little delay as possible.
@@ -144,46 +246,52 @@ impl Clock {
     }
 }
 
-/// Regular interrupts. The time of each one depends on the previous one's, not on when it
-/// was handled, so delays do not add up.
-struct Ticks {
+/// Regular interrupts of a CPU. The time of each one depends on the previous one's, not on
+/// when it was handled, so delays do not add up.
+pub struct Ticks {
     /// Clock ticks from one to the next, 0 if they are off.
     period: AtomicU64,
     next: AtomicU64,
     count: AtomicU64,
 }
 
-static TICKS: Ticks = Ticks { period: AtomicU64::new(0), next: AtomicU64::new(0), count: AtomicU64::new(0) };
+impl Ticks {
+    pub const fn new() -> Self {
+        Self { period: AtomicU64::new(0), next: AtomicU64::new(0), count: AtomicU64::new(0) }
+    }
+}
 
-/// Starts to count periods of that length, from 0.
+/// Starts to count periods of that length on this CPU, from 0.
 pub fn start_ticks(microseconds: u64) {
-    let clock = CLOCK.get().expect("the clock has not started");
+    let (clock, ticks) = (clock(), &cpus::current().ticks);
     stop_ticks();
     let period = clock.ticks(microseconds);
     let next = cpu::timestamp() + period;
-    TICKS.count.store(0, Ordering::Relaxed);
-    TICKS.next.store(next, Ordering::Relaxed);
-    TICKS.period.store(period, Ordering::Relaxed);
+    ticks.count.store(0, Ordering::Relaxed);
+    ticks.next.store(next, Ordering::Relaxed);
+    ticks.period.store(period, Ordering::Relaxed);
     clock.set_alarm(next);
 }
 
 /// The timer may still interrupt once more, but it does not count.
 pub fn stop_ticks() {
-    TICKS.period.store(0, Ordering::Relaxed);
+    cpus::current().ticks.period.store(0, Ordering::Relaxed);
 }
 
+/// Those of this CPU.
 pub fn ticks() -> u64 {
-    TICKS.count.load(Ordering::Relaxed)
+    cpus::current().ticks.count.load(Ordering::Relaxed)
 }
 
 /// Handles the interrupt of the timer.
 pub fn on_timer() {
-    let (Some(clock), period @ 1..) = (CLOCK.get(), TICKS.period.load(Ordering::Relaxed)) else { return };
-    let mut next = TICKS.next.load(Ordering::Relaxed);
+    let ticks = &cpus::current().ticks;
+    let (Some(clock), period @ 1..) = (CLOCK.get(), ticks.period.load(Ordering::Relaxed)) else { return };
+    let mut next = ticks.next.load(Ordering::Relaxed);
     if cpu::timestamp() >= next {
         next += period;
-        TICKS.next.store(next, Ordering::Relaxed);
-        TICKS.count.fetch_add(1, Ordering::Relaxed);
+        ticks.next.store(next, Ordering::Relaxed);
+        ticks.count.fetch_add(1, Ordering::Relaxed);
         #[cfg(feature = "qemu")]
         crate::selftest::on_tick();
     }
@@ -191,16 +299,21 @@ pub fn on_timer() {
 }
 
 /// Without a timer, the kernel would stop later on, while waiting for something. It is
-/// better to know why. The time comes from the chipset, if possible, so that the log shows
-/// whether the CPU declares its true frequency.
-fn check_timer(acpi: Option<AcpiClock>) {
-    const COUNT: u64 = 10;
-    let clock = CLOCK.get().expect("the clock has not started");
+/// better to know why.
+pub fn check() {
+    count_ten_ticks(None);
+}
+
+/// Returns the microseconds that 10 ticks of 1 ms took. The time comes from the chipset, if
+/// possible, so that the log shows whether the CPU declares its true frequency.
+fn count_ten_ticks(acpi: Option<AcpiClock>) -> u64 {
+    let clock = clock();
     let acpi_start = acpi.map(|acpi| (acpi, acpi.read()));
     let start = cpu::timestamp();
     start_ticks(1000);
-    while ticks() < COUNT {
-        assert!(cpu::timestamp() - start < clock.hz, "the timer of the CPU does not work");
+    while ticks() < 10 {
+        let elapsed = cpu::timestamp() - start;
+        assert!(elapsed < clock.hz, "the timer of CPU {} does not work", cpus::current().number);
         spin_loop();
     }
     let elapsed = match acpi_start {
@@ -208,9 +321,5 @@ fn check_timer(acpi: Option<AcpiClock>) {
         None => scale(cpu::timestamp() - start, 1_000_000, clock.hz),
     };
     stop_ticks();
-    let mode = match clock.alarm {
-        Alarm::Deadline => "tsc-deadline",
-        Alarm::Countdown { .. } => "countdown",
-    };
-    println!("timer: {mode}, {COUNT} ticks of 1 ms took {}.{:03} ms", elapsed / 1000, elapsed % 1000);
+    elapsed
 }

@@ -40,6 +40,7 @@ features! {
     X2apic "x2apic" 1 0 ECX 21;
     TscDeadline "tsc-deadline" 1 0 ECX 24;
     InvariantTsc "invariant-tsc" 0x8000_0007 0 EDX 8;
+    TscAdjust "tsc-adjust" 7 0 EBX 1;
     Pcid "pcid" 1 0 ECX 17;
     Invpcid "invpcid" 7 0 EBX 10;
     Smep "smep" 7 0 EBX 7;

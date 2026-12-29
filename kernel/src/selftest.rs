@@ -8,29 +8,106 @@ use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::string::String;
+use alloc::vec;
 use alloc::vec::Vec;
 use core::arch::{asm, naked_asm};
+use core::fmt;
 use core::hint::{black_box, spin_loop};
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use alisio_abi::boot::{BootInfo, DIRECT_MAP_BASE, PAGE_SIZE};
+use alisio_arch::apic::LocalApic;
 use alisio_arch::port::{CpuPorts, PortIo};
 use alisio_arch::{cpu, machine_check};
-use alisio_kcore::acpi::TIMER_HZ;
+use alisio_kcore::acpi::{Processor, TIMER_HZ};
 use alisio_kcore::cmdline;
+use alisio_kcore::cpu::Feature;
 use alisio_kcore::page_allocator::PageAllocator;
 
-use crate::console::{self, println};
+use crate::console::{CONSOLE, println};
+use crate::lock::Lock;
 use crate::memory::PAGES;
+use crate::once::Once;
+use crate::stack::Stacks;
 use crate::time::{self, AcpiClock};
-use crate::{interrupts, stack};
+use crate::{cpus, interrupts};
 
-pub fn run(line: &str, info: &BootInfo, acpi_clock: Option<AcpiClock>) {
-    let Some(test) = cmdline::value(line, "test") else { return };
+/// Name of the test, if there is one.
+static TEST: Once<Option<&'static str>> = Once::new();
+
+/// Some tests start before [`run`].
+pub fn prepare(line: &'static str) {
+    TEST.set(cmdline::value(line, "test"));
+}
+
+fn is_running(test: &str) -> bool {
+    TEST.get() == Some(&Some(test))
+}
+
+/// Mistakes of the firmware: a processor that does not exist, and another one repeated.
+pub fn wrong_processors() -> impl Iterator<Item = Processor> {
+    let wrong = [Processor { uid: 200, apic_id: 200 }, Processor { uid: 201, apic_id: 1 }];
+    wrong.into_iter().filter(|_| is_running("missing-cpu"))
+}
+
+/// The virtual firmware does not use the sensor, unlike that of some laptops.
+pub fn use_thermal_sensor(apic: &LocalApic) {
+    if is_running("thermal-sensor") {
+        // SAFETY: the sensor of a virtual machine never says anything.
+        unsafe { apic.leave_thermal_sensor_to_firmware() };
+    }
+}
+
+/// Changes the clock of a CPU that is starting, as some firmware does by mistake.
+pub fn disturb_clock() {
+    let this = cpus::current();
+    assert!(!is_running("crash-while-starting") || this.number != 2, "requested while starting");
+    let can_change = this.processor.get().is_some_and(|p| p.has(Feature::TscAdjust));
+    if is_running("slow-clock") && this.number == 2 && can_change {
+        // SAFETY: the CPU has the register, and it is not using its clock yet.
+        unsafe { cpu::set_clock_adjustment(cpu::clock_adjustment().wrapping_sub(1 << 32)) };
+        println!("self-test: the clock of CPU 2 was changed");
+    }
+}
+
+/// What a CPU says that its clock is, right or wrong.
+pub fn wrong_time(time: u64) -> u64 {
+    if is_running("wrong-clock") && cpus::current().number == 2 { time + (1 << 32) } else { time }
+}
+
+pub fn run(info: &BootInfo, acpi_clock: Option<AcpiClock>) {
+    let Some(&Some(test)) = TEST.get() else { return };
     println!("self-test: {test}");
+    let first = Stacks::of_first_cpu();
     match test {
         "all-memory" => {
-            return use_all_memory(PAGES.try_lock().unwrap().as_mut().unwrap());
+            return use_all_memory(PAGES.lock().as_mut().unwrap());
+        }
+        "cpus" | "missing-cpu" | "slow-clock" | "wrong-clock" => return share_work(),
+        "thermal-sensor" => {
+            static COUNT: AtomicUsize = AtomicUsize::new(0);
+            cpus::run_on_all(|| {
+                if interrupts::local_apic().unwrap().firmware_has_thermal_sensor() {
+                    COUNT.fetch_add(1, Ordering::Relaxed);
+                }
+            });
+            let count = COUNT.load(Ordering::Relaxed);
+            return println!("self-test: the firmware has the thermal sensors of {count} CPUs");
+        }
+        "crash-elsewhere" => run_on(2, || panic!("requested on another CPU")),
+        "stack-overflow-elsewhere" => run_on(2, || {
+            recurse(0);
+        }),
+        "nmi-elsewhere" => run_on(2, crash_without_a_stack),
+        "crash-while-busy" => crash_while_the_others_are_busy(),
+        "crash-everywhere" => cpus::run_on_all(|| {
+            meet();
+            panic!("all at once");
+        }),
+        "deadlock" => {
+            let lock = Lock::new(());
+            let _first = lock.lock();
+            let _second = lock.lock();
         }
         "heap" => return use_heap(),
         "out-of-memory" => loop {
@@ -53,19 +130,17 @@ pub fn run(line: &str, info: &BootInfo, acpi_clock: Option<AcpiClock>) {
             cpu::halt_forever();
         }
         "panic" => panic!("requested on the command line"),
-        "stack-guard" => write_to(stack::bottom().wrapping_sub(1)),
+        "stack-guard" => write_to((first.main.start - 1) as *mut u8),
         "busy-screen" => {
-            let _screen = console::SCREEN.try_lock();
+            let _console = CONSOLE.lock();
             panic!("while the screen was in use");
         }
         "stack-overflow" => {
             recurse(0);
         }
         "registers" => crash_with_known_registers(),
-        // SAFETY: neither returns, because the kernel stops on both. Without a valid stack
-        // this only works if the CPU switches to an emergency one.
-        "nmi" => unsafe { asm!("xor esp, esp", "int 2", options(noreturn)) },
-        // SAFETY: as above.
+        "nmi" => crash_without_a_stack(),
+        // SAFETY: as in `crash_without_a_stack`.
         "machine-check" => unsafe { asm!("xor esp, esp", "int 18", options(noreturn)) },
         "corrected-error" => {
             println!("self-test: waiting for the hardware");
@@ -89,14 +164,14 @@ pub fn run(line: &str, info: &BootInfo, acpi_clock: Option<AcpiClock>) {
         }
         "write-code" => write_to(crate::kernel_main as *const () as *mut u8),
         "code-alias" => write_to((DIRECT_MAP_BASE + info.kernel_image.addr) as *mut u8),
-        "emergency-guard" => write_to(stack::emergency_bottoms()[1].wrapping_sub(1)),
+        "emergency-guard" => write_to((first.emergency[1].start - 1) as *mut u8),
         "write-constant" => write_to(test_constant()),
         "null" => write_to(core::ptr::null_mut()),
         "execute-data" => {
             // SAFETY: jumps to a `ret` on the unused end of the stack. If data could be
             // executed it would simply return here.
             unsafe {
-                let code = stack::bottom();
+                let code = first.main.start as *mut u8;
                 code.write_volatile(0xc3);
                 asm!("call {}", in(reg) code, clobber_abi("sysv64"));
             }
@@ -104,6 +179,136 @@ pub fn run(line: &str, info: &BootInfo, acpi_clock: Option<AcpiClock>) {
         _ => panic!("unknown self-test {test:?}"),
     }
     panic!("memory protection is missing: {test}");
+}
+
+/// Neither returns, because the kernel stops. Without a valid stack this only works if the
+/// CPU switches to an emergency one.
+fn crash_without_a_stack() {
+    // SAFETY: nothing continues after this.
+    unsafe { asm!("xor esp, esp", "int 2", options(noreturn)) }
+}
+
+/// Runs `job` on one CPU.
+fn run_on(number: usize, job: fn()) {
+    static JOB: Lock<(usize, fn())> = Lock::new((0, || ()));
+    *JOB.lock() = (number, job);
+    cpus::run_on_all(|| {
+        let (number, job) = *JOB.lock();
+        if cpus::current().number == number {
+            job();
+        }
+    });
+}
+
+/// Waits until all the CPUs are here, to do something at the same time.
+fn meet() {
+    static ARRIVED: AtomicUsize = AtomicUsize::new(0);
+    let cpus = cpus::working().count();
+    let round = ARRIVED.fetch_add(1, Ordering::SeqCst) / cpus;
+    while ARRIVED.load(Ordering::SeqCst) < (round + 1) * cpus {
+        spin_loop();
+    }
+}
+
+/// All the CPUs use at once everything that they share. Mistakes would only show sometimes,
+/// so each part is repeated many times.
+fn share_work() {
+    static VISITS: Lock<Vec<usize>> = Lock::new(Vec::new());
+    let cpus = cpus::working().count();
+    // Each job runs once on each CPU, which knows its own number.
+    for _ in 0..100 {
+        cpus::run_on_all(|| VISITS.lock().push(cpus::current().number));
+        let mut visits = core::mem::take(&mut *VISITS.lock());
+        visits.sort_unstable();
+        assert!(visits.iter().copied().eq(cpus::working().map(|cpu| cpu.number)), "{visits:?}");
+    }
+
+    /// Reading and writing apart loses changes if two CPUs do it at once.
+    static COUNT: Lock<u64> = Lock::new(0);
+    const TIMES: u64 = 20_000;
+    cpus::run_on_all(|| {
+        meet();
+        for _ in 0..TIMES {
+            let mut count = COUNT.lock();
+            *count = black_box(*count) + 1;
+        }
+    });
+    assert_eq!(*COUNT.lock(), TIMES * cpus as u64);
+
+    let free_pages = || PAGES.lock().as_ref().unwrap().free_pages();
+    let before = free_pages();
+    cpus::run_on_all(|| {
+        meet();
+        let number = cpus::current().number;
+        let mut blocks: Vec<Vec<usize>> = Vec::new();
+        for i in 0..5000 {
+            // From 8 bytes to 32 KiB, so that the pages change hands too.
+            let block = black_box(vec![number << 32 | i; 1 << (i % 13)]);
+            if i % 3 == 0 {
+                let old = i / 3 % 32;
+                if old < blocks.len() {
+                    blocks[old] = block;
+                } else {
+                    blocks.push(block);
+                }
+            }
+            for block in &blocks {
+                assert!(block[0] >> 32 == number && block[0] == block[block.len() - 1]);
+            }
+        }
+    });
+    // The heap keeps a few blocks to go faster.
+    assert!(before.abs_diff(free_pages()) < 64 * cpus as u64, "{before} pages before, {}", free_pages());
+
+    // Each CPU has its own timer, and its messages do not mix with the others'.
+    cpus::run_on_all(|| {
+        meet();
+        let start = cpu::timestamp();
+        time::start_ticks(500);
+        while time::ticks() < 50 {
+            spin_loop();
+        }
+        time::stop_ticks();
+        let ticks = cpu::timestamp() - start;
+        for line in 0..5 {
+            println!("self-test: line {line} of CPU {}, after {ticks} clock ticks.", cpus::current().number);
+        }
+    });
+    println!("self-test: {cpus} CPUs shared the work");
+}
+
+/// The report has to come out whole, and the others must really stop.
+fn crash_while_the_others_are_busy() {
+    static PROGRESS: AtomicU64 = AtomicU64::new(0);
+
+    struct Others;
+    impl fmt::Display for Others {
+        /// This runs in the middle of the report.
+        fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+            let before = PROGRESS.load(Ordering::Relaxed);
+            time::wait(20_000);
+            let after = PROGRESS.load(Ordering::Relaxed);
+            f.write_str(if before == after { "the other CPUs have stopped" } else { "they still run" })
+        }
+    }
+
+    cpus::run_on_all(|| {
+        meet();
+        let number = cpus::current().number;
+        if number == 0 {
+            time::wait(50_000);
+            assert!(PROGRESS.load(Ordering::Relaxed) > 0, "this test proves nothing");
+            panic!("{Others}");
+        }
+        loop {
+            PROGRESS.fetch_add(1, Ordering::Relaxed);
+            match number {
+                1 => println!("self-test: CPU 1 does not stop talking"),
+                2 => drop(black_box(vec![0u8; 5000])),
+                _ => drop(PAGES.lock()),
+            }
+        }
+    });
 }
 
 /// Takes every free page and writes its own address on it, at both ends, and the address of
@@ -151,7 +356,7 @@ fn use_heap() {
     drop(squares);
     println!("self-test: collections work");
 
-    let free_pages = || PAGES.try_lock().unwrap().as_ref().unwrap().free_pages();
+    let free_pages = || PAGES.lock().as_ref().unwrap().free_pages();
     let before = free_pages();
     let mut blocks: Vec<Vec<usize>> = Vec::with_capacity(1 << 15);
     // Large blocks first, and then smaller ones to use what is left.
@@ -233,8 +438,7 @@ fn silence_what_the_firmware_left() {
     // SAFETY: ring 0, and nothing else uses these devices.
     let ports = unsafe { CpuPorts::new() };
     // Taken out of the lock: while it is held, there are no interrupts.
-    let devices = interrupts::DEVICES.try_lock().and_then(|mut devices| devices.take());
-    let mut devices = devices.expect("interrupts have started");
+    let mut devices = interrupts::DEVICES.lock().take().expect("interrupts have started");
     // Counter 0 as a rate generator, about 1000 times per second (Intel 334659, vol. 2,
     // 26.1). It is connected to input 2 of the I/O APIC, as the ACPI tables of QEMU say.
     ports.write_u8(0x43, 0b0011_0100);

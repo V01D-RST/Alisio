@@ -14,7 +14,7 @@ use alisio_paging::{Access, Caching, FrameSource, MapError, PageTables, for_each
 
 use crate::console::println;
 use crate::lock::Lock;
-use crate::stack;
+use crate::stack::Stacks;
 
 const DATA: Access = Access { writable: true, executable: false, caching: Caching::Normal };
 const CONSTANTS: Access = Access { writable: false, ..DATA };
@@ -51,7 +51,17 @@ pub unsafe fn take_over(info: &BootInfo, regions: &[MemoryRegion], processor: &C
     unsafe { for_each_table(old_root, direct_map, &mut free) };
     println!("page tables: {} KiB, {} KiB from the loader freed", ours * 4, freed * 4);
     println!("free memory: {} MiB", (pages.free_pages() * PAGE_SIZE) >> 20);
-    *PAGES.try_lock().expect("nothing else runs yet") = Some(pages);
+    *PAGES.lock() = Some(pages);
+}
+
+/// Runs `change` on the tables that the kernel uses, which are the same in all the CPUs. It
+/// may add to them, because no CPU remembers that something was missing, but not change what
+/// is there.
+fn with_tables(change: impl FnOnce(&mut PageTables<Frames>) -> Result<(), MapError>) -> Result<(), MapError> {
+    let mut pages = PAGES.lock();
+    let frames = Frames(pages.as_mut().ok_or(MapError::OutOfMemory)?);
+    // SAFETY: these are the kernel's tables, and only whoever holds the lock changes them.
+    change(&mut unsafe { PageTables::open(cpu::page_tables(), frames, false) })
 }
 
 /// Makes `size` bytes of registers of a device accessible, for good. They get the address
@@ -59,16 +69,62 @@ pub unsafe fn take_over(info: &BootInfo, regions: &[MemoryRegion], processor: &C
 pub fn map_device(address: u64, size: u64) -> Result<*mut u32, MapError> {
     let start = address / PAGE_SIZE * PAGE_SIZE;
     let len = (address + size - start).next_multiple_of(PAGE_SIZE);
-    let mut pages = PAGES.try_lock().ok_or(MapError::OutOfMemory)?;
-    let frames = Frames(pages.as_mut().ok_or(MapError::OutOfMemory)?);
-    // SAFETY: these are the kernel's tables, and only whoever holds the lock changes them.
-    let mut tables = unsafe { PageTables::open(cpu::page_tables(), frames, false) };
-    tables.map(DIRECT_MAP_BASE + start, start, len, REGISTERS)?;
+    with_tables(|tables| tables.map(DIRECT_MAP_BASE + start, start, len, REGISTERS))?;
     Ok(direct_map(address).cast())
 }
 
+/// Puts memory where the stacks of a CPU go, for good.
+pub fn map_stacks(stacks: &Stacks) -> Result<(), MapError> {
+    for stack in stacks.all() {
+        let len = stack.end - stack.start;
+        let order = (len / PAGE_SIZE).ilog2() as usize; // their sizes are powers of 2
+        let block = PAGES.lock().as_mut().and_then(|pages| pages.allocate(order));
+        let block = block.ok_or(MapError::OutOfMemory)?;
+        with_tables(|tables| tables.map(stack.start, block, len, DATA))?;
+    }
+    Ok(())
+}
+
+/// Prepares page tables for a CPU that is starting: everything that the kernel sees, and also
+/// the page at `code`, executable, at its own physical address.
+///
+/// # Safety
+/// `root` must be a page of RAM for this use only. The tables must not be used after
+/// [`unmap_startup`], or after the kernel changes its own.
+pub unsafe fn map_startup(root: u64, code: u64) -> Result<(), MapError> {
+    let mut pages = PAGES.lock();
+    let frames = Frames(pages.as_mut().ok_or(MapError::OutOfMemory)?);
+    let ours = direct_map(cpu::page_tables());
+    // SAFETY: the page is for this use, and an empty table is valid. The upper half of the
+    // addresses, 256 entries of 512, is the kernel's.
+    unsafe {
+        let table = direct_map(root);
+        table.write_bytes(0, 512);
+        table.add(256).copy_from_nonoverlapping(ours.add(256), 256);
+        PageTables::open(root, frames, false).map(code, code, PAGE_SIZE, CODE)
+    }
+}
+
+/// Frees the tables of [`map_startup`], but not `root`, which never was in the allocator.
+///
+/// # Safety
+/// No CPU may be using them.
+pub unsafe fn unmap_startup(root: u64) {
+    let mut pages = PAGES.lock();
+    let pages = pages.as_mut().expect("they came from there");
+    // SAFETY: promised by the caller. The upper half has the kernel's own tables, which stay.
+    unsafe {
+        direct_map(root).add(256).write_bytes(0, 256);
+        for_each_table(root, direct_map, &mut |table| {
+            if table != root {
+                pages.free(table, 0).expect("they came from there");
+            }
+        });
+    }
+}
+
 /// Where the kernel sees a physical address, if it is RAM.
-fn direct_map(address: u64) -> *mut u64 {
+pub fn direct_map(address: u64) -> *mut u64 {
     (DIRECT_MAP_BASE + address) as *mut u64
 }
 
@@ -129,7 +185,7 @@ fn kernel_parts() -> impl Iterator<Item = (Range<u64>, Access)> {
             .map(address_of);
     [(text..rodata, CODE), (rodata..data, CONSTANTS), (data..end, DATA)]
         .into_iter()
-        .chain(stack::all().map(|stack| (stack, DATA)))
+        .chain(Stacks::of_first_cpu().all().map(|stack| (stack, DATA)))
 }
 
 /// [`PAGES`], as the heap needs them.
@@ -139,15 +195,13 @@ pub struct KernelPages;
 // them are in the direct map.
 unsafe impl PageSource for KernelPages {
     fn allocate(&mut self, order: usize) -> Option<NonNull<u8>> {
-        let block = PAGES.try_lock()?.as_mut()?.allocate(order)?;
+        let block = PAGES.lock().as_mut()?.allocate(order)?;
         NonNull::new(direct_map(block).cast())
     }
 
     unsafe fn free(&mut self, block: NonNull<u8>, order: usize) {
         let address = block.as_ptr() as u64 - DIRECT_MAP_BASE;
-        if let Some(mut pages) = PAGES.try_lock()
-            && let Some(pages) = &mut *pages
-        {
+        if let Some(pages) = &mut *PAGES.lock() {
             pages.free(address, order).expect("memory freed twice");
         }
     }

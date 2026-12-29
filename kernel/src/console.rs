@@ -2,7 +2,6 @@
 //! that survives a restart.
 
 use core::fmt::{self, Write};
-use core::sync::atomic::{AtomicBool, Ordering};
 
 use alisio_abi::boot::{DIRECT_MAP_BASE, FRAMEBUFFER_BASE, Framebuffer, PhysSlice};
 use alisio_abi::crash_log::CrashLog;
@@ -13,20 +12,22 @@ use alisio_kcore::terminal::{Canvas, Cell, Color, Style, Terminal};
 
 use crate::lock::Lock;
 
-static SERIAL_PRESENT: AtomicBool = AtomicBool::new(false);
-pub static SCREEN: Lock<Option<Terminal<'static, Screen>>> = Lock::new(None);
+/// Held during a whole message, so that those of different CPUs do not mix.
+pub static CONSOLE: Lock<Console> = Lock::new(Console { serial: None, saved_log: None, screen: None });
 
-/// The copy for the loader.
-static SAVED_LOG: Lock<Option<CrashLog<'static>>> = Lock::new(None);
-
-fn serial() -> Uart<CpuPorts> {
-    // SAFETY: the kernel runs in ring 0 and nothing else drives COM1.
-    Uart::new(COM1, unsafe { CpuPorts::new() })
+/// Where messages go: those of these that exist.
+pub struct Console {
+    serial: Option<Uart<CpuPorts>>,
+    /// The copy for the loader.
+    saved_log: Option<CrashLog<'static>>,
+    screen: Option<Terminal<'static, Screen>>,
 }
 
 pub fn init() {
+    // SAFETY: the kernel runs in ring 0 and nothing else drives COM1.
+    let serial = Uart::new(COM1, unsafe { CpuPorts::new() });
     // The target laptops have no serial port; they only get the screen.
-    SERIAL_PRESENT.store(serial().init().is_ok(), Ordering::Relaxed);
+    CONSOLE.lock().serial = serial.init().is_ok().then_some(serial);
 }
 
 /// Keeps a copy of the log there from now on.
@@ -34,18 +35,17 @@ pub fn init() {
 /// # Safety
 /// Must be called only once, with the memory that the loader reserved for this.
 pub unsafe fn save_log_in(memory: PhysSlice) {
-    if memory.len > 0
-        && let Some(mut log) = SAVED_LOG.try_lock()
-    {
+    if memory.len > 0 {
         let start = (DIRECT_MAP_BASE + memory.addr) as *mut u8;
         // SAFETY: RAM in the direct map, for this use only, and this runs once.
-        *log = CrashLog::new(unsafe { core::slice::from_raw_parts_mut(start, memory.len as usize) });
+        let memory = unsafe { core::slice::from_raw_parts_mut(start, memory.len as usize) };
+        CONSOLE.lock().saved_log = CrashLog::new(memory);
     }
 }
 
 /// Closes the copy of the log, as the report of a crash. Returns whether there was one.
 pub fn seal_log() -> bool {
-    let Some(log) = SAVED_LOG.try_lock().and_then(|mut log| log.take()) else { return false };
+    let Some(log) = CONSOLE.lock().saved_log.take() else { return false };
     log.seal();
     cpu::write_back_caches();
     true
@@ -61,26 +61,22 @@ pub unsafe fn attach_screen(framebuffer: Framebuffer) {
     if framebuffer.is_usable() {
         let cells = &raw mut CELLS;
         // SAFETY: this runs once, so there is no other reference.
-        let terminal = Terminal::new(Screen(framebuffer), unsafe { &mut *cells });
-        if let Some(mut screen) = SCREEN.try_lock() {
-            *screen = terminal;
-        }
+        CONSOLE.lock().screen = Terminal::new(Screen(framebuffer), unsafe { &mut *cells });
     }
 }
 
 /// Makes what follows stand out, and possible even if the log was being written.
 ///
 /// # Safety
-/// What was running must never continue.
+/// What was running, on any CPU, must never continue.
 pub unsafe fn begin_report() {
     // SAFETY: promised by the caller. A half-finished write leaves, at worst, a wrong
     // character on screen: indices are checked on every use.
     // `CrashLog` only counts what is completely written.
-    unsafe {
-        SCREEN.break_open();
-        SAVED_LOG.break_open();
+    if unsafe { CONSOLE.break_open() } {
+        println!(); // after a message that was cut
     }
-    if let Some(screen) = &mut *SCREEN.try_lock().expect("just opened") {
+    if let Some(screen) = &mut CONSOLE.lock().screen {
         screen.set_style(Style::Alert);
     }
 }
@@ -105,12 +101,9 @@ impl Canvas for Screen {
     }
 }
 
-struct Console;
-
 impl Write for Console {
     fn write_str(&mut self, text: &str) -> fmt::Result {
-        if SERIAL_PRESENT.load(Ordering::Relaxed) {
-            let serial = serial();
+        if let Some(serial) = &self.serial {
             for byte in text.bytes() {
                 if byte == b'\n' {
                     serial.send(b'\r');
@@ -118,26 +111,20 @@ impl Write for Console {
                 serial.send(byte);
             }
         }
-        if let Some(mut log) = SAVED_LOG.try_lock()
-            && let Some(log) = &mut *log
-        {
+        if let Some(log) = &mut self.saved_log {
             log.append(text.as_bytes());
         }
-        // Busy only if this interrupted another message; then the serial port has to do.
-        if let Some(mut screen) = SCREEN.try_lock()
-            && let Some(terminal) = &mut *screen
-        {
-            terminal.write_str(text)?;
-        }
-        Ok(())
+        self.screen.as_mut().map_or(Ok(()), |screen| screen.write_str(text))
     }
 }
 
+/// What is shown must not print anything by itself: it would wait for itself.
 pub fn print(args: fmt::Arguments) {
-    let _ = Console.write_fmt(args); // never fails
+    let _ = CONSOLE.lock().write_fmt(args); // never fails
 }
 
 macro_rules! println {
+    () => { $crate::console::print(format_args!("\n")) };
     ($($arg:tt)*) => { $crate::console::print(format_args!("{}\n", format_args!($($arg)*))) };
 }
 pub(crate) use println;

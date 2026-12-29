@@ -20,6 +20,7 @@ struct Scenario {
     name: &'static str,
     cmdline: &'static str,
     cpu: &'static str,
+    cpus: &'static str,
     /// Command to give QEMU when the kernel is ready for it.
     monitor: Option<&'static str>,
     memory_mib: u32,
@@ -55,6 +56,7 @@ const BOOT: Scenario = Scenario {
     name: "boots and reports success",
     cmdline: "",
     cpu: "max",
+    cpus: "4",
     monitor: None,
     memory_mib: 512,
     display: Display::Default,
@@ -72,6 +74,11 @@ const BOOT: Scenario = Scenario {
 const fn crash(name: &'static str, cmdline: &'static str, report: &'static [&'static str]) -> Scenario {
     Scenario { name, cmdline, end: End::Failure, output: report, ..BOOT }
 }
+
+/// Only Intel CPUs tell the revision of their microcode or send hardware errors to all of
+/// them, and in software emulation QEMU pretends to be AMD.
+const HP_CPU: &str = "max,vendor=GenuineIntel,family=6,model=142,stepping=10,ucode-rev=0xf600000000,\
+                      model-id=Intel(R) Core(TM) i7-8650U CPU @ 1.90GHz";
 
 const SAVED_REPORT: &[&str] = &[
     "Alisio kernel",
@@ -247,12 +254,9 @@ const SCENARIOS: &[Scenario] = &[
         "test=machine-check",
         &["PANIC: machine check (#MC)", "rsp 0000000000000000"],
     ),
-    // Only Intel CPUs tell the revision of their microcode, and in software emulation QEMU
-    // pretends to be AMD.
     Scenario {
         name: "the CPU of the HP is recognised",
-        cpu: "max,vendor=GenuineIntel,family=6,model=142,stepping=10,ucode-rev=0xf600000000,\
-              model-id=Intel(R) Core(TM) i7-8650U CPU @ 1.90GHz",
+        cpu: HP_CPU,
         output: &[
             "cpu: Intel(R) Core(TM) i7-8650U CPU @ 1.90GHz, family 6 model 142 stepping 10, microcode 0xf6",
             "cpu features: ",
@@ -277,11 +281,130 @@ const SCENARIOS: &[Scenario] = &[
         end: End::Failure,
         output: &[
             "PANIC: machine check (#MC)",
-            "hardware error: bank 4, status 0xb600000000000135, address 0x12345680",
+            "hardware error on CPU 0: bank 4, status 0xb600000000000135, address 0x12345680",
             "rip ",
         ],
         ..BOOT
     },
+    Scenario {
+        name: "a hardware error that every CPU notices gives a single report",
+        cmdline: "test=hardware-error",
+        cpu: HP_CPU,
+        monitor: Some("mce -b 2 4 0xb600000000000135 0x5 0x12345680 0"),
+        end: End::Failure,
+        output: &[
+            "PANIC: machine check (#MC)",
+            "hardware error on CPU 2: bank 4, status 0xb600000000000135, address 0x12345680",
+            "rip ",
+        ],
+        ..BOOT
+    },
+    Scenario {
+        name: "all CPUs work",
+        cmdline: "test=cpus",
+        output: &["CPUs: 4 working", "self-test: 4 CPUs shared the work", "boot complete"],
+        output_with_kvm: &["interrupts: x2apic"],
+        ..BOOT
+    },
+    Scenario {
+        name: "all CPUs work without x2APIC",
+        cmdline: "test=cpus",
+        cpu: "max,-x2apic",
+        output: &["CPUs: 4 working", "self-test: 4 CPUs shared the work", "boot complete"],
+        ..BOOT
+    },
+    Scenario {
+        name: "a single CPU works",
+        cmdline: "test=cpus",
+        cpus: "1",
+        output: &["CPUs: 1 working", "self-test: 1 CPUs shared the work", "boot complete"],
+        ..BOOT
+    },
+    Scenario {
+        name: "eight CPUs work, two in each core",
+        cmdline: "test=cpus",
+        cpus: "8,cores=4,threads=2",
+        output: &["CPUs: 8 working", "self-test: 8 CPUs shared the work", "boot complete"],
+        ..BOOT
+    },
+    // The APIC identifiers are 0, 1, 2, 4 and 5, and the last one has no CPU.
+    Scenario {
+        name: "only the CPUs that are there are started, whatever their numbers",
+        cmdline: "test=cpus",
+        cpus: "5,maxcpus=6,sockets=2,cores=3,threads=1",
+        output: &["CPUs: 5 working", "self-test: 5 CPUs shared the work", "boot complete"],
+        ..BOOT
+    },
+    Scenario {
+        name: "a CPU that does not start is left out",
+        cmdline: "test=missing-cpu",
+        output: &[
+            "the CPU with identifier 200 did not start",
+            "CPUs: 4 working",
+            "self-test: 4 CPUs shared the work",
+            "boot complete",
+        ],
+        ..BOOT
+    },
+    Scenario {
+        name: "the firmware keeps the thermal sensors of all CPUs, if it uses them",
+        cmdline: "test=thermal-sensor",
+        output: &["self-test: the firmware has the thermal sensors of 4 CPUs", "boot complete"],
+        ..BOOT
+    },
+    Scenario {
+        name: "a CPU with another time is corrected, if it can be",
+        cmdline: "test=slow-clock",
+        output: &["CPUs: 4 working", "self-test: 4 CPUs shared the work", "boot complete"],
+        output_with_kvm: &["self-test: the clock of CPU 2 was changed"],
+        ..BOOT
+    },
+    Scenario {
+        name: "a CPU with another time that cannot be corrected is left out",
+        cmdline: "test=wrong-clock",
+        output: &[
+            "CPU 2 is not used: its clock is ",
+            "CPUs: 3 working",
+            "self-test: 3 CPUs shared the work",
+            "boot complete",
+        ],
+        ..BOOT
+    },
+    crash(
+        "a crash on another CPU is reported",
+        "test=crash-elsewhere",
+        &["PANIC: panicked at", "requested on another CPU", "on CPU 2", "Take a photo of this screen"],
+    ),
+    crash(
+        "a crash on a CPU that is starting is reported",
+        "test=crash-while-starting",
+        &["PANIC: panicked at", "requested while starting", "on CPU 2", "Take a photo of this screen"],
+    ),
+    crash(
+        "the stack of another CPU has a guard page",
+        "test=stack-overflow-elsewhere",
+        &["PANIC: kernel stack overflow at 0xffffd000", "vector 8", "on CPU 2"],
+    ),
+    crash(
+        "the emergency stacks of another CPU work",
+        "test=nmi-elsewhere",
+        &["PANIC: non-maskable interrupt (NMI)", "rsp 0000000000000000", "on CPU 2"],
+    ),
+    crash(
+        "a crash stops the other CPUs, even in the middle of something",
+        "test=crash-while-busy",
+        &["PANIC: panicked at", "the other CPUs have stopped", "on CPU 0", "Take a photo of this screen"],
+    ),
+    crash(
+        "if all CPUs crash at once, one of them tells it",
+        "test=crash-everywhere",
+        &["PANIC: panicked at", "all at once", "Take a photo of this screen"],
+    ),
+    crash(
+        "waiting forever for a lock is reported",
+        "test=deadlock",
+        &["PANIC: panicked at kernel/src/selftest.rs", "a lock has been busy for too long"],
+    ),
     Scenario {
         name: "a 1 ms timer counts right",
         cmdline: "test=timer",
@@ -404,6 +527,7 @@ fn run(scenario: &Scenario, artifacts: &Artifacts, release: &Artifacts) -> Resul
     }
     let hardware = Hardware {
         cpu: scenario.cpu,
+        cpus: scenario.cpus,
         memory_mib: scenario.memory_mib,
         display: scenario.display,
         drive: scenario.drive,
@@ -442,14 +566,26 @@ fn run(scenario: &Scenario, artifacts: &Artifacts, release: &Artifacts) -> Resul
     let with_kvm = if qemu::accelerator() == "kvm" { scenario.output_with_kvm } else { &[] };
     let expected = scenario.output.iter().chain(with_kvm);
     let missing: Vec<_> = expected.filter(|text| !output.contains(**text)).collect();
-    if end == scenario.end && missing.is_empty() && disks.is_ok() {
+    // Several CPUs may crash at once, but only one tells it.
+    let too_many_reports = !scenario.restarts && output.matches("KERNEL PANIC").count() > 1;
+    let mixed = output.lines().find(|line| is_mixed(line));
+    if end == scenario.end && missing.is_empty() && !too_many_reports && mixed.is_none() && disks.is_ok() {
         return Ok(());
     }
     Err(format!(
-        "ended with {end:?}, expected {:?}; missing output: {missing:?}; disks: {disks:?}\n{}",
+        "ended with {end:?}, expected {:?}; missing output: {missing:?}; \
+         too many reports: {too_many_reports}; mixed messages: {mixed:?}; disks: {disks:?}\n{}",
         scenario.end,
         output.trim()
     ))
+}
+
+/// Whether a line of those that all the CPUs write at once has something else in it.
+fn is_mixed(line: &str) -> bool {
+    const START: &str = "self-test: line ";
+    const END: &str = " clock ticks.";
+    let is_whole = line.starts_with(START) && line.ends_with(END);
+    line.contains(START) && !(is_whole && line.matches(START).count() == 1)
 }
 
 /// Self-tests and the exit device must never reach a real laptop (docs/adr/0004).
@@ -479,6 +615,7 @@ pub fn run_interactive(cmdline: &str) -> Result<(), String> {
     write_image(&disk, &artifacts.loader, Some(&artifacts.kernel), cmdline)?;
     let hardware = Hardware {
         cpu: BOOT.cpu,
+        cpus: BOOT.cpus,
         memory_mib: 2048,
         display: Display::Default,
         drive: Drive::Usb,

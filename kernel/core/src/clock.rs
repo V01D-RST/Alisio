@@ -29,10 +29,31 @@ impl Reading {
     }
 }
 
+/// How far ahead the clock of another CPU is for certain, or behind if negative, when it said
+/// `value` at some point between these two readings of this CPU's. 0 if it can be the same.
+pub fn lead(before: u64, value: u64, after: u64) -> i64 {
+    let closest = value.clamp(before, after);
+    let lead = i128::from(value) - i128::from(closest);
+    lead.clamp(i64::MIN.into(), i64::MAX.into()) as i64
+}
+
 #[cfg(test)]
 mod tests {
     extern crate std;
     use super::*;
+
+    /// The clock of another CPU was read at some point between two reads of this one's.
+    #[test]
+    fn two_clocks_only_differ_if_no_delay_can_explain_it() {
+        for value in [100, 101, 150, 200] {
+            assert_eq!(lead(100, value, 200), 0, "{value}");
+        }
+        assert_eq!((lead(100, 201, 200), lead(100, 99, 200)), (1, -1));
+        assert_eq!((lead(100, 1_000_200, 200), lead(1_000_100, 100, 1_000_200)), (1_000_000, -1_000_000));
+        // A clock that was never set, compared with one that has been running for years.
+        assert_eq!(lead(u64::MAX - 1, 0, u64::MAX), i64::MIN);
+        assert_eq!(lead(0, u64::MAX, 0), i64::MAX);
+    }
 
     #[test]
     fn converts_between_clocks() {

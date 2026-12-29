@@ -7,6 +7,7 @@
 extern crate alloc;
 
 mod console;
+mod cpus;
 mod crash;
 mod heap;
 mod interrupts;
@@ -18,6 +19,7 @@ mod restart;
 #[cfg(feature = "qemu")]
 mod selftest;
 mod stack;
+mod startup;
 mod time;
 
 use alisio_abi::boot::{BootInfo, DIRECT_MAP_BASE, MemoryRegion, PhysSlice};
@@ -36,9 +38,9 @@ const CRASH_DELAY_S: u32 = 60;
 
 /// Called by [`stack::_start`] on the kernel's own stack.
 extern "sysv64" fn kernel_main(boot_info: *const BootInfo) -> ! {
-    console::init();
-    // SAFETY: this is the boot CPU, and it comes through here once.
+    // SAFETY: this is the first CPU, and it comes through here once.
     unsafe { crash::catch_exceptions() };
+    console::init();
     // SAFETY: the loader passes a direct-map pointer to memory it never reuses. Every bit
     // pattern is a valid `BootInfo`, and `validate` runs before any field is trusted.
     let info = unsafe { &*boot_info };
@@ -63,7 +65,7 @@ extern "sysv64" fn kernel_main(boot_info: *const BootInfo) -> ! {
     let usable = usable_bytes(regions).expect("the loader must provide a sane memory map");
     println!("memory: {} MiB usable in {} regions", usable >> 20, regions.len());
     println!("kernel: {} KiB at physical {:#x}", info.kernel_image.len >> 10, info.kernel_image.addr);
-    let processor = processor::identify();
+    let processor = cpus::current().identify();
     println!("{processor}");
     // SAFETY: `catch_exceptions` has installed the handler.
     match unsafe { machine_check::enable(|error| println!("hardware error before starting: {error}")) } {
@@ -72,6 +74,8 @@ extern "sysv64" fn kernel_main(boot_info: *const BootInfo) -> ! {
     }
 
     let cmdline = core::str::from_utf8(cmdline).expect("the command line must be UTF-8");
+    #[cfg(feature = "qemu")]
+    selftest::prepare(cmdline);
     println!("command line: {:?}", cmdline.trim());
     let delay = cmdline::value(cmdline, "crash-delay").and_then(|v| v.parse().ok()).unwrap_or(CRASH_DELAY_S);
     let tables = |address: u64, len: usize| {
@@ -94,16 +98,18 @@ extern "sysv64" fn kernel_main(boot_info: *const BootInfo) -> ! {
     );
     // SAFETY: this only happens once, and `usable_bytes` has checked the map. From here on,
     // the kernel uses free memory only through this allocator.
-    unsafe { memory::take_over(info, regions, &processor) };
+    unsafe { memory::take_over(info, regions, processor) };
     let controllers = acpi::interrupt_controllers(info.acpi_root, tables)
         .expect("the firmware must describe the interrupt controllers");
-    // SAFETY: this only happens once, exceptions have a handler and the kernel has its memory.
+    // SAFETY: this only happens once, exceptions have a handler and the kernel has its memory,
+    // without the first megabyte: the allocator leaves it alone.
     unsafe {
-        let apic = interrupts::start(&controllers, &processor);
-        time::start(&processor, acpi_clock, apic);
+        let apic = interrupts::start(&controllers, processor);
+        time::start(processor, acpi_clock, apic);
+        startup::start_all(&controllers, regions, apic);
     }
     #[cfg(feature = "qemu")]
-    selftest::run(cmdline, info, acpi_clock);
+    selftest::run(info, acpi_clock);
 
     println!("boot complete, nothing else to do yet");
     qemu::exit(EXIT_SUCCESS);

@@ -10,3 +10,4 @@ pub mod port;
 pub mod qemu;
 pub mod segments;
 pub mod serial;
+pub mod startup;

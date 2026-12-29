@@ -6,7 +6,7 @@ use core::sync::atomic::{AtomicU32, Ordering};
 use alisio_abi::boot::PAGE_SIZE;
 use alisio_arch::apic::{self, IoApic, LocalApic};
 use alisio_arch::cpu;
-use alisio_kcore::acpi::InterruptControllers;
+use alisio_kcore::acpi::{InterruptControllers, NmiInput};
 use alisio_kcore::cpu::{Cpu, Feature};
 
 use crate::console::println;
@@ -17,10 +17,16 @@ use crate::time;
 
 /// Vector of the timer of each CPU.
 pub const TIMER: u8 = 0xf0;
+/// Only wakes a CPU up: what it has to do is somewhere else.
+const WAKE: u8 = 0xf1;
 /// Interrupts that went away before the CPU could ask which one they were.
 const SPURIOUS: u8 = 0xff;
 
+/// The one of the CPU that uses it: they are all reached in the same way.
 static LOCAL_APIC: Once<LocalApic> = Once::new();
+
+/// Whether the firmware attends to the thermal sensors by itself, as in some laptops.
+static FIRMWARE_HAS_SENSORS: Once<bool> = Once::new();
 
 /// Controllers that gather the interrupts of the devices. `None` until [`start`].
 pub static DEVICES: Lock<Option<DeviceControllers>> = Lock::new(None);
@@ -78,21 +84,74 @@ pub unsafe fn start(controllers: &InterruptControllers, processor: &Cpu) -> &'st
     let devices = unsafe {
         let mut devices = DeviceControllers::find(controllers);
         devices.silence();
-        apic.start(SPURIOUS);
-        if let Some(nmi) = controllers.nmi_input(apic.id()) {
-            apic.receive_nmi(nmi.number, nmi.active_low);
-        }
-        cpu::enable_interrupts();
+        prepare();
+        receive(controllers.nmi_input(apic.id()));
         devices
     };
+    #[cfg(feature = "qemu")]
+    crate::selftest::use_thermal_sensor(apic);
+    FIRMWARE_HAS_SENSORS.set(apic.firmware_has_thermal_sensor());
     println!(
         "interrupts: {}; CPUs: {}; controllers for devices: {}",
         if apic.is_x2apic() { "x2apic" } else { "xapic" },
         controllers.processors().count(),
         devices.io_apics.len()
     );
-    *DEVICES.try_lock().expect("nobody uses it yet") = Some(devices);
+    *DEVICES.lock() = Some(devices);
     apic
+}
+
+/// Sets up the local APIC of this CPU, which from here on can also send messages to others.
+///
+/// # Safety
+/// After `crash::catch_exceptions_here`, and the CPU must have the same features as the first
+/// one, where this is a part of [`start`].
+pub unsafe fn prepare() {
+    let apic = LOCAL_APIC.get().expect("the first CPU has already started");
+    // SAFETY: promised by the caller, and all vectors have a handler.
+    unsafe {
+        apic.start(SPURIOUS);
+        // Only the other CPUs come here when this is known. They have lost it.
+        if FIRMWARE_HAS_SENSORS.get() == Some(&true) {
+            apic.leave_thermal_sensor_to_firmware();
+        }
+    }
+}
+
+/// Lets interrupts through on this CPU.
+///
+/// # Safety
+/// After [`prepare`]. `nmi` must be what the firmware says about this CPU.
+pub unsafe fn receive(nmi: Option<NmiInput>) {
+    let apic = LOCAL_APIC.get().expect("the first CPU has already started");
+    // SAFETY: promised by the caller, and all vectors have a handler.
+    unsafe {
+        if let Some(nmi) = nmi {
+            apic.receive_nmi(nmi.number, nmi.active_low);
+        }
+        cpu::enable_interrupts();
+    }
+}
+
+/// The CPU `apic_id` looks for something to do, if it was sleeping.
+pub fn wake(apic_id: u32) {
+    if let Some(apic) = LOCAL_APIC.get() {
+        // SAFETY: the vector has a handler, which does nothing.
+        unsafe { apic.send_interrupt(apic_id, WAKE) };
+    }
+}
+
+/// Interrupts the CPU `apic_id` whatever it is doing. During a crash, that makes it stop.
+pub fn stop(apic_id: u32) {
+    if let Some(apic) = LOCAL_APIC.get() {
+        // SAFETY: every CPU that has started has a handler for this.
+        unsafe { apic.send_nmi(apic_id) };
+    }
+}
+
+/// The local APIC, once interrupts have started.
+pub fn local_apic() -> Option<&'static LocalApic> {
+    LOCAL_APIC.get()
 }
 
 /// Runs for every interrupt, with the rest of them off.
@@ -103,7 +162,7 @@ pub fn handle(vector: u8) {
     }
     match vector {
         TIMER => time::on_timer(),
-        SPURIOUS => (),
+        WAKE | SPURIOUS => (),
         _ => {
             if UNEXPECTED.fetch_add(1, Ordering::Relaxed) < 10 {
                 println!("unexpected interrupt {vector}");

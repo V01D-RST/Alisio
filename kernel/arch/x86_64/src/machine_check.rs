@@ -17,12 +17,19 @@ const STATUS: u32 = 1;
 const ADDRESS: u32 = 2;
 
 /// A part of the computer that found an error, and what it says about it.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct HardwareError {
     pub bank: u32,
     /// Vol. 3B, figure 18-6. Chapter 19 explains the codes in it.
     pub status: u64,
     pub address: Option<u64>,
+}
+
+impl HardwareError {
+    /// Whether the hardware could not repair it.
+    pub fn is_uncorrected(&self) -> bool {
+        self.status >> 61 & 1 != 0
+    }
 }
 
 impl fmt::Display for HardwareError {
@@ -59,10 +66,10 @@ pub fn errors() -> impl Iterator<Item = HardwareError> {
     })
 }
 
-/// From here on, a serious error is exception 18 instead of a silent reset. `earlier` gets
-/// the errors from before, which are forgotten then. Returns the number of banks, or `None`
-/// if the CPU has nothing like this. Follows example 18-1 of vol. 3B, except for the errors
-/// delivered to a single CPU, which make no difference while the kernel only uses one.
+/// From here on, a serious error is exception 18 in this CPU instead of a silent reset.
+/// `earlier` gets the errors from before, which are forgotten then. Returns the number of
+/// banks, or `None` if the CPU has nothing like this. Follows example 18-1 of vol. 3B, except
+/// that every error still reaches all CPUs: any of them ends in a report anyway.
 ///
 /// # Safety
 /// Exception 18 must have a handler already.
