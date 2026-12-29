@@ -56,10 +56,11 @@ Todo en QEMU y **sin probar en hardware real**.
   informe. Usa el modo moderno del controlador (x2APIC) si la CPU lo tiene.
 - **Reloj y temporizador:** el reloj es el contador de la CPU, con la frecuencia que ella declara o, si no la declara,
   medida con el reloj ACPI. El temporizador usa TSC-deadline si existe y, si no, la cuenta atrás del APIC. En cada arranque se
-  comprueba que funciona. Un temporizador de 1 ms cuenta bien durante medio segundo con los dos métodos y en los dos modos.
+  comprueba que funciona, sin confundir uno que llega tarde con uno parado. Un temporizador de 1 ms cuenta bien durante medio
+  segundo con los dos métodos y en los dos modos.
 - **Varios núcleos:** el kernel arranca todos los que el firmware da por activos, cada uno con sus pilas, sus datos y su
-  temporizador. Probado con 1, 4 y 8, y con números salteados. En las pruebas se reparten trabajo y usan a la vez el montón,
-  la memoria y el registro. Si uno no responde, el arranque sigue sin él y lo dice.
+  temporizador. Probado con 1, 4 y 8, con 16 y 24 GB, como el Lenovo, y con números salteados. En las pruebas se reparten trabajo
+  y usan a la vez el montón, la memoria y el registro. Si uno no responde, el arranque sigue sin él y lo dice.
 - **Mismo reloj en todos los núcleos:** al arrancar se compara el de cada uno con el del primero. Si difiere y la CPU lo
   permite, se corrige; si no, ese núcleo no se usa, porque el tiempo daría saltos al cambiar de núcleo.
 - **Fallos con varios núcleos:** el primero que falla detiene a los demás y hace el único informe, que dice en qué núcleo
@@ -136,8 +137,8 @@ Todo en QEMU y **sin probar en hardware real**.
 - El kernel necesita `XSAVE` y `FSGSBASE` para ejecutar programas. Los tres portátiles los tienen; sin ellos, se detiene y lo
   explica.
 - Los datos de CPU de las pruebas salen del inventario del HP, de las tablas de Intel y de registros públicos de equipos
-  iguales o parecidos; los del Lenovo y el MSI están por confirmar. En QEMU no hay núcleos P y E: distinguirlos solo está
-  probado con datos simulados, y repartir hilos entre ellos, con CPU que fingen ser de cada tipo.
+  iguales o parecidos. Los inventarios del HP y el Lenovo confirman el modelo de CPU; falta el del MSI. En QEMU no hay núcleos
+  P y E: distinguirlos solo está probado con datos simulados, y repartir hilos entre ellos, con CPU que fingen ser de cada tipo.
 - **Planificador:** todavía no usa Intel Thread Director, que QEMU no imita. Una CPU ocupada recibe una interrupción cada
   3 ms aunque nadie más la quiera. La espera es con `hlt`; los estados que más batería ahorran llegarán con la gestión de
   energía.
@@ -172,8 +173,12 @@ Tarea 14: canales, esperas y futex.
 
 ## Pendiente del usuario
 
-- Ejecutar el [script de inventario](../tools/hwinfo/README.md) en el Lenovo y el MSI, cuando pueda. El del HP está en
+- **Dónde será la primera prueba (tarea 17).** El 2026-12-29 avisó de que no puede ser en el HP. Propuesta: hacerla en el Lenovo
+  y cerrar con ella la fase 1. Cambia un criterio aprobado, así que hace falta su confirmación. Quedarían pendientes del HP el
+  aislamiento contra Meltdown en una CPU que lo necesita, el coste de las llamadas y la decisión sobre PCID.
+- Ejecutar el [script de inventario](../tools/hwinfo/README.md) en el MSI, cuando pueda. Los del HP y el Lenovo están en
   [`HARDWARE.md`](HARDWARE.md).
+- Antes de probar en el Lenovo: copia de seguridad, y mirar si el cifrado del dispositivo está activo y guardar su clave.
 
 ## Datos del entorno en la nube
 

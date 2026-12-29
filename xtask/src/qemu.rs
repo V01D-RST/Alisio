@@ -291,8 +291,11 @@ pub fn machine(image: &Path, variables: &Path, hardware: &Hardware) -> Result<Co
     let (code, blank_variables) = firmware()?;
     std::fs::copy(blank_variables, variables).map_err(|e| format!("{}: {e}", variables.display()))?;
     let mut qemu = Command::new("qemu-system-x86_64");
-    qemu.args(["-machine", "q35", "-cpu", hardware.cpu, "-smp", hardware.cpus, "-accel", accelerator()])
-        .args(["-m", &hardware.memory_mib.to_string()])
+    qemu.args(["-machine", "q35,memory-backend=ram", "-cpu", hardware.cpu, "-smp", hardware.cpus])
+        .args(["-accel", accelerator(), "-m", &hardware.memory_mib.to_string()])
+        .arg("-object")
+        // It can be more than this computer has: only what is used takes any.
+        .arg(format!("memory-backend-ram,id=ram,size={}M,reserve=off", hardware.memory_mib))
         .args(["-display", "none", "-nic", "none", "-vga", "none"])
         .arg("-drive")
         .arg(format!("if=pflash,format=raw,readonly=on,file={}", code.display()))

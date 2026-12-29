@@ -364,6 +364,19 @@ const SCENARIOS: &[Scenario] = &[
         output: &["CPUs: 8 working, in 4 cores", "self-test: 8 CPUs shared the work", "boot complete"],
         ..BOOT
     },
+    Scenario {
+        name: "a computer as big as the Lenovo works",
+        cmdline: "test=cpus",
+        cpus: "16,cores=8,threads=2",
+        memory_mib: 24 << 10,
+        output: &[
+            "memory: 245",
+            "CPUs: 16 working, in 8 cores",
+            "self-test: 16 CPUs shared the work",
+            "boot complete",
+        ],
+        ..BOOT
+    },
     // The APIC identifiers are 0, 1, 2, 4 and 5, and the last one has no CPU.
     Scenario {
         name: "only the CPUs that are there are started, whatever their numbers",

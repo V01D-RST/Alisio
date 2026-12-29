@@ -422,8 +422,8 @@ pub(crate) mod tests {
     }
 
     /// Signature, features and mitigations confirmed by the log of a LOQ 15IAX9 with an
-    /// i5-12450HX: <https://bbs.archlinux.org/viewtopic.php?id=309085>. The i5-12600HX must
-    /// have the same signature: Intel's list has a single one for these CPUs.
+    /// i5-12450HX: <https://bbs.archlinux.org/viewtopic.php?id=309085>. The inventory of the
+    /// laptop, with an i5-12600HX, has the same signature.
     pub(crate) fn lenovo(core_type: u32) -> Fake {
         let mut cpu = Fake::new(b"GenuineIntel", [0x20, 0x8000_0008], 0x90672);
         cpu.brand("12th Gen Intel(R) Core(TM) i5-12600HX");
