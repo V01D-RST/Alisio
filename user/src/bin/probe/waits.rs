@@ -8,7 +8,7 @@ use system::waits::*;
 use system::{call, exit, log};
 
 use crate::objects::{self, HERE, PAGE, RW, THERE, start_child, start_child_in};
-use crate::team::{MS, Own, Team, close_all, sleep, soon};
+use crate::team::{MS, Own, Team, close_all, move_to_line, sleep, soon};
 
 pub fn use_them(process: Handle, space: Handle) {
     check_events();
@@ -220,19 +220,17 @@ fn check_words(process: Handle, space: Handle) {
     }
 
     let mut team = Team::new(process, space);
-    let [from, to, woken, _] = &WORDS;
+    let [from, to, woken, first] = &WORDS;
     let waiter = |Own { number, .. }: Own| {
-        wait_any(&[not_same(&WORDS[0], 0, Handle(0))], soon()).expect("somebody wakes it up");
+        wait_any(&[not_same(&WORDS[3], 0, Handle(0))], soon()).expect("somebody wakes it up");
         WORDS[2].fetch_add(number as u32, Ordering::Relaxed);
     };
     for number in [1, 10, 100, 1000] {
         team.start(waiter, number);
-        // The first one is there before the next one comes.
-        sleep(20 * MS);
+        move_to_line(first, from);
     }
     assert_eq!(requeue(from, 1, to, [1, 1], 0), Err(Error::CHANGED));
     assert_eq!(wake(to, 9, 0), Ok(0));
-    // The order in which they wait only is known if they had time.
     assert_eq!(requeue(from, 0, to, [1, 2], 0), Ok([1, 2]));
     assert_eq!(wake(from, 9, 0), Ok(1));
     let wait_until = |value| {
@@ -313,6 +311,12 @@ fn check_interruptions(process: Handle, space: Handle) {
     let thread = team.start(waiter, 0);
     let weak = copy(thread, first_rights::THREAD.without(Rights::CONTROL)).expect("there are fewer");
     assert_eq!(interrupt(weak), Err(Error::NO_PERMISSION));
+    // Nor lend anything to it.
+    let weaker = copy(thread, Rights::NONE).expect("there are fewer");
+    let denied = Err(Error::NO_PERMISSION);
+    assert_eq!(wait_any(&[not_same(&WORDS[2], 0, weaker)], NOW), denied);
+    assert_eq!(wait_any(&[not_same(&WORDS[2], 0, weak)], NOW), TIMED_OUT);
+    assert_eq!(wake(&WORDS[2], 1, weaker.0.into()).map(drop), denied.map(drop));
     interrupt(thread).expect("it is a thread");
     while WORDS[1].load(Ordering::Acquire) == 0 {
         core::hint::spin_loop();
@@ -321,7 +325,7 @@ fn check_interruptions(process: Handle, space: Handle) {
     interrupt(thread).expect("it is a thread");
     WORDS[1].store(2, Ordering::Release);
     team.join();
-    close(weak).expect("it is open");
+    close_all([weak, weaker]);
 }
 
 /// Programs end even if their threads wait for something that never comes.

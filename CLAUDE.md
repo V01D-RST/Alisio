@@ -40,14 +40,19 @@ pwsh -NoProfile -File tools/hwinfo/tests/Test-HardwareInventory.ps1
   `boot/src/crash_report.rs`, el único código que escribe en un disco.
 - `boot/`: lógica probada en `lib.rs`; lo que toca el firmware, en `main.rs`, `firmware.rs` y `uefi.rs`.
 - `abi/src/program.rs`: contrato entre kernel y programas. `user/`: la biblioteca del sistema, `init` (el primer programa) y
-  `probe` (el de las pruebas). Los permisos de cualquier ejecutable los comprueba `libs/elf/src/image.rs`.
+  `probe` (el de las pruebas, con un módulo por tema). Los permisos de cualquier ejecutable los comprueba `libs/elf/src/image.rs`.
 - `kernel/arch/x86_64/src/gateway.rs`: entrada y salida de los programas. Lo que haya en `Gateway`, en la sección `.entry` y en la
   IDT lo puede leer un programa en CPU con Meltdown: nada secreto ni de otro programa.
-- `kernel/src/program.rs` carga el primer programa y `process.rs` los ejecuta todos. `calls.rs` atiende sus llamadas. Los
+- `kernel/src/program.rs` carga el primer programa y `process.rs` los ejecuta todos. `calls.rs` y `calls/` atienden sus llamadas. Los
   identificadores están en `kernel/core/src/handles.rs`. Soltar un objeto puede liberar mucho: nunca con un `Lock` retenido.
 - `kernel/src/space.rs` es la memoria de los programas, y `kernel/core/src/regions.rs`, qué hay en cada dirección. Una dirección que
   viene de un programa nunca se usa directamente: `Space::read`. Al quitar memoria, avisar a las demás CPU antes de liberarla.
-- Lo que se reserva por cuenta de un programa va con un `memory::Room`, para que al kernel siempre le quede memoria.
+- Lo que se reserva por cuenta de un programa va con un `memory::Room`, para que al kernel siempre le quede memoria. Se suelta
+  antes de esperar a nada.
+- `kernel/core/src/waits.rs`: quién espera a qué y quién presta su importancia a quién, para eventos, canales, respuestas y futex. Se
+  prueba con una simulación: reproducir allí cualquier aviso perdido. Ninguna operación puede ser cuadrática. `kernel/src/waits.rs`
+  lo conecta a los hilos, con un solo candado que va antes que los de hilos, montón y páginas. Soltar un canal o una respuesta lo
+  coge.
 - `libs/paging/`: tablas de páginas, para el cargador y el kernel. `kernel/src/memory.rs`: qué mapea el kernel y dónde.
 - `kernel/heap/`: el montón; `kernel/src/heap.rs` lo conecta a `alloc`. Si un tamaño viene de fuera del kernel, reservar con
   `try_reserve` y devolver el error: `Vec::push` y `Box::new` detienen el sistema si falta memoria.

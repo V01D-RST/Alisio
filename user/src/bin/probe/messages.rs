@@ -9,7 +9,7 @@ use system::waits::{after, now, on, wait_any, wait_for};
 use system::{call, exit, log};
 
 use crate::objects::{self, HERE, PAGE, RW, THERE, start_child};
-use crate::team::{MS, Own, Team, close_all, sleep, soon};
+use crate::team::{MS, Own, Team, close_all, soon};
 
 pub fn use_them(process: Handle, space: Handle) {
     check_letters();
@@ -50,18 +50,18 @@ fn check_letters() {
     let start = now();
     assert_eq!(receive(right, &mut received, after(2 * MS)), Err(Error::TIMED_OUT));
     assert!(now() >= start + 2 * MS);
-    let mut contents = [0; Letter::MAX_LEN];
+    let mut contents = [0; Letter::MAX_LEN + 8];
     contents.iter_mut().enumerate().for_each(|(i, byte)| *byte = (i * 7 + i / 256) as u8);
     let sizes = [0, 1, 7, 4024, 4025, Letter::MAX_LEN];
     for (i, size) in sizes.into_iter().enumerate() {
-        assert_eq!(send(left, &letter(&contents[i..size.max(i)], &[])), Ok(()));
+        assert_eq!(send(left, &letter(&contents[i..i + size], &[])), Ok(()));
     }
     assert_eq!(send(right, &letter(b"the other way", &[])), Ok(()));
     received.bytes.fill(0xaa);
     received.handles.fill(Handle(5));
     for (i, size) in sizes.into_iter().enumerate() {
         assert_eq!(take(right, &mut received), Ok(()));
-        assert!(received.bytes() == &contents[i..size.max(i)], "message {i}");
+        assert!(received.bytes() == &contents[i..i + size], "message {i}");
         assert!(received.handles == [Handle(0); Letter::MAX_HANDLES]);
         let rest = received.bytes.get(4090);
         assert!(size > 4000 || rest == Some(&0xaa), "it wrote more than there was");
@@ -87,7 +87,7 @@ fn check_limits() {
     assert_eq!(take(right, &mut received), Ok(()));
     assert!(is_ready(ConditionKind::ROOM, left));
     assert_eq!(send(left, &letter(b"m", &[memory])), Ok(()), "it was still here");
-    for number in (1..MAX_QUEUED as u8).chain([b'm']) {
+    for number in (1..MAX_QUEUED as u8).chain(*b"m") {
         assert_eq!(take(right, &mut received), Ok(()));
         assert_eq!(received.bytes(), [number]);
     }
@@ -308,7 +308,7 @@ fn check_calls(process: Handle, space: Handle) {
     close(reply).expect("it is open");
     // Nobody has received it yet, and nobody will.
     team.start(abandoned, 0);
-    sleep(5 * MS);
+    wait_for(ConditionKind::MESSAGE, server, soon()).expect("it asks");
     close(server).expect("it is open");
     team.join();
     close_all([client, channel(2), channel(3)]);
@@ -361,7 +361,9 @@ pub fn ignore(channel: Handle) {
     receive(channel, &mut Letter::EMPTY.clone(), soon()).expect("it comes").expect("it is a call");
 }
 
-pub fn wait_for_answer() {
-    let [client, _server] = create_channel().expect("there is memory");
+/// In a channel of its own, if there is no other.
+pub fn wait_for_answer(given: Handle) {
+    let own = create_channel().expect("there is memory");
+    let client = if given.0 == 0 { own[0] } else { given };
     ask(client, &mut Letter::EMPTY.clone(), NEVER).expect("nobody answers");
 }

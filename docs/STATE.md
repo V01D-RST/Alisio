@@ -17,7 +17,8 @@ Fase actual: **1, kernel**. La fase 0 está cerrada y fusionada.
 | 11. Interfaz nativa, solo diseño | Hecha: [decisión 0007](adr/0007-interfaz-nativa.md) |
 | 12. Entrada al sistema y espacios de memoria separados | Hecha |
 | 13. Objetos con permisos | Hecha |
-| 14 a 17 | Sin empezar, ver [la lista](fase-1-tareas.md) |
+| 14. Canales, esperas y futex | Hecha |
+| 15 a 17 | Sin empezar, ver [la lista](fase-1-tareas.md) |
 
 ## Funciona
 
@@ -75,17 +76,27 @@ Todo en QEMU y **sin probar en hardware real**.
   programa con llamadas: el de las pruebas lanza copias de sí mismo. Cada uno tiene su memoria y uno o varios hilos, que pueden
   cambiar de CPU. Sus registros, también los SSE y AVX, se conservan. Probado con 12 programas a la vez en 4 CPU, y sin memoria
   suficiente para otro.
-- **Llamadas al sistema:** con `SYSCALL`, como dice la decisión 0007. Hay 13. Un número desconocido, una dirección que no es del
+- **Llamadas al sistema:** con `SYSCALL`, como dice la decisión 0007. Hay 26. Un número desconocido, una dirección que no es del
   programa o un argumento erróneo devuelven un error.
-- **Objetos con permisos:** proceso, hilo, memoria y espacio de memoria. Un programa solo puede usar los que le han dado, y cada
-  identificador dice para qué. Los permisos se quitan, nunca se añaden. Usar uno ajeno, cerrado, sin permiso o de otro tipo da el
+- **Objetos con permisos:** proceso, hilo, memoria, espacio de memoria, evento, canal y respuesta. Un programa solo puede usar los
+  que le han dado, y cada identificador dice para qué. Los permisos se quitan, nunca se añaden. Usar uno ajeno, cerrado, sin permiso o de otro tipo da el
   error que toca, también con decenas de miles de llamadas al azar que la prueba compara con lo que debería pasar.
 - **Memoria compartida:** varios programas pueden ver la misma, cada uno con sus permisos. Nunca hay memoria en la que se pueda
   escribir y ejecutar a la vez desde el mismo sitio.
 - **Quitar memoria a un programa:** cuando la llamada termina, ningún hilo puede usarla ya, en ninguna CPU. Probado con un hilo
   que la usa sin parar mientras otro la quita, y con seis hilos que cambian el mismo espacio a la vez.
-- **Terminar un programa:** se puede en cualquier momento, aunque tenga varios hilos en medio de llamadas. Devuelve toda su
-  memoria, y quien tenga su proceso puede saber cómo acabó.
+- **Esperar:** una sola llamada espera a uno o a todos los de una lista de hasta 128, con un límite de tiempo: que un evento
+  esté activo, que un programa o un hilo termine, que un canal tenga mensajes o sitio o se cierre, o que cambie una palabra de la
+  memoria (futex), también entre programas. Otro hilo puede interrumpir la espera. Probado con decenas de miles de esperas en cada
+  programa, varios a la vez y más hilos que CPU: turnos, un mutex con sus avisos, cinco filósofos que cogen dos cosas a la vez,
+  y preguntas que se interrumpen o caducan. Si un aviso se perdiera, la prueba falla.
+- **Mensajes:** los canales llevan hasta 4 KiB y 16 objetos por mensaje, y hasta 64 mensajes por leer. Un programa puede preguntar y
+  esperar la respuesta en una sola llamada. Si quien tenía que responder termina o se olvida, quien preguntó recibe un error.
+- **Quien espera presta su importancia:** un trabajo de segundo plano pasa por delante mientras alguien importante lo espera, por un
+  mensaje o por un mutex, aunque haya otros en medio. Medido en QEMU con las CPU llenas: avanza al menos 4 veces más que otro igual
+  al que nadie espera, y vuelve a lo normal al responder.
+- **Terminar un programa:** se puede en cualquier momento, aunque tenga varios hilos en medio de llamadas o esperando. Devuelve
+  toda su memoria, y quien tenga su proceso puede saber cómo acabó.
 - **Memoria reservada para el kernel:** los programas no pueden quedarse con los últimos 4 MiB. Probado con cinco que piden a la
   vez toda la que pueden: reciben un error y el kernel sigue.
 - **Lo que un programa hace mal solo termina ese programa:** probado con 40 instrucciones prohibidas o erróneas y con
@@ -134,6 +145,15 @@ Todo en QEMU y **sin probar en hardware real**.
     grupo llegan con `Group`, en la fase 2.
   - Un hilo que solo calcula tarda hasta 3 ms en enterarse de que su programa ha terminado.
   - Las tablas de páginas de un espacio no se liberan hasta que se libera el espacio.
+- **Esperas y mensajes:**
+  - Todas las esperas pasan por un solo candado, y despertar a miles de hilos a la vez se hace con las interrupciones cortadas. Se
+    medirá en la tarea 16.
+  - Dos canales metidos cada uno en un mensaje del otro no se liberan nunca, ni al terminar el programa. Se resolverá con `Group`.
+  - Mientras nadie recibe un mensaje, no se sabe quién hará el trabajo, así que quien pregunta aún no presta su importancia.
+  - Un programa sin sitio en su tabla para los objetos de una respuesta los pierde: su pregunta acaba con el error de falta de
+    memoria.
+  - Leer la hora es una llamada (`TIME`). Se leerá sin llamar cuando el kernel comparta el reloj con los programas.
+  - No hay límite de hilos por programa hasta que exista `Group`.
 - El kernel necesita `XSAVE` y `FSGSBASE` para ejecutar programas. Los tres portátiles los tienen; sin ellos, se detiene y lo
   explica.
 - Los datos de CPU de las pruebas salen del inventario del HP, de las tablas de Intel y de registros públicos de equipos
@@ -164,12 +184,11 @@ Todo en QEMU y **sin probar en hardware real**.
 - Si el equipo se reinicia sin que el kernel detecte el fallo, no hay informe.
 - No hay bloques contiguos de más de 2 MiB, así que una lista del kernel no puede pasar de ese tamaño.
 - **Sustitutos temporales (`STUB`):** la llamada `LOG`, con la que cualquier programa escribe en el registro del kernel. Desaparece
-  cuando un programa pueda recibir un canal para eso (tareas 14 y 15). En `probe`, que solo se usa en las pruebas, esperar a
-  otro programa gasta CPU hasta que existan las esperas (tarea 14).
+  cuando el primer programa reciba un canal para eso.
 
 ## Siguiente paso
 
-Tarea 14: canales, esperas y futex.
+Tarea 15: dos procesos que se comunican.
 
 ## Pendiente del usuario
 

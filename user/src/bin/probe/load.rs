@@ -2,6 +2,7 @@
 //! not told about something, its wait ends with an error.
 
 use core::hint::spin_loop;
+use core::ops::RangeInclusive;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use alisio_abi::program::*;
@@ -12,7 +13,7 @@ use system::waits::*;
 
 use crate::objects::{HERE, PAGE, RW, SHARES, THERE, start_child_in};
 use crate::random::Random;
-use crate::team::{MS, Mutex, Own, SECOND, Signal, Team, close_all, sleep, soon};
+use crate::team::{MS, Mutex, Own, SECOND, Signal, Team, close_all, move_to_line, sleep, soon};
 
 pub fn share(seed: u64, process: Handle, space: Handle) {
     let start = now();
@@ -348,7 +349,8 @@ fn work_for(nanoseconds: u64, done: &AtomicU64) {
 
 /// There are always more important things to do than CPUs. Something that is not important only
 /// goes on well while somebody important waits for it.
-pub fn lend(process: Handle, space: Handle) {
+pub fn lend(cpus: u64, process: Handle, space: Handle) {
+    go_on_at_once(process, space);
     const FOR_EVER: u64 = 100 * SECOND;
     let serve_until_the_end = |own: Own| {
         let mut letter = Letter::EMPTY;
@@ -380,9 +382,6 @@ pub fn lend(process: Handle, space: Handle) {
         MUTEX.unlock();
     };
     let wait_for_mutex = |own: Own| {
-        while NUMBERS[0].load(Ordering::Acquire) == 0 {
-            sleep(MS);
-        }
         MUTEX.lock(own.me);
         MUTEX.unlock();
     };
@@ -402,21 +401,21 @@ pub fn lend(process: Handle, space: Handle) {
         work_for(FOR_EVER, &WORKER);
     };
 
-    let measure = |name: &str, expected: core::ops::RangeInclusive<u64>, start: &dyn Fn(&mut Team)| {
+    let be_important = |_: Own| {
+        while !is_over() {
+            spin_loop();
+        }
+    };
+
+    // In tenths.
+    const MUCH: RangeInclusive<u64> = 40..=u64::MAX;
+    const THE_SAME: RangeInclusive<u64> = 3..=30;
+    let measure = |name: &str, expected: RangeInclusive<u64>, start: &dyn Fn(&mut Team)| {
         let mut team = Team::new(process, space);
         let sides = [create_channel().expect("there is memory"), create_channel().expect("there is memory")];
         set_handles(sides.as_flattened());
         IS_OVER.store(false, Ordering::Relaxed);
-        (0..4).for_each(|_| {
-            _ = team.start(
-                |_| {
-                    while !is_over() {
-                        (0..1000).for_each(|_| spin_loop())
-                    }
-                },
-                0,
-            )
-        });
+        (0..cpus).for_each(|_| _ = team.start(be_important, 0));
         team.start_in_background(|_| work_for(FOR_EVER, &LONER), 0);
         start(&mut team);
         sleep(300 * MS);
@@ -434,8 +433,6 @@ pub fn lend(process: Handle, space: Handle) {
         // Those that some of them have closed already.
         [handle(0), handle(2)].iter().for_each(|side| _ = close(*side));
     };
-    const MUCH: core::ops::RangeInclusive<u64> = 40..=u64::MAX;
-    const THE_SAME: core::ops::RangeInclusive<u64> = 3..=30;
     measure("nobody waits", THE_SAME, &|team| {
         team.start_in_background(|_| work_for(FOR_EVER, &WORKER), 0);
     });
@@ -450,6 +447,9 @@ pub fn lend(process: Handle, space: Handle) {
     });
     measure("it has the mutex", MUCH, &|team| {
         team.start_in_background(work_with_mutex, 0);
+        while NUMBERS[0].load(Ordering::Acquire) == 0 {
+            sleep(MS);
+        }
         team.start(wait_for_mutex, 0);
     });
     measure("a new thread will answer", MUCH, &|team| {
@@ -462,5 +462,56 @@ pub fn lend(process: Handle, space: Handle) {
         team.start_in_background(work_after_answering, 0);
         team.start(ask_once, 0);
     });
+    // Two wait for their turn, and it is of the one that is not important.
+    let work_after_turn = |_: Own| {
+        wait_any(&[not_same(&FIRST, 0, Handle(0))], soon()).expect("somebody wakes it up");
+        work_for(FOR_EVER, &WORKER);
+        wake(&TURN, 1, 0).expect("it is a word");
+    };
+    let wait_for_turn = |_: Own| {
+        wait_any(&[not_same(&FIRST, 0, Handle(0))], soon()).expect("the other one ends");
+    };
+    measure("it was the first one", MUCH, &|team| {
+        team.start_in_background(work_after_turn, 0);
+        move_to_line(&FIRST, &TURN);
+        team.start(wait_for_turn, 0);
+        move_to_line(&FIRST, &TURN);
+        assert_eq!(wake(&TURN, 1, FIRST_WOKEN), Ok(1));
+    });
     log!("self-test: whoever makes others wait has what it needs");
+}
+
+static FIRST: AtomicU32 = AtomicU32::new(0);
+static TURN: AtomicU32 = AtomicU32::new(0);
+
+/// Something important does not wait until the CPU looks at who should have it.
+fn go_on_at_once(process: Handle, space: Handle) {
+    const TIMES: usize = 101;
+    let event = create_event(0).expect("there is memory");
+    set_handles(&[event]);
+    let mut team = Team::new(process, space);
+    team.start_in_background(
+        |_| {
+            for i in 0..TIMES as u64 {
+                NUMBERS[0].store(now(), Ordering::Release);
+                signal(handle(0)).expect("it is an event");
+                while NUMBERS[1].load(Ordering::Acquire) == i {
+                    spin_loop();
+                }
+            }
+        },
+        0,
+    );
+    let mut delays = [0; TIMES];
+    for (i, delay) in delays.iter_mut().enumerate() {
+        wait_for(ConditionKind::ACTIVE, event, soon()).expect("it comes");
+        *delay = now() - NUMBERS[0].load(Ordering::Acquire);
+        NUMBERS[1].store(i as u64 + 1, Ordering::Release);
+    }
+    team.join();
+    close(event).expect("it is open");
+    delays.sort_unstable();
+    let usual = delays[TIMES / 2];
+    log!("self-test: something important went on after {} us", usual / 1000);
+    assert!(usual < MS, "{delays:?}");
 }

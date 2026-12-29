@@ -5,11 +5,12 @@ use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use alisio_abi::probe::*;
 use alisio_abi::program::*;
+use system::messages::{ask, create_channel, receive, send};
 use system::objects::*;
-use system::waits::on;
+use system::waits::{create_event, on};
 use system::{call, exit, log};
 
-use crate::team::soon;
+use crate::team::{close_all, soon};
 use crate::{load, messages, waits};
 
 /// Exits at once, with the detail as its code.
@@ -26,7 +27,7 @@ const LEAVES: u64 = CHILDREN + 4;
 pub const WAITS_FOR_WORD: u64 = CHILDREN + 5;
 /// Waits for ever.
 pub const WAITS_FOR_NOTHING: u64 = CHILDREN + 6;
-/// The same, for the answer to a message.
+/// The same, for the answer to a message in its channel.
 pub const WAITS_FOR_ANSWER: u64 = CHILDREN + 7;
 /// Answers all that comes to its channel, until the other side is closed.
 pub const ANSWERS: u64 = CHILDREN + 8;
@@ -56,7 +57,7 @@ pub fn be_a_child(what: u64, detail: u64, given: Handle) {
         WAITS_FOR_NOTHING => {
             system::waits::wait_any(&[], NEVER).expect("nothing ends this");
         }
-        WAITS_FOR_ANSWER => messages::wait_for_answer(),
+        WAITS_FOR_ANSWER => messages::wait_for_answer(given),
         ANSWERS => messages::answer_all(given),
         IGNORES => messages::ignore(given),
         SHARES => load::count_together(HERE),
@@ -380,9 +381,18 @@ pub fn fill_the_table(space: Handle) {
     let memory = create_memory(PAGE).expect("there is memory");
     let process = create_process(create_space().expect("there is memory")).expect("there is memory");
     // SAFETY: it is another program, which ends at once because it has no code.
-    let send = |handle| unsafe {
+    let give = |handle| unsafe {
         start_thread(process, Start { code: HERE, given: Some(handle), ..Start::default() })
     };
+    let [left, right] = create_channel().expect("there is memory");
+    let [client, server] = create_channel().expect("there is memory");
+    let child = start_child(space, ANSWERS, 0, Some(server));
+    let [asked, answerer] = create_channel().expect("there is memory");
+    let waiting = start_child(space, WAITS_FOR_ANSWER, 0, Some(asked));
+    let mut letter = Letter::EMPTY;
+    let [one, two] = [(); 2].map(|()| create_event(0).expect("there is memory"));
+    letter.write(b"both", &[one, two]);
+    send(left, &letter).expect("there is room");
     let mut last = memory;
     let mut count = 0;
     while let Ok(copy) = copy(memory, first_rights::MEMORY) {
@@ -392,14 +402,44 @@ pub fn fill_the_table(space: Handle) {
     assert!(count > 60_000, "only {count} handles");
     let full = Err(Error::OUT_OF_MEMORY);
     assert_eq!(create_memory(PAGE), full);
-    assert_eq!(send(last), full);
+    assert_eq!(give(last), full);
     assert_eq!(map(space, HERE, last, 0, PAGE, Rights::READ), Ok(()), "it is still here");
     // One goes, and another comes.
     close(memory).expect("it is open");
-    send(last).expect("there is room for a thread");
+    give(last).expect("there is room for a thread");
     assert_eq!(close(last), Err(Error::BAD_HANDLE), "it was sent");
-    create_memory(PAGE).expect("there is room where it was");
+    let last = create_memory(PAGE).expect("there is room where it was");
     assert_eq!(create_memory(PAGE), full);
+
+    // What goes to another program makes room for what comes.
+    letter.write(b"1234", &[last]);
+    assert_eq!(ask(client, &mut letter, soon()), Ok(()));
+    assert_eq!((letter.bytes(), letter.handles().len()), (&b"4321"[..], 1));
+    let last = letter.handles()[0];
+
+    // For one, but not for two.
+    assert_eq!(create_channel(), full.map(|handle: Handle| [handle; 2]));
+    assert_eq!(receive(right, &mut letter, NOW), full.map(Some));
+    close(last).expect("it is open");
+    assert_eq!(create_channel(), full.map(|handle: Handle| [handle; 2]));
+    assert_eq!(receive(right, &mut letter, NOW), full.map(Some));
+    let last = create_event(0).expect("they have not taken it");
+    assert_eq!(create_event(0), full);
+    close_all([last, child]);
+    assert_eq!(receive(right, &mut letter, NOW), Ok(None), "it was still in the channel");
+    assert_eq!(letter.bytes(), b"both");
+    close_all([letter.handles()[0], letter.handles()[1]]);
+    let [last, _] = create_channel().expect("there is room for two");
+    assert_eq!(create_channel(), full.map(|handle: Handle| [handle; 2]));
+
+    // What is needed to answer also takes a place.
+    system::waits::wait_for(ConditionKind::MESSAGE, answerer, soon()).expect("it asks");
+    assert_eq!(receive(answerer, &mut letter, NOW), full.map(Some));
+    close(last).expect("it is open");
+    let reply = receive(answerer, &mut letter, NOW).expect("it was still in the channel");
+    assert_eq!(create_event(0), full);
+    kill(waiting).expect("it is a process");
+    system::waits::wait_for(ConditionKind::CLOSED, reply.expect("it asks"), soon()).expect("it ends");
 }
 
 /// What two threads of the same program share.

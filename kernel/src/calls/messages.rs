@@ -92,7 +92,7 @@ impl Caller<'_> {
     fn pack(&self, letter: u64, channel: Option<&Channel>) -> Result<(Message, Vec<Handle>), Error> {
         let mut header = [0; HEADER];
         self.space.read(letter, &mut header)?;
-        let mut numbers = header.chunks_exact(4).map(|bytes| u32::from_le_bytes(bytes.try_into().unwrap()));
+        let mut numbers = header.as_chunks().0.iter().map(|bytes| u32::from_le_bytes(*bytes));
         let mut next = || numbers.next().expect("they are in the header");
         let (len, count) = (next() as usize, next() as usize);
         if len > Letter::MAX_LEN || count > Letter::MAX_HANDLES {
@@ -161,8 +161,8 @@ impl Caller<'_> {
         let mut header = [0; HEADER];
         let numbers = [bytes.len() as u32, objects.len() as u32].into_iter();
         let numbers = numbers.chain(objects.into_iter().map(|(object, rights)| insert(object, rights)));
-        let places = header.chunks_exact_mut(4);
-        places.zip(numbers).for_each(|(place, number)| place.copy_from_slice(&number.to_le_bytes()));
+        let places = header.as_chunks_mut().0.iter_mut();
+        places.zip(numbers).for_each(|(place, number)| *place = number.to_le_bytes());
         let reply = reply.map_or(0, |reply| insert(reply, first_rights::REPLY));
         drop(handles);
         // It could write there before. If it cannot any more, it does not know what it has got, and

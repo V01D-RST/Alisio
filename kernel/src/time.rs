@@ -7,7 +7,7 @@ use alisio_arch::apic::{self, LocalApic};
 use alisio_arch::cpu;
 use alisio_arch::port::CpuPorts;
 use alisio_kcore::acpi::{TIMER_HZ, Timer};
-use alisio_kcore::clock::{Reading, lead, scale};
+use alisio_kcore::clock::{Reading, first_reaching, lead, scale};
 use alisio_kcore::cpu::{Cpu, Feature};
 
 use crate::console::println;
@@ -129,8 +129,7 @@ pub fn now() -> u64 {
 
 /// What the clock will say when [`now`] is that. `None` if it is too far away.
 pub fn instant(nanoseconds: u64) -> Option<u64> {
-    // Rounded up, so that it is never too early.
-    scale(nanoseconds, clock().hz, NANOSECONDS).checked_add(1).filter(|_| nanoseconds < u64::MAX)
+    first_reaching(nanoseconds, NANOSECONDS, clock().hz).filter(|_| nanoseconds < u64::MAX)
 }
 
 /// Whether that time is past, if there is one.

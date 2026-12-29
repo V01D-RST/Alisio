@@ -42,7 +42,7 @@ pub fn run(test: &str, file: &'static [u8]) {
         "waits" => waits,
         "messages" => messages,
         "load" => load_waits,
-        "loans" => |file| expect_success(load(file, LOANS, 0).run()),
+        "loans" => |file| expect_success(load(file, LOANS, cpus::working().count() as u64).run()),
         "space" => space_at_once,
         _ => panic!("unknown self-test of programs {test:?}"),
     };
@@ -523,7 +523,25 @@ fn storm(file: &'static [u8]) {
 
 fn waits(file: &'static [u8]) {
     without_leaks(3, || expect_success(load(file, WAITS, 0).run()));
+    [0, 1].into_iter().for_each(|what| wait_with_nothing(file, what));
     println!("self-test: waiting left nothing behind");
+}
+
+/// If programs kept what they were promised while they wait, a few could leave nothing for the
+/// others.
+fn wait_with_nothing(file: &'static [u8], what: u64) {
+    let program = load(file, WAIT_FOR_EVER, what);
+    let process = program.process.clone();
+    let thread = threads::spawn(Normal, move || assert!(matches!(program.run(), Ending::Killed)));
+    threads::sleep(50_000);
+    // It may take longer to start to wait.
+    let limit = cpu::timestamp() + time::ticks_in(10_000_000);
+    while memory::promised() > 0 {
+        assert!(cpu::timestamp() < limit, "somebody who waits keeps {} pages", memory::promised());
+        threads::sleep(1000);
+    }
+    process.end(Ending::Killed);
+    thread.expect("there is memory").join();
 }
 
 fn messages(file: &'static [u8]) {

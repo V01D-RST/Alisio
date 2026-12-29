@@ -4,7 +4,7 @@ use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use alisio_abi::program::*;
 use system::objects::*;
-use system::waits::{after, not_same, on, wait_all, wait_any, wake};
+use system::waits::{after, not_same, now, on, requeue, wait_all, wait_any, wake};
 
 use crate::objects::{PAGE, RW};
 
@@ -18,6 +18,16 @@ pub fn soon() -> u64 {
 
 pub fn sleep(nanoseconds: u64) {
     assert_eq!(wait_any(&[], after(nanoseconds)), Err(Error::TIMED_OUT));
+}
+
+/// Until there is a thread that waits for `word`, which is 0. It goes to the end of the line of
+/// `to`, so several can be there in a known order.
+pub fn move_to_line(word: &AtomicU32, to: &AtomicU32) {
+    let limit = soon();
+    while requeue(word, 0, to, [0, 1], 0).expect("nobody writes it") == [0, 0] {
+        assert!(now() < limit, "nobody waits");
+        sleep(MS);
+    }
 }
 
 const MOST: usize = 32;
@@ -206,7 +216,7 @@ impl Signal {
     pub fn tell_all(&self, mutex: &Mutex, me: Handle) {
         let now = self.0.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
         mutex.0.fetch_and(!1, Ordering::Relaxed);
-        let result = system::waits::requeue(&self.0, now, &mutex.0, [0, u32::MAX], me.0.into());
+        let result = requeue(&self.0, now, &mutex.0, [0, u32::MAX], me.0.into());
         result.expect("only who has the mutex changes it");
     }
 }

@@ -43,9 +43,11 @@ pub const MESSAGES: u64 = 12;
 /// Many threads wait for each other in every way. If any of them is not told about something, it
 /// waits until it gives up, and that is a mistake. The detail is the seed.
 pub const LOAD: u64 = 13;
-/// Checks who has the CPU while something important waits for something that is not. All the CPUs
-/// must be busy, and it does that by itself.
+/// Checks who has the CPU while something important waits for something that is not. The detail is
+/// how many CPUs it has to keep busy.
 pub const LOANS: u64 = 14;
+/// Waits until somebody ends it: for nothing, if the detail is 0, or for an answer.
+pub const WAIT_FOR_EVER: u64 = 15;
 
 /// From here on, what the program does when it is a child of itself.
 pub const CHILDREN: u64 = 100;
