@@ -38,6 +38,8 @@ struct Scenario {
     output: &'static [&'static str],
     /// Must appear too if the machine runs on a real CPU: QEMU cannot emulate everything.
     output_with_kvm: &'static [&'static str],
+    /// Must appear too if there is no real CPU: with one, it depends on which it is.
+    output_when_emulated: &'static [&'static str],
     /// Files that must appear on the drive, and texts in them. Everything else on it must
     /// stay the same, byte by byte if there are no new files.
     new_files: &'static [(&'static str, &'static [&'static str])],
@@ -87,6 +89,7 @@ const BOOT: Scenario = Scenario {
         "boot complete",
     ],
     output_with_kvm: &[],
+    output_when_emulated: &[],
     new_files: &[],
 };
 
@@ -574,12 +577,13 @@ const SCENARIOS: &[Scenario] = &[
         name: "programs are told what they do wrong, with the kernel hidden",
         cmdline: "test=program-calls protection=all",
         output: &[
-            "protection: hidden kernel, cleared buffers, ibrs at every entry, barrier between programs",
+            "protection: hidden kernel, cleared buffers",
             "probe: a line KERNEL PANIC: that looks  [like two",
             "probe: both halves",
             "self-test: every wrong call got its answer",
             "boot complete",
         ],
+        output_when_emulated: &["cleared buffers, ibrs at every entry, barrier between programs"],
         ..PROGRAM
     },
     Scenario {
@@ -644,8 +648,11 @@ const SCENARIOS: &[Scenario] = &[
     Scenario {
         name: "in CPUs with Meltdown, the kernel is not in the tables of programs",
         cmdline: "test=program-reach",
-        cpu: HP_CPU,
+        // With KVM, the guest is told which flaws the real CPU does not have. This one does
+        // not say, so it could have them all.
+        cpu: "max,-arch-capabilities",
         output: &[
+            " meltdown ",
             "protection: hidden kernel, cleared buffers",
             "self-test: a program with ",
             "boot complete",
@@ -782,8 +789,11 @@ fn run(scenario: &Scenario, artifacts: &Artifacts, release: &Artifacts) -> Resul
     let _ = std::fs::remove_file(&disk);
     let _ = std::fs::remove_file(&variables);
 
-    let with_kvm = if qemu::accelerator() == "kvm" { scenario.output_with_kvm } else { &[] };
-    let expected = scenario.output.iter().chain(with_kvm);
+    let with_this_cpu = match qemu::accelerator() {
+        "kvm" => scenario.output_with_kvm,
+        _ => scenario.output_when_emulated,
+    };
+    let expected = scenario.output.iter().chain(with_this_cpu);
     let missing: Vec<_> = expected.filter(|text| !output.contains(**text)).collect();
     // Several CPUs may crash at once, but only one tells it.
     let too_many_reports = !scenario.restarts && output.matches("KERNEL PANIC").count() > 1;

@@ -160,5 +160,7 @@ Tarea 13: objetos con permisos.
 - Cada sesión empieza sin QEMU: ejecutar `tools/setup-dev.sh`.
 - No hay KVM, así que QEMU emula: sin PCID, INVPCID, x2APIC, TSC-deadline, TSC_ADJUST ni núcleos P/E, e imita una CPU
   AMD. GitHub Actions sí tiene KVM.
+- Las máquinas de GitHub Actions pueden ser AMD o Intel. En las AMD, IBRS y otras protecciones de Intel no se ejecutan de verdad,
+  y QEMU declara que no hay Meltdown: para probarlo hay que quitar `arch-capabilities` a la CPU del escenario.
 - Las cifras de tiempo de la nube y de CI no sirven como rendimiento.
 - PowerShell se descarga de `packages.microsoft.com` (paquete `powershell`).
