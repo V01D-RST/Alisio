@@ -13,8 +13,9 @@ Fase actual: **1, kernel**. La fase 0 está cerrada y fusionada.
 | 7. Detección de CPU y mitigaciones | Hecha |
 | 8. Tablas ACPI, APIC y temporizador | Hecha |
 | 9. Varios núcleos | Hecha |
-| 10. Hilos y planificador | Hecha, a falta de fusionar |
-| 11 a 17 | Sin empezar, ver [la lista](fase-1-tareas.md) |
+| 10. Hilos y planificador | Hecha |
+| 11. Interfaz nativa, solo diseño | Propuesta en la [0007](adr/0007-interfaz-nativa.md), a falta de tu aprobación |
+| 12 a 17 | Sin empezar, ver [la lista](fase-1-tareas.md) |
 
 ## Funciona
 
@@ -120,8 +121,9 @@ Todo en QEMU y **sin probar en hardware real**.
 
 ## Siguiente paso
 
-1. Que el usuario revise y fusione la pull request de la tarea 10, que incluye la decisión 0006.
-2. Tarea 11: la decisión de arquitectura sobre la interfaz nativa, que **necesita su aprobación** antes de programar la 12.
+1. Que el usuario apruebe la decisión 0007, la interfaz nativa. Fusionar la pull request de la tarea 11 es aprobarla. Hasta
+   entonces no se programa la tarea 12.
+2. Tarea 12: entrada al sistema y espacios de memoria separados.
 
 ## Pendiente del usuario
 

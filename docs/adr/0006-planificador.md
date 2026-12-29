@@ -1,6 +1,6 @@
 # 0006. Una sola cola de hilos, reparto por tiempo usado y elección de núcleo
 
-Propuesta en la tarea 10. Queda aceptada al fusionar su pull request.
+Aceptada el 2026-12-29.
 
 ## Opciones
 
