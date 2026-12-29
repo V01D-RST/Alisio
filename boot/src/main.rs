@@ -20,7 +20,7 @@ use alisio_abi::boot::{
 use alisio_boot::image::{self, ImageError, Span};
 use alisio_boot::memory_map::{kind_after_boot, normalize, overlaps_ram};
 use alisio_elf::{Elf, ElfError};
-use alisio_paging::{Access, FrameSource, MapError, PageTables};
+use alisio_paging::{Access, Caching, FrameSource, MapError, PageTables};
 
 use firmware::{Firmware, MemoryMap, Pages};
 use uefi::{Handle, Status, SystemTable};
@@ -107,7 +107,7 @@ fn load(mut firmware: Firmware) -> Result<Infallible, LoadError> {
 
     let map = firmware.memory_map(raw_map).map_err(doing("read the memory map"))?;
     let known = convert(&map, raw_map, regions);
-    let data = Access { writable: true, executable: false, write_combining: false };
+    let data = Access { writable: true, executable: false, caching: Caching::Normal };
     for (start, end) in ram_ranges(known) {
         tables.map(DIRECT_MAP_BASE + start, start, end - start, data)?;
     }
@@ -115,7 +115,12 @@ fn load(mut firmware: Firmware) -> Result<Infallible, LoadError> {
         // The same memory must never be mapped both cacheable and write-combining.
         Some(s) if !overlaps_ram(known, s.addr, s.addr + s.size_in_bytes()) => {
             let size = s.size_in_bytes().next_multiple_of(PAGE_SIZE);
-            tables.map(FRAMEBUFFER_BASE, s.addr, size, Access { write_combining: true, ..data })?;
+            tables.map(
+                FRAMEBUFFER_BASE,
+                s.addr,
+                size,
+                Access { caching: Caching::WriteCombining, ..data },
+            )?;
             s
         }
         _ => {
@@ -125,7 +130,7 @@ fn load(mut firmware: Firmware) -> Result<Infallible, LoadError> {
     };
     // `enter_kernel` keeps running for a few instructions after switching tables.
     let switch_page = cpu::enter_kernel as *const () as u64 / PAGE_SIZE * PAGE_SIZE;
-    let code = Access { writable: false, executable: true, write_combining: false };
+    let code = Access { writable: false, executable: true, caching: Caching::Normal };
     tables.map(switch_page, switch_page, 2 * PAGE_SIZE, code)?;
 
     let acpi_root = firmware.acpi_root();
@@ -185,7 +190,7 @@ fn place_kernel(
             core::ptr::copy_nonoverlapping(segment.data.as_ptr(), target, segment.data.len());
         }
         let access =
-            Access { writable: segment.writable, executable: segment.executable, write_combining: false };
+            Access { writable: segment.writable, executable: segment.executable, caching: Caching::Normal };
         let mapped = segment.mem_size.next_multiple_of(PAGE_SIZE);
         tables.map(segment.vaddr, memory.address + offset, mapped, access)?;
     }

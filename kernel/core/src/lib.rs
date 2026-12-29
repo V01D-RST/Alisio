@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 pub mod acpi;
+pub mod clock;
 pub mod cmdline;
 pub mod cpu;
 pub mod exception;

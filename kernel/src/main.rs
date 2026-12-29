@@ -9,21 +9,26 @@ extern crate alloc;
 mod console;
 mod crash;
 mod heap;
+mod interrupts;
 mod lock;
 mod memory;
+mod once;
 mod processor;
 mod restart;
 #[cfg(feature = "qemu")]
 mod selftest;
 mod stack;
+mod time;
 
 use alisio_abi::boot::{BootInfo, DIRECT_MAP_BASE, MemoryRegion, PhysSlice};
 use alisio_abi::qemu::EXIT_SUCCESS;
 use alisio_arch::{cpu, machine_check, qemu};
-use alisio_kcore::cmdline;
-use alisio_kcore::memory::usable_bytes;
+use alisio_kcore::memory::{is_ram, usable_bytes};
+use alisio_kcore::{acpi, cmdline};
 
 use console::println;
+use restart::Restart;
+use time::AcpiClock;
 
 /// Time to take a photo of a crash, in case the report cannot be saved. `crash-delay=` on
 /// the command line changes it.
@@ -69,11 +74,19 @@ extern "sysv64" fn kernel_main(boot_info: *const BootInfo) -> ! {
     let cmdline = core::str::from_utf8(cmdline).expect("the command line must be UTF-8");
     println!("command line: {:?}", cmdline.trim());
     let delay = cmdline::value(cmdline, "crash-delay").and_then(|v| v.parse().ok()).unwrap_or(CRASH_DELAY_S);
-    // SAFETY: everything comes from `info`, and `usable_bytes` has checked the map.
-    let can_restart = unsafe { restart::prepare(info.acpi_root, regions, delay) };
+    let tables = |address: u64, len: usize| {
+        // SAFETY: RAM is in the direct map, and nobody writes to the firmware's tables.
+        // `usable_bytes` has checked the map.
+        is_ram(regions, address, len as u64)
+            .then(|| unsafe { core::slice::from_raw_parts((DIRECT_MAP_BASE + address) as *const u8, len) })
+    };
+    let computer = acpi::fixed_description(info.acpi_root, tables);
+    let acpi_clock = computer.and_then(|c| c.timer).and_then(AcpiClock::new);
+    let restart =
+        computer.and_then(|c| Some(Restart { reset: c.reset?, clock: acpi_clock?, delay_s: delay }));
     println!(
         "crash reports: {}",
-        match (can_restart, info.crash_log.len) {
+        match (restart.map(restart::prepare).is_some(), info.crash_log.len) {
             (true, 1..) => "saved on the USB drive",
             (false, 1..) => "only on screen, this computer cannot restart itself",
             _ => "only on screen, there is nowhere to save them",
@@ -82,8 +95,15 @@ extern "sysv64" fn kernel_main(boot_info: *const BootInfo) -> ! {
     // SAFETY: this only happens once, and `usable_bytes` has checked the map. From here on,
     // the kernel uses free memory only through this allocator.
     unsafe { memory::take_over(info, regions, &processor) };
+    let controllers = acpi::interrupt_controllers(info.acpi_root, tables)
+        .expect("the firmware must describe the interrupt controllers");
+    // SAFETY: this only happens once, exceptions have a handler and the kernel has its memory.
+    unsafe {
+        let apic = interrupts::start(&controllers, &processor);
+        time::start(&processor, acpi_clock, apic);
+    }
     #[cfg(feature = "qemu")]
-    selftest::run(cmdline, info);
+    selftest::run(cmdline, info, acpi_clock);
 
     println!("boot complete, nothing else to do yet");
     qemu::exit(EXIT_SUCCESS);

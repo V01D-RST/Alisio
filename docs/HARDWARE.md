@@ -53,6 +53,9 @@ Las pruebas de detección usan las tres CPU. Los enlaces están en `kernel/core/
 El inventario no recoge lo que cada CPU declara corregido. En las pruebas se deduce de la lista de Intel, y el valor real se
 verá en `cpu capabilities` en la primera prueba de cada equipo.
 
+Reloj: el registro del LOQ 15IAX9 muestra que la CPU declara 2688 MHz. En el del 840 G5 la frecuencia sale de medirla, y eso
+hará también el kernel si la CPU no la declara. En los dos hay TSC-deadline, x2APIC y reloj ACPI.
+
 ## Mapas de memoria públicos
 
 Las pruebas del asignador usan los de un HP EliteBook 840 G5 con la misma placa y los de un LOQ 15IAX9, publicados por otros

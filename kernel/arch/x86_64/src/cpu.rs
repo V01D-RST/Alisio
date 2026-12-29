@@ -14,6 +14,38 @@ pub fn halt_forever() -> ! {
     }
 }
 
+/// Bit of RFLAGS that lets interrupts through (Intel SDM vol. 1, 3.4.3.3).
+const INTERRUPT_FLAG: u64 = 1 << 9;
+
+/// Keeps interrupts waiting, except NMIs. Returns whether they were getting through.
+pub fn disable_interrupts() -> bool {
+    let flags: u64;
+    // SAFETY: ring 0. Not `nomem`: what follows must not move before this.
+    unsafe { asm!("pushfq", "pop {}", "cli", out(reg) flags) };
+    flags & INTERRUPT_FLAG != 0
+}
+
+/// Lets interrupts through.
+///
+/// # Safety
+/// They must have handlers, which must be able to run at this point.
+pub unsafe fn enable_interrupts() {
+    // SAFETY: ring 0, and the rest is promised by the caller. Not `nomem`: what came before
+    // must not move after this.
+    unsafe { asm!("sti", options(nostack)) };
+}
+
+/// The time-stamp counter, after everything that comes before in the program (Intel SDM
+/// vol. 2B, "RDTSC").
+pub fn timestamp() -> u64 {
+    let (low, high): (u32, u32);
+    // SAFETY: neither instruction has other effects, and every 64-bit CPU has them.
+    unsafe {
+        asm!("lfence", "rdtsc", out("eax") low, out("edx") high, options(nomem, nostack, preserves_flags));
+    }
+    u64::from(high) << 32 | u64::from(low)
+}
+
 /// Writes everything the caches hold to RAM, where it survives a restart: caches do not
 /// (Intel SDM vol. 3A, 12.1 and 14.5.5).
 pub fn write_back_caches() {

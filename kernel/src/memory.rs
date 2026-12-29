@@ -10,16 +10,17 @@ use alisio_heap::PageSource;
 use alisio_kcore::cpu::{Cpu, Feature};
 use alisio_kcore::memory::without;
 use alisio_kcore::page_allocator::{LOWEST, Layout, PageAllocator};
-use alisio_paging::{Access, FrameSource, MapError, PageTables, for_each_table};
+use alisio_paging::{Access, Caching, FrameSource, MapError, PageTables, for_each_table};
 
 use crate::console::println;
 use crate::lock::Lock;
 use crate::stack;
 
-const DATA: Access = Access { writable: true, executable: false, write_combining: false };
+const DATA: Access = Access { writable: true, executable: false, caching: Caching::Normal };
 const CONSTANTS: Access = Access { writable: false, ..DATA };
 const CODE: Access = Access { executable: true, ..CONSTANTS };
-const SCREEN: Access = Access { write_combining: true, ..DATA };
+const SCREEN: Access = Access { caching: Caching::WriteCombining, ..DATA };
+const REGISTERS: Access = Access { caching: Caching::Uncached, ..DATA };
 
 /// All the memory that is free. `None` until [`take_over`].
 pub static PAGES: Lock<Option<PageAllocator<'static>>> = Lock::new(None);
@@ -51,6 +52,19 @@ pub unsafe fn take_over(info: &BootInfo, regions: &[MemoryRegion], processor: &C
     println!("page tables: {} KiB, {} KiB from the loader freed", ours * 4, freed * 4);
     println!("free memory: {} MiB", (pages.free_pages() * PAGE_SIZE) >> 20);
     *PAGES.try_lock().expect("nothing else runs yet") = Some(pages);
+}
+
+/// Makes `size` bytes of registers of a device accessible, for good. They get the address
+/// that they would have if they were RAM, so nothing else can have it.
+pub fn map_device(address: u64, size: u64) -> Result<*mut u32, MapError> {
+    let start = address / PAGE_SIZE * PAGE_SIZE;
+    let len = (address + size - start).next_multiple_of(PAGE_SIZE);
+    let mut pages = PAGES.try_lock().ok_or(MapError::OutOfMemory)?;
+    let frames = Frames(pages.as_mut().ok_or(MapError::OutOfMemory)?);
+    // SAFETY: these are the kernel's tables, and only whoever holds the lock changes them.
+    let mut tables = unsafe { PageTables::open(cpu::page_tables(), frames, false) };
+    tables.map(DIRECT_MAP_BASE + start, start, len, REGISTERS)?;
+    Ok(direct_map(address).cast())
 }
 
 /// Where the kernel sees a physical address, if it is RAM.
