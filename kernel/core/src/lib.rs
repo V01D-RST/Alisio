@@ -1,6 +1,6 @@
 //! Hardware-independent kernel logic, unit-tested on the development machine.
 #![no_std]
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 
 extern crate alloc;
 
@@ -19,3 +19,4 @@ mod random;
 pub mod regions;
 pub mod scheduler;
 pub mod terminal;
+pub mod waits;

@@ -99,6 +99,11 @@ impl Machine {
         self.with(|scheduler, now, call| scheduler.wake(id, now, call));
     }
 
+    fn set_importance(&mut self, number: usize, importance: Importance) {
+        let id = self.threads[number].id;
+        self.with(|scheduler, now, call| scheduler.set_importance(id, importance, now, call));
+    }
+
     /// Runs something that may interrupt CPUs, which takes a while.
     fn with<R>(&mut self, f: impl FnOnce(&mut Scheduler<usize>, u64, &mut dyn FnMut(usize)) -> R) -> R {
         let (calls, random, now) = (&mut self.calls, &mut self.random, self.now);
@@ -288,10 +293,15 @@ fn nobody_is_forgotten_whatever_the_threads_do() {
             let work = machine.random.below(20 * MS);
             let importance = if work.is_multiple_of(4) { Background } else { Normal };
             machine.add(importance, Habit::Job(1 + work));
+            let any = machine.random.below(machine.threads.len() as u64) as usize;
+            if any >= hogs.len() {
+                machine.set_importance(any, if work.is_multiple_of(3) { Background } else { Normal });
+            }
             let pause = machine.random.below(40 * MS);
             machine.run_for(pause);
         }
-        machine.run_for(1_000 * MS);
+        // Those in the background only get a small share of what is left.
+        machine.run_for(if places.len() < 3 { 3_000 * MS } else { 1_000 * MS });
         let unfinished = machine.threads.iter().filter(|t| t.alive && matches!(t.habit, Habit::Job(_)));
         assert_eq!(unfinished.count(), 0);
         for (number, thread) in machine.threads.iter().enumerate() {
@@ -425,6 +435,49 @@ fn background_threads_only_get_a_small_share_when_cpus_are_scarce() {
         let ratio = got[0] / (quiet - before);
         assert!((13..=19).contains(&ratio), "1/{ratio}");
     }
+}
+
+/// Somebody important waits for what it does, so it must be as if that one did it.
+#[test]
+fn a_thread_can_become_important_at_any_moment() {
+    let mut machine = Machine::new(&equal(2));
+    let hogs = [0; 4].map(|_| machine.add(Normal, Habit::Hog));
+    let quiet = machine.add(Background, Habit::Hog);
+    machine.run_for(1000 * MS);
+    for round in 0..20 {
+        // Sometimes it is waiting and sometimes it is running.
+        machine.run_for(37 * MS);
+        machine.threads[quiet].longest_wait = 0;
+        machine.threads[quiet].ready_since = machine.threads[quiet].ready_since.map(|_| machine.now);
+        let before = machine.got(&[quiet])[0];
+        machine.set_importance(quiet, Normal);
+        machine.run_for(100 * MS);
+        let (got, wait) = (machine.got(&[quiet])[0] - before, machine.threads[quiet].longest_wait);
+        assert!((35 * MS..=45 * MS).contains(&got), "round {round}: {} ms", got / MS);
+        assert!(wait <= 10 * MS, "round {round}: it waited {} ms", wait / MS);
+
+        let before = machine.got(&[quiet])[0];
+        machine.set_importance(quiet, Background);
+        machine.run_for(400 * MS);
+        let got = machine.got(&[quiet])[0] - before;
+        assert!((5 * MS..=30 * MS).contains(&got), "round {round}: {} ms", got / MS);
+    }
+    let got = machine.got(&hogs);
+    assert!(spread(&got) <= 10 * MS, "{got:?}");
+}
+
+#[test]
+fn a_thread_that_becomes_important_goes_to_a_better_core() {
+    let mut machine = Machine::new(&lenovo());
+    let quiet = machine.add(Background, Habit::Hog);
+    machine.run_for(20 * MS);
+    assert_eq!(machine.whereabouts(quiet), 'E');
+    machine.set_importance(quiet, Normal);
+    machine.run_for(MS);
+    assert_eq!(machine.whereabouts(quiet), 'P');
+    machine.set_importance(quiet, Background);
+    machine.run_for(MS);
+    assert_eq!(machine.whereabouts(quiet), 'E');
 }
 
 /// A new thread must not pay for the time when the others had enough, nor charge for it.

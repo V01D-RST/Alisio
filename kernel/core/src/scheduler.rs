@@ -25,10 +25,17 @@ pub struct Place {
 }
 
 /// It is never reused, so a thread cannot be mistaken for another one that came later.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct ThreadId {
     slot: u32,
     generation: u32,
+}
+
+#[cfg(test)]
+impl ThreadId {
+    pub fn for_tests(slot: u32) -> Self {
+        Self { slot, generation: 0 }
+    }
 }
 
 /// A thread runs this long before another one that deserves it more takes its place.
@@ -248,6 +255,39 @@ impl<T> Scheduler<T> {
         true
     }
 
+    /// Changes what a thread is worth. Whoever makes it important needs it now, so it does not
+    /// answer any more for what it used before.
+    pub fn set_importance(
+        &mut self,
+        id: ThreadId,
+        importance: Importance,
+        now: u64,
+        call: &mut dyn FnMut(usize),
+    ) {
+        let Some(thread) = self.find(id) else { return };
+        let Thread { state, cpu, importance: before, .. } = self.threads[thread];
+        if importance == before {
+            return;
+        }
+        match state {
+            State::Running => self.pay(cpu, now),
+            State::Ready => self.leave_ready(thread, now),
+            State::Blocked | State::Sleeping { .. } => (),
+        }
+        let level = self.level;
+        let changed = &mut self.threads[thread];
+        changed.importance = importance;
+        if importance == Importance::Normal {
+            changed.used = changed.used.min(level);
+        }
+        if state == State::Ready {
+            self.make_ready(thread, now, call);
+        } else if state == State::Running && self.better_cpu_for(thread, cpu).is_some() {
+            self.cpus[cpu].as_mut().expect("it is running it").called = true;
+            call(cpu);
+        }
+    }
+
     /// Forgets the thread that `cpu` is running.
     pub fn exit(&mut self, cpu: usize, now: u64) -> T {
         let slot = self.running_in(cpu).expect("only a thread can end");
@@ -355,14 +395,18 @@ impl<T> Scheduler<T> {
         self.ready.add(&mut self.threads, thread, used);
     }
 
+    fn leave_ready(&mut self, thread: usize, now: u64) {
+        self.ready.remove(&mut self.threads, thread);
+        if self.ready.first().is_none() {
+            self.contended = self.contended(now);
+            self.since = None;
+        }
+    }
+
     /// Gives `cpu` the thread that has used the least, or nothing.
     fn start_next(&mut self, cpu: usize, now: u64) {
         if let Some(thread) = self.ready.first() {
-            self.ready.remove(&mut self.threads, thread);
-            if self.ready.first().is_none() {
-                self.contended = self.contended(now);
-                self.since = None;
-            }
+            self.leave_ready(thread, now);
             self.level = self.level.max(self.threads[thread].used);
             return self.start(cpu, thread, now);
         }
