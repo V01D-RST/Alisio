@@ -19,7 +19,8 @@ Fase actual: **1, kernel**. La fase 0 está cerrada y fusionada.
 | 13. Objetos con permisos | Hecha |
 | 14. Canales, esperas y futex | Hecha |
 | 15. Dos procesos que se comunican | Hecha |
-| 16 y 17 | Sin empezar, ver [la lista](fase-1-tareas.md) |
+| 16. Pruebas de rendimiento | Hecha |
+| 17. Primera prueba en el Lenovo | Sin empezar, ver [la lista](fase-1-tareas.md) |
 
 ## Funciona
 
@@ -80,7 +81,7 @@ Todo en QEMU y **sin probar en hardware real**.
   Después le pide que falle: `init` recibe un error en vez de esperar para siempre, sabe por qué terminó y pone uno nuevo en su
   lugar. Probado también con cientos de programas que fallan de 13 formas mientras cuatro hilos les preguntan: cada pregunta acaba
   con su respuesta o con un error, y toda la memoria vuelve.
-- **Llamadas al sistema:** con `SYSCALL`, como dice la decisión 0007. Hay 26. Un número desconocido, una dirección que no es del
+- **Llamadas al sistema:** con `SYSCALL`, como dice la decisión 0007. Hay 28. Un número desconocido, una dirección que no es del
   programa o un argumento erróneo devuelven un error.
 - **Objetos con permisos:** proceso, hilo, memoria, espacio de memoria, evento, canal y respuesta. Un programa solo puede usar los
   que le han dado, y cada identificador dice para qué. Los permisos se quitan, nunca se añaden. Usar uno ajeno, cerrado, sin permiso o de otro tipo da el
@@ -99,6 +100,16 @@ Todo en QEMU y **sin probar en hardware real**.
 - **Quien espera presta su importancia:** un trabajo de segundo plano pasa por delante mientras alguien importante lo espera, por un
   mensaje o por un mutex, aunque haya otros en medio. Medido en QEMU con las CPU llenas: avanza al menos 4 veces más que otro igual
   al que nadie espera, y vuelve a lo normal al responder.
+- **Medidas de rendimiento:** en cada arranque se mide cuánto tardan el arranque, una llamada, un cambio de hilo y un mensaje, y
+  cuánto esperan las CPU por los candados del kernel. `cargo xtask measure` las guarda en [`rendimiento/`](rendimiento/README.md),
+  un archivo por equipo, y las compara con las anteriores.
+- **Programas de otros sistemas (prototipo del modo restringido):** un programa nuestro, el traductor, puede ejecutar otro en su
+  mismo hilo. El otro no ve la memoria del traductor ni puede llamar al kernel: cada llamada, fallo o interrupción vuelve al
+  traductor, que puede leer y cambiar su memoria y sus registros. Aún no hay ningún traductor de verdad: los programas de las
+  pruebas son unas pocas instrucciones ([decisión 0008](adr/0008-modo-restringido-y-copia.md)).
+- **Copiar un espacio de memoria (prototipo):** es lo que `fork` de Linux necesita. La copia comparte las páginas con el original hasta
+  que alguno escribe en ellas, y entonces se copia solo esa. Cada zona dice si se copia, se comparte, se omite o empieza a cero. Probado
+  con copias de copias, sin memoria, y mientras cuatro hilos escriben sin parar: no se pierde nada de lo escrito.
 - **Terminar un programa:** se puede en cualquier momento, aunque tenga varios hilos en medio de llamadas o esperando. Devuelve
   toda su memoria, y quien tenga su proceso puede saber cómo acabó.
 - **Memoria reservada para el kernel:** los programas no pueden quedarse con los últimos 4 MiB. Probado con cinco que piden a la
@@ -140,7 +151,7 @@ Todo en QEMU y **sin probar en hardware real**.
   - En CPU con Meltdown, durante unas pocas instrucciones un programa podría ver el registro RAX de otro que entra al kernel en
     otra CPU, y dónde estaba.
 - **Coste de las protecciones, sin medir:** en el HP cada llamada cambia de tablas dos veces y vacía la caché de direcciones.
-  Usar PCID lo evitaría en parte. Se medirá con la tarea 16 cuando el HP esté disponible, y solo entonces se decidirá.
+  Usar PCID lo evitaría en parte. `cargo xtask measure` ya lo mide: se decidirá cuando el HP esté disponible.
 - Los programas se compilan sin SSE por ahora, aunque pueden usarlo. No se les ofrece AVX-512 ni otros registros más nuevos.
   Cada uno tiene siempre las mismas direcciones.
 - Si `init` termina o falla, el kernel lo explica y no hace nada más: aún no hay quien ponga otro en su lugar.
@@ -149,11 +160,15 @@ Todo en QEMU y **sin probar en hardware real**.
   - La memoria se reserva entera al crearla, no al usarla, y cada objeto tiene como mucho 1 GiB.
   - Un programa puede dejar sin memoria a los demás, y los hijos siguen vivos si su padre termina. Los límites y el cierre en
     grupo llegan con `Group`, en la fase 2.
-  - Un hilo que solo calcula tarda hasta 3 ms en enterarse de que su programa ha terminado.
+  - Un hilo que solo calcula tarda hasta 3 ms en enterarse de que su programa ha terminado, o de que alguien lo interrumpe.
+  - Quitar solo una parte de una zona de memoria no libera sus páginas hasta que se quita el resto.
+- **Prototipos de la tarea 16:** la [decisión 0008](adr/0008-modo-restringido-y-copia.md) dice qué les falta y cuándo se hará. Lo
+  principal: si falta memoria para copiar una página, el programa ve un fallo de escritura normal, y un traductor no debe tener datos que su
+  programa no pueda saber, porque la CPU podría filtrarlos (Spectre).
   - Las tablas de páginas de un espacio no se liberan hasta que se libera el espacio.
 - **Esperas y mensajes:**
-  - Todas las esperas pasan por un solo candado, y despertar a miles de hilos a la vez se hace con las interrupciones cortadas. Se
-    medirá en la tarea 16.
+  - Todas las esperas pasan por un solo candado, y despertar a miles de hilos a la vez se hace con las interrupciones cortadas. Las
+    medidas ya dicen cuánto se espera por él; se decidirá con las de los portátiles.
   - Dos canales metidos cada uno en un mensaje del otro no se liberan nunca, ni al terminar el programa. Se resolverá con `Group`.
   - Mientras nadie recibe un mensaje, no se sabe quién hará el trabajo, así que quien pregunta aún no presta su importancia.
   - Un programa sin sitio en su tabla para los objetos de una respuesta los pierde: su pregunta acaba con el error de falta de
@@ -190,11 +205,12 @@ Todo en QEMU y **sin probar en hardware real**.
 - Si el equipo se reinicia sin que el kernel detecte el fallo, no hay informe.
 - No hay bloques contiguos de más de 2 MiB, así que una lista del kernel no puede pasar de ese tamaño.
 - **Sustitutos temporales (`STUB`):** la llamada `LOG`, con la que cualquier programa escribe en el registro del kernel. Desaparece
-  en la fase 2, cuando un programa se encargue de la consola.
+  en la fase 2, cuando un programa se encargue de la consola. El programa `measure` se ejecuta en cada arranque, y lo retrasa menos de
+  un segundo: será un comando cuando haya una terminal.
 
 ## Siguiente paso
 
-Tarea 16: pruebas de rendimiento.
+Tarea 17: primera prueba en el Lenovo, con una versión preliminar. La hace el usuario.
 
 ## Pendiente del usuario
 

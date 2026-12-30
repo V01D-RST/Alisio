@@ -28,6 +28,7 @@ tools/setup-dev.sh      # una vez por sesión en la nube: QEMU, OVMF y utilidade
 cargo xtask check       # formato, avisos, pruebas unitarias y escenarios de QEMU; lo mismo que CI
 cargo xtask test        # igual, sin formato ni avisos
 cargo xtask boot        # solo los escenarios de QEMU; `boot crash` elige los que tengan ese texto en el nombre
+cargo xtask measure     # mide el rendimiento y guarda una fila en docs/rendimiento
 cargo xtask run         # arranca una vez y muestra el puerto serie; `run test=null` provoca un fallo
 cargo fmt --all
 pwsh -NoProfile -File tools/hwinfo/tests/Test-HardwareInventory.ps1
@@ -40,13 +41,20 @@ pwsh -NoProfile -File tools/hwinfo/tests/Test-HardwareInventory.ps1
   `boot/src/crash_report.rs`, el único código que escribe en un disco.
 - `boot/`: lógica probada en `lib.rs`; lo que toca el firmware, en `main.rs`, `firmware.rs` y `uefi.rs`.
 - `abi/src/program.rs`: contrato entre kernel y programas. `user/`: la biblioteca del sistema, `init` (el primer programa),
-  `adder` (el que `init` arranca y hace fallar) y `probe` (el de las pruebas, con un módulo por tema). Los permisos de cualquier ejecutable los comprueba `libs/elf/src/image.rs`.
+  `adder` (el que `init` arranca y hace fallar), `measure` (las medidas) y `probe` (el de las pruebas,
+  con un módulo por tema). Los permisos de cualquier ejecutable los comprueba `libs/elf/src/image.rs`.
 - `abi/src/archive.rs`: `PROGRAMS.BIN`, con los programas que arranca `init`. Los arranca `user/src/programs.rs`: el kernel solo
   carga el primero. Un programa nuevo se añade en `user/Cargo.toml` y en `xtask/src/build.rs`.
 - `kernel/arch/x86_64/src/gateway.rs`: entrada y salida de los programas. Lo que haya en `Gateway`, en la sección `.entry` y en la
   IDT lo puede leer un programa en CPU con Meltdown: nada secreto ni de otro programa.
 - `kernel/src/program.rs` carga el primer programa y `process.rs` los ejecuta todos. `calls.rs` y `calls/` atienden sus llamadas. Los
   identificadores están en `kernel/core/src/handles.rs`. Soltar un objeto puede liberar mucho: nunca con un `Lock` retenido.
+- Nuestros programas ocupan los últimos 512 GiB de sus direcciones (`UPPER_PART`); lo de abajo es para los de otros sistemas. Por
+  eso se compilan desde `user/`, con su propio `.cargo/config.toml`. Lo explica el ADR 0008, y también la copia de espacios.
+- `kernel/src/view.rs`: qué ve un hilo, que puede ser también la memoria del programa de otro sistema que ejecuta con
+  `kernel/src/calls/guests.rs`. Las llamadas usan `View`, nunca el espacio del proceso.
+- `kernel/core/src/page_users.rs`: cuántos tienen cada página. En una zona `COPIED`, antes de escribir hay que pasar por
+  `Space::allow_write`, que explica en qué orden se hace todo.
 - `kernel/src/space.rs` es la memoria de los programas, y `kernel/core/src/regions.rs`, qué hay en cada dirección. Una dirección que
   viene de un programa nunca se usa directamente: `Space::read`. Al quitar memoria, avisar a las demás CPU antes de liberarla.
 - Lo que se reserva por cuenta de un programa va con un `memory::Room`, para que al kernel siempre le quede memoria. Se suelta
@@ -70,6 +78,7 @@ pwsh -NoProfile -File tools/hwinfo/tests/Test-HardwareInventory.ps1
 - `kernel/core/`: lógica sin hardware, con pruebas. `kernel/arch/x86_64/`: instrucciones y puertos.
 - `kernel/core/src/font.txt`: la fuente del kernel, dibujada a mano. `xtask` la usa para leer las capturas de pantalla, que
   quedan en `target/alisio/*.ppm`.
+- `user/src/bin/measure` y `xtask/src/measure.rs`: las medidas. Una nueva se explica en `docs/rendimiento/README.md`.
 - `xtask/src/scenarios.rs`: qué debe pasar en cada arranque. Un fallo corregido añade aquí su escenario. Lo que QEMU no
   sabe emular se exige con `output_with_kvm`, que solo se comprueba en CI.
 - El código solo para pruebas va tras la opción `qemu` del kernel y no llega a la imagen publicada.

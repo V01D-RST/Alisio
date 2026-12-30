@@ -1,7 +1,7 @@
 # Fase 1: tareas propuestas
 
 Estado: **aprobada el 2026-12-28**. Cada fila es una issue del milestone
-["Fase 1"](https://github.com/V01D-RST/SIOS/milestone/1); la tarea 1 es la issue #2, la 2 es la #3, y así sucesivamente.
+["Fase 1"](https://github.com/V01D-RST/Alisio/milestone/1); la tarea 1 es la issue #2, la 2 es la #3, y así sucesivamente.
 
 **Criterio de salida de la fase:** dos procesos de usuario se comunican y, si uno falla, no arrastra al kernel. El
 Lenovo arranca desde USB y muestra texto en pantalla, sin acceder a los discos internos. (Era el HP hasta el 2026-12-29.)

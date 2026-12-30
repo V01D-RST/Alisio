@@ -14,6 +14,7 @@ En Debian o Ubuntu, con [rustup](https://rustup.rs) instalado:
 tools/setup-dev.sh    # una vez: QEMU, firmware UEFI y utilidades
 cargo xtask test      # compila, arranca y comprueba todo
 cargo xtask run       # arranca una vez y muestra la salida
+cargo xtask measure   # mide el rendimiento y lo guarda en docs/rendimiento
 ```
 
 ## Estructura
@@ -27,7 +28,7 @@ cargo xtask run       # arranca una vez y muestra la salida
 | `user/` | Los programas y la biblioteca que usan para hablar con el kernel |
 | `xtask/` | Compilación, imagen de disco y pruebas en QEMU |
 | `tools/hwinfo/` | Inventario de hardware de los portátiles |
-| `docs/` | [Especificación](docs/SPEC.md), [estado](docs/STATE.md), [hardware](docs/HARDWARE.md), [decisiones](docs/adr/README.md) |
+| `docs/` | [Especificación](docs/SPEC.md), [estado](docs/STATE.md), [hardware](docs/HARDWARE.md), [decisiones](docs/adr/README.md), [rendimiento](docs/rendimiento/README.md) |
 
 Las demás carpetas previstas (`drivers/`, `services/`, `personalities/`, `desktop/`, `ports/`, `bench/`) se crearán cuando
 entre su primer código.
