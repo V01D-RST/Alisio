@@ -248,7 +248,10 @@ impl<'a, W: World> Held<'a, W> {
     pub fn alarm(&self) -> Option<u64> {
         let Cpu { running, turn_ends, look_around_at, aside_until, sleeping, .. } = &*self.cpu;
         let own = if running.is_some() { [Some(*turn_ends), None] } else { [*look_around_at, *aside_until] };
-        own.into_iter().flatten().chain(sleeping.first().map(|(until, _)| until)).min()
+        // Without a list to go through, because each change of thread needs this.
+        let time = |time: Option<u64>| time.unwrap_or(u64::MAX);
+        let first = time(own[0]).min(time(own[1])).min(time(sleeping.first().map(|(until, _)| until)));
+        (first != u64::MAX).then_some(first)
     }
 
     /// What the kernel keeps about this CPU, `None` if it has not joined.
@@ -894,12 +897,16 @@ impl<W: World> Scheduler<W> {
     /// Of those that wait in `cpu`, the one that deserves it the most. If there is a `limit`, only among
     /// those that deserve it at least that much more than it.
     fn first_ready(&self, cpu: &Cpu<W>, limit: Option<Claim>, margin: u64) -> Option<(Claim, u32)> {
-        let claims = cpu.ready.firsts().map(|slot| {
-            let thread = self.threads.slot(slot).thread.get(&cpu.key);
-            (self.shares.complete(thread.claim(0)), slot)
-        });
-        let claims = claims.filter(|(claim, _)| limit.is_none_or(|limit| claim.is_before(&limit, margin)));
-        claims.min_by_key(|(claim, _)| claim.rank())
+        let mut first: Option<(Claim, u32)> = None;
+        for slot in cpu.ready.firsts() {
+            let claim = self.shares.complete(self.threads.slot(slot).thread.get(&cpu.key).claim(0));
+            if limit.is_none_or(|limit| claim.is_before(&limit, margin))
+                && first.is_none_or(|(first, _)| claim.rank() < first.rank())
+            {
+                first = Some((claim, slot));
+            }
+        }
+        first
     }
 
     /// Tells the others which one that is.
