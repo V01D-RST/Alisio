@@ -59,6 +59,8 @@ pub enum Ending {
     Killed,
     /// It wrote in a page that it shared with a copy, and there was none for it.
     OutOfMemory,
+    /// One of its devices tried something that it cannot do.
+    BadDevice,
 }
 
 impl Ending {
@@ -68,6 +70,7 @@ impl Ending {
             Self::Fault { cause, .. } => Status::failed(cause.vector as u8),
             Self::Killed => Status::KILLED,
             Self::OutOfMemory => Status::OUT_OF_MEMORY,
+            Self::BadDevice => Status::DEVICE_FAILED,
         }
     }
 }
@@ -82,6 +85,7 @@ impl fmt::Display for Ending {
             }
             Self::Killed => write!(f, "was ended by another program"),
             Self::OutOfMemory => write!(f, "ended because there was no memory for what it wrote"),
+            Self::BadDevice => write!(f, "ended because its device tried something that it cannot do"),
         }
     }
 }
@@ -235,7 +239,7 @@ impl Process {
             next = position;
         }
         // Whoever started the first one tells how it ended.
-        let is_strange = matches!(ending, Ending::Fault { .. } | Ending::OutOfMemory);
+        let is_strange = matches!(ending, Ending::Fault { .. } | Ending::OutOfMemory | Ending::BadDevice);
         if is_strange && self.name.number != 0 {
             println!("{} {ending}", self.name);
         }
@@ -328,7 +332,7 @@ impl Process {
     }
 
     /// Runs the program in this thread until it does not have to go on. `thread` is this one.
-    fn run(&self, space: Arc<Space>, mut registers: Registers, thread: &Thread) {
+    fn run(self: &Arc<Self>, space: Arc<Space>, mut registers: Registers, thread: &Thread) {
         let id = threads::current();
         self.state.lock().running.push(id);
         waits::with(|waits| waits.start(&thread.waiter, id));

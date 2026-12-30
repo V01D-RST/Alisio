@@ -30,6 +30,8 @@ struct Scenario {
     memory_mib: u32,
     display: Display,
     drive: Drive,
+    /// What checks the devices, in QEMU's words.
+    iommu: Option<&'static str>,
     /// More devices, in QEMU's words.
     devices: &'static [&'static str],
     /// Let the kernel restart the machine, instead of ending it with a verdict.
@@ -89,6 +91,7 @@ const BOOT: Scenario = Scenario {
     memory_mib: 512,
     display: Display::Default,
     drive: Drive::Usb,
+    iommu: Some("intel-iommu"),
     devices: &[],
     restarts: false,
     codes: false,
@@ -143,8 +146,10 @@ const FOR_DRIVERS: &[&str] = &[
     "igb,bus=bridge,romfile=",
 ];
 
+const NO_IOMMU: &str = "IOMMU: none, so a mistake in a driver can damage any memory (";
+const IOMMU: &str = "IOMMU: each device only sees what it is lent, and only sends its own interrupts";
+
 const DRIVERS_REPLACED: &[&str] = &[
-    "drivers: there is no IOMMU, so a mistake in one of them can damage any memory",
     "probe: edu drives 1234:11e8",
     "probe: edu-2 drives 1234:11e8",
     "probe: broken drives 8086:10c9",
@@ -159,16 +164,42 @@ const DRIVERS_REPLACED: &[&str] = &[
     "self-test: drivers left nothing behind",
 ];
 
+/// The same, and one of those times it was because of its device.
+const WRONG_DRIVERS_REPLACED: &[&str] = &[
+    IOMMU,
+    "IOMMU: 00:03.0 1234:11e8 00ff00 tried to write at 0x4000",
+    "probe: edu ended because its device tried something that it cannot do, so it starts again",
+    "probe: edu failed with exception 14, so it starts again",
+    "probe: edu ended with code 0, so it starts again",
+    "client: self-test: another driver used the same device each time that one failed",
+    "probe: broken failed with exception 14, and it will not start again",
+    "witness: self-test: who does not use a driver noticed nothing, and waited ",
+    "probe: self-test: nothing was left of the drivers",
+    "self-test: drivers left nothing behind",
+];
+
+/// What the devices tried, in order.
+const MISTAKES: &[&str] = &[
+    IOMMU,
+    "tried to write at 0x4000000, and it cannot",
+    "tried to read at 0x4000000, and it cannot",
+    "IOMMU: 01:00.0 8086:10c9 020000 tried to send the interrupt 200, and it cannot (reason 0x22)",
+    "IOMMU: 01:00.0 8086:10c9 020000 tried to send the interrupt 48, and it cannot (reason 0x26)",
+    "self-test: no device did anything that it could not do",
+    "self-test: drivers left nothing behind",
+];
+
 const DRIVERS: Scenario = Scenario {
     devices: FOR_DRIVERS,
     output: &[
+        IOMMU,
         "devices: 9, and 1 bridges",
         " 1234:11e8 00ff00",
         "  01:00.0 8086:10c9 020000",
         "self-test: found 9 devices",
         "self-test: no device wrote anything after its driver ended",
         "self-test: each of 10 interrupts was for whoever waited for it",
-        "failed: read of unmapped memory at 0x510000000",
+        "self-test: a driver can look at the table of its interrupts: true",
         "self-test: every driver had its device, and nothing else",
         "self-test: drivers left nothing behind, after ",
     ],
@@ -1144,6 +1175,16 @@ const SCENARIOS: &[Scenario] = &[
     Scenario {
         name: "drivers have what is of their device and nothing else, with the kernel in sight",
         cmdline: "test=program-devices protection=none",
+        iommu: None,
+        output: &[
+            NO_IOMMU,
+            "self-test: no device wrote anything after its driver ended",
+            "self-test: each of 10 interrupts was for whoever waited for it",
+            "failed: read of unmapped memory at 0x510000000",
+            "self-test: a driver can look at the table of its interrupts: false",
+            "self-test: every driver had its device, and nothing else",
+            "self-test: drivers left nothing behind, after ",
+        ],
         ..DRIVERS
     },
     Scenario {
@@ -1154,26 +1195,105 @@ const SCENARIOS: &[Scenario] = &[
     },
     Scenario {
         name: "a driver that fails is replaced and the others do not notice, with the kernel hidden",
-        cmdline: "test=program-device-services protection=all",
-        output: DRIVERS_REPLACED,
+        cmdline: "test=program-device-services-with-mistakes protection=all",
+        output: WRONG_DRIVERS_REPLACED,
         ..DRIVERS
     },
     Scenario {
         name: "a driver that fails is replaced and the others do not notice, with the kernel in sight",
         cmdline: "test=program-device-services protection=none",
+        iommu: None,
         output: DRIVERS_REPLACED,
         ..DRIVERS
     },
     Scenario {
         name: "a driver that fails is replaced and the others do not notice, with one CPU",
-        cmdline: "test=program-device-services",
+        cmdline: "test=program-device-services-with-mistakes",
         cpus: "1",
-        output: DRIVERS_REPLACED,
+        output: WRONG_DRIVERS_REPLACED,
         ..DRIVERS
     },
     Scenario {
-        name: "a device that does not stop when its driver fails stops the computer",
+        name: "a device that uses the memory of others is stopped, and its driver ends",
+        cmdline: "test=program-device-mistakes",
+        output: MISTAKES,
+        ..DRIVERS
+    },
+    Scenario {
+        name: "a device that uses the memory of others is stopped, with one CPU and an IOMMU that remembers",
+        cmdline: "test=program-device-mistakes",
+        cpus: "1",
+        iommu: Some("intel-iommu,caching-mode=on"),
+        output: MISTAKES,
+        ..DRIVERS
+    },
+    Scenario {
+        name: "a device that uses the memory of others is stopped, with more addresses",
+        cmdline: "test=program-device-mistakes",
+        iommu: Some("intel-iommu,aw-bits=48"),
+        output: MISTAKES,
+        ..DRIVERS
+    },
+    Scenario {
+        name: "drivers have what is of their device, with an IOMMU that does not check interrupts",
+        cmdline: "test=program-devices",
+        iommu: Some("intel-iommu,intremap=off"),
+        output: &[
+            "IOMMU: each device only sees what it is lent, and can send any interrupt",
+            "interrupts: xapic",
+            "self-test: a driver can look at the table of its interrupts: false",
+            "self-test: every driver had its device, and nothing else",
+            "self-test: drivers left nothing behind, after ",
+        ],
+        ..DRIVERS
+    },
+    Scenario {
+        name: "an IOMMU that lacks something is not used",
+        cmdline: "test=program-devices",
+        iommu: Some("intel-iommu,pt=off"),
+        output: &[
+            NO_IOMMU,
+            "self-test: every driver had its device, and nothing else",
+            "self-test: drivers left nothing behind, after ",
+        ],
+        ..DRIVERS
+    },
+    Scenario {
+        name: "the IOMMU is not used if the user does not want it",
+        cmdline: "test=program-devices iommu=off",
+        output: &[
+            "IOMMU: none, so a mistake in a driver can damage any memory (iommu=off)",
+            "self-test: every driver had its device, and nothing else",
+            "self-test: drivers left nothing behind, after ",
+        ],
+        ..DRIVERS
+    },
+    Scenario {
+        name: "a device reaches the memory that the firmware says that it needs, unless it is of the kernel",
+        cmdline: "test=program-device-with-needs",
+        output: &[
+            IOMMU,
+            "IOMMU: 00:03.0 does not get 2000000..2100000, which the firmware says that it needs",
+            "self-test: the device reached what it always needs",
+            "self-test: drivers left nothing behind",
+        ],
+        ..DRIVERS
+    },
+    Scenario {
+        name: "a device that does not stop when its driver fails is contained",
+        cmdline: "test=program-device-that-is-contained",
+        output: &[
+            IOMMU,
+            " 1234:11e8 00ff00 does not stop, but it cannot use any memory: nobody can drive it any more",
+            "self-test: the device that did not stop wrote nothing else",
+            "boot complete",
+        ],
+        ..DRIVERS
+    },
+    Scenario {
+        name: "a device that does not stop when its driver fails stops the computer if nothing contains it",
         cmdline: "test=program-device-that-does-not-stop",
+        iommu: None,
         end: End::Failure,
         output: &[
             "failed: null pointer: write to unmapped memory",
@@ -1345,6 +1465,7 @@ fn run(scenario: &Scenario, artifacts: &Artifacts, release: &Artifacts) -> Resul
         memory_mib: scenario.memory_mib,
         display: scenario.display,
         drive: scenario.drive,
+        iommu: scenario.iommu,
         devices: scenario.devices,
         other_disk: decoy.as_deref(),
         restarts: scenario.restarts,
@@ -1492,6 +1613,7 @@ pub fn run_interactive(cmdline: &str) -> Result<(), String> {
         memory_mib: 2048,
         display: Display::Default,
         drive: Drive::Usb,
+        iommu: BOOT.iommu,
         devices: if cmdline.contains("test=program-device") { FOR_DRIVERS } else { &[] },
         other_disk: None,
         restarts: false,
@@ -1536,6 +1658,7 @@ pub fn boot_release(times: usize) -> Result<Vec<String>, String> {
         memory_mib: BOOT.memory_mib,
         display: BOOT.display,
         drive: BOOT.drive,
+        iommu: BOOT.iommu,
         devices: BOOT.devices,
         other_disk: None,
         restarts: false,

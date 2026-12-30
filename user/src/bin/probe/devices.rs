@@ -42,8 +42,14 @@ const LOOKS_AT_THE_TABLE: u64 = 6;
 const LEAVES_ANOTHER: u64 = 7;
 /// From here on, it ends while the device is writing in the memory of its parent, in one of [`WAYS`].
 const FAILS_COPYING: u64 = 8;
+/// It lets the device use the memory of its parent, and copies there when its parent says so.
+const SHARES: u64 = FAILS_COPYING + WAYS.len() as u64;
+/// It reads what the test of the kernel says that its device always needs.
+const READS_WHAT_IT_NEEDS: u64 = SHARES + 1;
+/// From here on, the device tries something that it cannot do, one of the [`MISTAKES`].
+const MISTAKEN: u64 = READS_WHAT_IT_NEEDS + 1;
 /// From here on, many threads do anything with it at once, without end. Each number is another way.
-const AT_ONCE: u64 = FAILS_COPYING + WAYS.len() as u64;
+const AT_ONCE: u64 = MISTAKEN + MISTAKES.len() as u64;
 
 /// How a driver ends.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -63,6 +69,37 @@ impl Way {
         WAYS.iter().position(|way| *way == self).expect("it is one of them") as u64
     }
 }
+
+/// What only an IOMMU can prevent.
+#[derive(Clone, Copy, Debug)]
+enum Mistake {
+    WritesAnywhere,
+    ReadsAnywhere,
+    /// Where another device, with another driver, sees something.
+    WritesWhereAnotherCan,
+    WritesAfterTheLoan,
+    WritesWhatItCanRead,
+    /// It starts where it can.
+    WritesTooMuch,
+    /// Where nothing can be lent.
+    WritesTooFar,
+    /// With a number that nobody has. This one and the next one are of the network card: QEMU does not know
+    /// who has sent an interrupt that is written as a copy.
+    Interrupts,
+    InterruptsAsAnother,
+}
+
+const MISTAKES: [Mistake; 9] = [
+    Mistake::WritesAnywhere,
+    Mistake::ReadsAnywhere,
+    Mistake::WritesWhereAnotherCan,
+    Mistake::WritesAfterTheLoan,
+    Mistake::WritesWhatItCanRead,
+    Mistake::WritesTooMuch,
+    Mistake::WritesTooFar,
+    Mistake::Interrupts,
+    Mistake::InterruptsAsAnother,
+];
 
 const LIMITS: Limits = Limits { memory: 8 << 20, threads: 4 };
 /// For those that do anything: what they create is of any size.
@@ -94,6 +131,16 @@ pub fn drive_them(detail: u64, first: First) {
     if detail == 3 {
         return (0..4).for_each(|seed| test.do_anything(&edu, seed));
     }
+    if detail == 4 {
+        return test.stop_mistakes(first.machine);
+    }
+    if detail == 6 {
+        return test.lose(&edu);
+    }
+    if detail == 7 {
+        test.run(&edu, READS_WHAT_IT_NEEDS);
+        return log!("self-test: the device reached what it always needs");
+    }
     check_the_list(first.machine);
     let before = open_handles();
     test.run(&edu, WITHOUT_PERMISSION);
@@ -110,7 +157,10 @@ pub fn drive_them(detail: u64, first: First) {
     for _ in 0..2 {
         test.run(&card, CARD);
     }
-    assert_eq!(test.end_of(&card, LOOKS_AT_THE_TABLE), PAGE_FAULT);
+    // Only if the IOMMU knows who sends each interrupt.
+    let end = test.end_of(&card, LOOKS_AT_THE_TABLE);
+    assert!(end == PAGE_FAULT || end == Status::exited(0));
+    log!("self-test: a driver can look at the table of its interrupts: {}", end != PAGE_FAULT);
     test.run(&card, CARD);
     drop(card);
     // Nothing of what the others did has changed this one.
@@ -250,6 +300,54 @@ impl Test<'_> {
         !has_finished
     }
 
+    /// A device that does not stop cannot write anywhere, but nobody can drive it any more.
+    fn lose(&self, device: &Owned) {
+        let (given, memory, started) = self.for_copying();
+        map(self.space, HERE, memory.get(), 0, PAGE, RW).expect("nothing uses these addresses");
+        fill(HERE, OLD);
+        let child = self.start(device, FAILS_COPYING + Way::Faults.position(), given);
+        wait_for(ConditionKind::ACTIVE, started.get(), soon()).expect("it starts soon");
+        assert_eq!(wait_until_it_ends(&child), PAGE_FAULT);
+        let has_finished = is_all(HERE, NEW);
+        sleep(2 * edu::COPY_TIME);
+        assert!(is_all(HERE, if has_finished { NEW } else { OLD }), "it wrote after its driver ended");
+        assert_eq!(self.end_of(device, SECOND), Status::exited(Error::GONE.0 as u32));
+        log!("self-test: the device that did not stop wrote nothing else");
+    }
+
+    /// Whatever a device tries with the memory of others, it cannot, and its driver ends.
+    fn stop_mistakes(&self, machine: Handle) {
+        let is_edu = |device: &Owned| edu::MODEL.includes(Identity::of(device.get()).expect("it can look"));
+        let mut both = all(machine).filter(is_edu);
+        let [another, edu] = [(); 2].map(|()| both.next().expect("QEMU has two"));
+        let card = find(machine, CARD_MODEL);
+        let (given, memory, event) = self.for_copying();
+        map(self.space, HERE, memory.get(), 0, PAGE, RW).expect("nothing uses these addresses");
+        fill(HERE, OLD);
+        // The first interrupt in use is the one of this driver.
+        let witness = self.start(&another, SHARES, given);
+        let mut address = Letter::EMPTY;
+        receive(witness.channel.get(), &mut address, soon()).expect("it says where the device sees it");
+        for (mistake, number) in MISTAKES.into_iter().zip(MISTAKEN..) {
+            let (mut given, ..) = self.for_copying();
+            let to_lend = copy(memory.get(), first_rights::MEMORY).expect("it can be copied");
+            given.add(MEMORY_OF_PARENT, Owned::new(to_lend));
+            let is_card = matches!(mistake, Mistake::Interrupts | Mistake::InterruptsAsAnother);
+            let (device, well) = if is_card { (&card, CARD) } else { (&edu, WELL) };
+            let child = self.start(device, number, given);
+            send(child.channel.get(), &address).expect("it is there");
+            assert_eq!(wait_until_it_ends(&child), Status::DEVICE_FAILED, "{mistake:?}");
+            assert!(is_all(HERE, OLD), "{mistake:?}: it has written there");
+            self.run(device, well);
+        }
+        signal(event.get()).expect("it can");
+        assert_eq!(wait_until_it_ends(&witness), Status::exited(0), "its device was not the one that failed");
+        assert!(is_all(HERE, NEW));
+        // SAFETY: nobody uses it any more.
+        unsafe { unmap(self.space, HERE, PAGE) }.expect("it is there");
+        log!("self-test: no device did anything that it could not do");
+    }
+
     /// If the computer is busy, the device can finish first, and that says nothing.
     fn stop_in_time(&self, device: &Owned, way: Way) {
         const MOST: usize = 20;
@@ -298,6 +396,18 @@ pub fn drive(what: u64, channel: Handle) {
             registers.expect("the rest of it is for its driver").read(0);
         }
         LEAVES_ANOTHER => leave_another(&own, device, channel),
+        SHARES => share(&own, device, channel),
+        READS_WHAT_IT_NEEDS => {
+            let edu = Edu::new(device, own.space).expect("nobody else has it");
+            // SAFETY: the device can see it, and nothing changes.
+            unsafe { edu.copy(NEEDED_BY_DEVICE.start, false) };
+        }
+        MISTAKEN..AT_ONCE => match MISTAKES[(what - MISTAKEN) as usize] {
+            // The first one that the kernel gives.
+            Mistake::InterruptsAsAnother => interrupt_as(&own, device, 48),
+            Mistake::Interrupts => interrupt_as(&own, device, 200),
+            how => be_mistaken(&own, device, channel, how),
+        },
         AT_ONCE.. => do_anything(&own, device, what - AT_ONCE),
         _ => fail_copying(&own, device, WAYS[(what - FAILS_COPYING) as usize]),
     }
@@ -360,6 +470,44 @@ fn drive_well(own: &Own, device: Handle) {
     edu.acknowledge();
     edu.raise(2);
     edu.wait_until(2);
+}
+
+/// The device sees each page where the kernel says, whatever the place in the memory.
+fn lend_a_part(own: &Own, edu: &Edu) {
+    const MANY: u64 = 5;
+    let memory = Owned::new(create_memory(MANY * PAGE).expect("there is memory"));
+    let place = HERE + (1 << 20);
+    map(own.space, place, memory.get(), 0, MANY * PAGE, RW).expect("nothing uses these addresses");
+    let pages = || (0..MANY).map(|page| (place + page * PAGE, NEW ^ page << 32));
+    pages().for_each(|(page, value)| fill(page, value));
+    // All but the first one, and later only the last one.
+    let mut addresses = [0; MANY as usize - 1];
+    let [last_again] = &mut [0];
+    // SAFETY: everything there is atomic.
+    let loans = unsafe {
+        let all = edu.device.lend(memory.get(), PAGE, RW, &mut addresses).expect("it can");
+        let one = edu.device.lend(memory.get(), (MANY - 1) * PAGE, RW, core::slice::from_mut(last_again));
+        (all, one.expect("it can"))
+    };
+    for index in 1..MANY as usize - 1 {
+        // SAFETY: both are lent to it.
+        unsafe {
+            edu.copy(addresses[index], false);
+            edu.copy(addresses[index - 1], true);
+        }
+    }
+    // SAFETY: as above.
+    unsafe {
+        edu.copy(addresses[0], false);
+        edu.copy(*last_again, true);
+    }
+    let values: [u64; MANY as usize] = [0, 2, 3, 4, 2].map(|page| NEW ^ page << 32);
+    for ((page, _), value) in pages().zip(values) {
+        assert!(is_all(page, value), "the page at {page:#x} has something else");
+    }
+    drop(loans);
+    // SAFETY: nobody uses it any more.
+    unsafe { unmap(own.space, place, MANY * PAGE) }.expect("it is there");
 }
 
 /// The device can write in a memory that nobody else has, and that is not of anybody else yet.
@@ -461,8 +609,7 @@ fn drive_badly(own: &Own, device: Handle) {
     let all = addresses;
     assert!(all[..4].iter().all(|address| *address != 0 && address.is_multiple_of(PAGE)) && all[4] == 0);
     assert!((0..4).all(|index| !all[..index].contains(&all[index])));
-    assert_eq!(lend(memory.get(), 2 * PAGE, PAGE, RW, list), Ok(()));
-    assert_eq!(addresses[0], all[2]);
+    lend_a_part(own, &edu);
 
     // The copies of this program do not have them.
     let copy = Owned::new(clone_space(space).expect("there is memory"));
@@ -585,14 +732,98 @@ fn fail_copying(own: &Own, device: Handle, way: Way) {
     }
 }
 
-/// The network card of Intel (82576, `igb` in QEMU 8.2), only to interrupt: `E1000_GPIE`, `E1000_EICS`,
-/// `E1000_EIMS` and `E1000_EICR` in its `hw/net/igb_regs.h`. A driver can ask for any of its interrupts.
+fn share(own: &Own, device: Handle, channel: Handle) {
+    let edu = Edu::new(device, own.space).expect("nobody else has it");
+    let memory = own.find(MEMORY_OF_PARENT).expect("its parent gives it");
+    let mut address = [0u64];
+    // SAFETY: its parent knows it.
+    let _loan = unsafe { edu.device.lend(memory, 0, RW, &mut address) }.expect("it can");
+    let mut letter = Letter::EMPTY;
+    letter.write(&address[0].to_le_bytes(), &[]);
+    send(channel, &letter).expect("its parent waits for it");
+    let is_time = own.find(STARTED).expect("its parent gives it");
+    wait_for(ConditionKind::ACTIVE, is_time, NEVER).expect("its parent says so");
+    let source = Shared::new(own, &edu.device, THERE);
+    fill(THERE, NEW);
+    // SAFETY: both are lent to it.
+    unsafe {
+        edu.copy(source.address, false);
+        edu.copy(address[0], true);
+    }
+}
+
+fn be_mistaken(own: &Own, device: Handle, channel: Handle, how: Mistake) -> ! {
+    /// Anywhere in the RAM that any computer has.
+    const SOMEWHERE: u64 = 64 << 20;
+    const VERY_FAR: u64 = 1 << 56;
+
+    let mut letter = Letter::EMPTY;
+    receive(channel, &mut letter, soon()).expect("its parent sends it");
+    let of_another = u64::from_le_bytes(letter.bytes().try_into().expect("it is an address"));
+    let edu = Edu::new(device, own.space).expect("nobody else has it");
+    let source = Shared::new(own, &edu.device, THERE);
+    fill(THERE, NEW);
+    // SAFETY: it is lent to it.
+    unsafe { edu.copy(source.address, false) };
+    let too_much = source.address + PAGE / 2;
+    // Each device has addresses of its own, so the one of the other could be this one.
+    let _source = matches!(how, Mistake::WritesTooMuch).then_some(source);
+    let memory = own.find(MEMORY_OF_PARENT).expect("its parent gives it");
+    let lend = |access| {
+        let mut address = [0];
+        // SAFETY: its parent knows it.
+        let loan = unsafe { edu.device.lend(memory, 0, access, &mut address) }.expect("it can");
+        (loan, address[0])
+    };
+    let mut loan = None;
+    let address = match how {
+        Mistake::WritesAnywhere | Mistake::ReadsAnywhere => SOMEWHERE,
+        Mistake::WritesWhereAnotherCan => of_another,
+        Mistake::WritesAfterTheLoan => lend(RW).1,
+        Mistake::WritesWhatItCanRead => loan.insert(lend(Rights::READ)).1,
+        Mistake::WritesTooMuch => too_much,
+        Mistake::WritesTooFar => VERY_FAR,
+        Mistake::Interrupts | Mistake::InterruptsAsAnother => unreachable!("that is not for this device"),
+    };
+    // SAFETY: the IOMMU prevents it, or the test fails.
+    unsafe { edu.start_copy(address, !matches!(how, Mistake::ReadsAnywhere)) };
+    wait_for_the_end()
+}
+
+fn wait_for_the_end() -> ! {
+    loop {
+        _ = wait_any(&[], NEVER);
+    }
+}
+
+// The network card of Intel (82576, `igb` in QEMU 8.2), only to interrupt: `E1000_GPIE`, `E1000_EICS`,
+// `E1000_EIMS` and `E1000_EICR` in its `hw/net/igb_regs.h`. A driver can ask for any of its interrupts.
+const MODE: u64 = 0x1514;
+const ONE_FOR_EACH: u32 = 1 << 4;
+const ASK: u64 = 0x1520;
+const ALLOWED: u64 = 0x1524;
+const CAUSES: u64 = 0x1580;
+
+/// Changes the table of its interrupts, to send another one.
+fn interrupt_as(own: &Own, handle: Handle, number: u32) -> ! {
+    let device = Device::drive(handle).expect("nobody else has it");
+    let _interrupt = device.listen(0).expect("nobody else does");
+    let registers = device.registers(0, own.space, REGISTERS).expect("they are for its driver");
+    let table = device.registers(3, own.space, REGISTERS + (1 << 30)).expect("they are for its driver");
+    // How a device asks an IOMMU for an interrupt (VT-d 5.1.2.2). The table is at the beginning, and each entry
+    // starts with the message, as the kernel writes it.
+    let entry = [0xfee0_0010 | number << 5, 0, 0, 0];
+    // SAFETY: the IOMMU prevents it, or the test fails.
+    unsafe {
+        (0..).step_by(4).zip(entry).for_each(|(offset, value)| table.write(offset, value));
+        registers.write(MODE, ONE_FOR_EACH);
+        registers.write(ALLOWED, 1);
+        registers.write(ASK, 1);
+    }
+    wait_for_the_end()
+}
+
 fn drive_card(own: &Own, handle: Handle) {
-    const MODE: u64 = 0x1514;
-    const ONE_FOR_EACH: u32 = 1 << 4;
-    const ASK: u64 = 0x1520;
-    const ALLOWED: u64 = 0x1524;
-    const CAUSES: u64 = 0x1580;
     const COUNT: u64 = 10;
 
     let device = Device::drive(handle).expect("nobody else has it");

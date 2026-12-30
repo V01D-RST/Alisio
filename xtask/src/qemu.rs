@@ -282,6 +282,8 @@ pub struct Hardware<'a> {
     pub memory_mib: u32,
     pub display: Display,
     pub drive: Drive,
+    /// The one that checks what the others do, in QEMU's words.
+    pub iommu: Option<&'a str>,
     /// Others, in QEMU's words.
     pub devices: &'a [&'a str],
     /// An NVMe disk to leave alone.
@@ -301,8 +303,12 @@ pub fn machine(image: &Path, variables: &Path, hardware: &Hardware) -> Result<Co
         .arg("-object")
         // It can be more than this computer has: only what is used takes any.
         .arg(format!("memory-backend-ram,id=ram,size={}M,reserve=off", hardware.memory_mib))
-        .args(["-display", "none", "-nic", "none", "-vga", "none"])
-        .arg("-drive")
+        .args(["-display", "none", "-nic", "none", "-vga", "none"]);
+    // Before all the others, or it would not look after them.
+    if let Some(iommu) = hardware.iommu {
+        qemu.args(["-device", iommu]);
+    }
+    qemu.arg("-drive")
         .arg(format!("if=pflash,format=raw,readonly=on,file={}", code.display()))
         .arg("-drive")
         .arg(format!("if=pflash,format=raw,file={}", variables.display()))

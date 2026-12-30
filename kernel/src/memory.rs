@@ -187,7 +187,18 @@ impl Drop for Room {
     }
 }
 
-/// Gives back a page from [`Room::take_page`], or a page table.
+/// An empty page for the tables of a device. The current account pays for it, and has a [`Room`] unless the
+/// system is still starting.
+pub fn take_page() -> Option<u64> {
+    let owner = accounts::current();
+    let page = allocate(PAGES.lock().as_mut()?, 0, owner)?;
+    accounts::charge(owner, Resource::Pages, 1);
+    // SAFETY: it is RAM, in the direct map, and it has just been given to us.
+    unsafe { direct_map(page).cast::<u8>().write_bytes(0, PAGE_SIZE as usize) };
+    Some(page)
+}
+
+/// Gives back a page from [`Room::take_page`] or [`take_page`], or a page table.
 pub fn free_page(page: u64) {
     free(PAGES.lock().as_mut().expect("it came from there"), page, 0);
 }

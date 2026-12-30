@@ -5,6 +5,7 @@ extern crate std;
 mod model;
 
 use super::*;
+use crate::acpi::dmar_tests;
 use crate::pci::Message;
 use crate::random::Random;
 use model::Model;
@@ -182,6 +183,18 @@ fn without_memory_nothing_is_lost() {
 }
 
 #[test]
+fn says_how_much_memory_a_loan_can_need() {
+    // As if it was in the middle of everything: a page, a table of pages, and more than a table of tables.
+    for (start, count) in [(0x7f_ffff_f000, 2), (0x7f_ffe0_1000, 512), (0x7f_7fff_f000, 0x4_0201)] {
+        let mut ram = Ram::new(true, 10_000);
+        let mut tables = Tables::new(5, &mut ram).unwrap();
+        tables.map(start, core::iter::repeat_n(0x5000, count), BOTH, &mut ram).unwrap();
+        let (needed, most) = (ram.pages_in_use() as u64 - 1, Tables::most_pages(count as u64 * 0x1000));
+        assert!(needed <= most && most < needed + 6, "{needed} {most}");
+    }
+}
+
+#[test]
 fn any_change_leaves_what_it_should() {
     let mut random = Random(1);
     for round in 0..40 {
@@ -199,7 +212,9 @@ fn any_change_leaves_what_it_should() {
             } else {
                 let access = [READ, WRITE, BOTH][random.below(3) as usize];
                 let pages: Vec<_> = places().map(|_| random.below(1 << 20) * 0x1000).collect();
+                let before = ram.pages_in_use() as u64;
                 tables.map(start, pages.iter().copied(), access, &mut ram).unwrap();
+                assert!(ram.pages_in_use() as u64 - before <= Tables::most_pages(count * 0x1000));
                 model.extend(places().zip(pages.into_iter().map(|page| (page, access))));
             }
             for place in (0..60).map(|page| (start + page * 0x1000).saturating_sub(0x1_0000)) {
@@ -219,8 +234,15 @@ const OTHER: u16 = 0x0101;
 /// A unit that has started, without anything for any device.
 fn started(model: &Model) -> Unit<Model, Ram> {
     let mut unit = Unit::new(model.clone(), model.ram.clone()).unwrap();
+    unit.add(NETWORK).unwrap();
+    unit.hide(NETWORK);
     unit.start(None);
     unit
+}
+
+/// All that a unit has to tell.
+fn faults(unit: &Unit<Model, Ram>) -> Vec<Fault> {
+    core::iter::from_fn(|| unit.take_fault()).collect()
 }
 
 /// Shows those pages to a device, from that address.
@@ -232,7 +254,7 @@ fn lend(
     pages: &[u64],
 ) -> (Domain, Tables) {
     let domain = unit.take_domain().unwrap();
-    let mut tables = Tables::new(unit.capabilities.levels(39).unwrap(), ram).unwrap();
+    let mut tables = Tables::new(unit.capabilities.levels_and_bits(39).0, ram).unwrap();
     tables.map(start, pages.iter().copied(), BOTH, ram).unwrap();
     unit.add(source).unwrap();
     unit.show(source, Sight::Tables { root: tables.root, levels: tables.levels, domain });
@@ -242,16 +264,18 @@ fn lend(
 #[test]
 fn says_what_a_unit_can_do() {
     for found in [model::GRAPHICS, model::REST] {
-        assert_eq!((found.address_bits(), found.levels(39), found.levels(48)), (39, Some(4), Some(4)));
+        assert_eq!([30, 39, 48].map(|bits| found.levels_and_bits(bits)), [(4, 39); 3]);
         assert!(!found.is_watching() && found.checks_interrupts() && found.has_wide_ids());
-        assert_eq!((found.domains(), found.levels(49), found.registers_size()), (256, None, 4096));
+        assert_eq!((found.domains(), found.registers_size()), (256, 4096));
         assert!(found.lets_read_nothing());
     }
     let found = model::EMULATED;
-    assert_eq!((found.address_bits(), found.levels(33), found.levels(40)), (39, Some(3), None));
+    assert_eq!([33, 39, 40].map(|bits| found.levels_and_bits(bits)), [(3, 39); 3], "it has no more");
     assert_eq!((found.domains(), found.lets_read_nothing()), (65536, false));
-    let several = Capabilities { basic: model::REST.basic | 0xa << 8, ..model::REST };
-    assert_eq!([30, 40, 49, 58].map(|bits| several.levels(bits)), [Some(3), Some(4), Some(5), None]);
+    // Of 52 bits, with all the levels.
+    let several = Capabilities { basic: model::REST.basic | 0xa << 8 | 0x3f << 16, ..model::REST };
+    let shapes = [30, 39, 40, 49, 58].map(|bits| several.levels_and_bits(bits));
+    assert_eq!(shapes, [(3, 39), (3, 39), (4, 48), (5, 57), (5, 57)]);
     // They can have the registers of the faults after the first page.
     let far = Capabilities { basic: 0x3f0 << 24 | 0x1f << 40, extended: 0 };
     assert_eq!(far.registers_size(), 0x3f00 + 0x200);
@@ -314,6 +338,9 @@ fn a_device_can_see_everything_if_it_must() {
         assert_eq!(model.write(NETWORK, 0x12_3456), Some(0x12_3456));
         model.must_always_reach(NETWORK, 0x12_3456);
         unit.start(None);
+        assert_eq!(model.write(DISK, 0x12_3456), Some(0x12_3456), "it does not need to do anything");
+        unit.add(DISK).unwrap();
+        unit.hide(DISK);
         assert_eq!(model.write(NETWORK, 0x7f_0000_1000), Some(0x7f_0000_1000));
         assert_eq!(model.write(DISK, 0x12_3456), None);
     }
@@ -331,9 +358,7 @@ fn whatever_the_firmware_left_does_not_matter() {
         tables_with(&mut unit, &mut ram, DISK, 0x10_0000, model::PROTECTED);
         assert_eq!(model.write(DISK, 0x10_0000), Some(model::PROTECTED));
         assert_eq!(model.write(OTHER, 0x10_0000), None);
-        let mut faults = Vec::new();
-        while unit.look_at_faults(|fault| faults.push(fault)) {}
-        assert_eq!(faults.len(), 1, "those of before do not count: {faults:?}");
+        assert_eq!(faults(&unit).len(), 1, "those of before do not count");
     }
 }
 
@@ -347,7 +372,7 @@ fn what_is_blocked_is_told() {
         let mut ram = model.ram.clone();
         let mut unit = started(&model);
         let domain = unit.take_domain().unwrap();
-        let mut tables = Tables::new(unit.capabilities.levels(39).unwrap(), &mut ram).unwrap();
+        let mut tables = Tables::new(unit.capabilities.levels_and_bits(39).0, &mut ram).unwrap();
         tables.map(0x10_0000, [0x5000].into_iter(), READ, &mut ram).unwrap();
         unit.add(NETWORK).unwrap();
         unit.show(NETWORK, Sight::Tables { root: tables.root, levels: tables.levels, domain });
@@ -359,23 +384,39 @@ fn what_is_blocked_is_told() {
         assert_eq!(model.interrupts(), [(0xfee0_1000, 0xf3)]);
         assert_eq!(model.read(NETWORK, 0x20_0123), None);
         assert_eq!(model.interrupts().len(), 1, "it was already told");
-        unit.set_silent(true);
-        let mut faults = Vec::new();
-        while unit.look_at_faults(|fault| faults.push(fault)) {}
         let first = Fault { source: NETWORK, reason: 5, attempt: Attempt::Write(0x10_0000) };
         let second = Fault { source: NETWORK, reason: 6, attempt: Attempt::Read(0x20_0000) };
-        // Some units only have room for one.
-        let expected = [first, second];
-        assert_eq!(faults, expected[..model.fault_count().min(2)]);
+        assert_eq!(unit.take_fault(), Some(first));
         // This comes while somebody is looking.
         assert_eq!(model.read(DISK, 0x3000), None);
+        let last = Fault { source: DISK, reason: 1, attempt: Attempt::Read(0x3000) };
+        // Those that only have room for one lose the second, and what comes until somebody knows that.
+        let expected: &[_] = if model.fault_count() == 1 { &[] } else { &[second, last] };
+        assert_eq!(faults(&unit), expected);
         assert_eq!(model.interrupts().len(), 1);
-        unit.set_silent(false);
-        assert_eq!(model.interrupts().len(), 2);
-        faults.clear();
-        while unit.look_at_faults(|fault| faults.push(fault)) {}
-        assert_eq!(faults, [Fault { source: DISK, reason: 1, attempt: Attempt::Read(0x3000) }]);
-        assert!(!unit.has_faults());
+        assert_eq!(model.read(DISK, 0x3000), None);
+        assert_eq!(model.interrupts().len(), 2, "whatever comes after the last one is told");
+        assert_eq!(faults(&unit), [last]);
+        assert_eq!(unit.take_fault(), None);
+    }
+}
+
+#[test]
+fn a_unit_can_check_only_the_interrupts() {
+    for model in Model::all().into_iter().filter(|model| model.checks_interrupts()) {
+        let mut ram = model.ram.clone();
+        let mut unit = Unit::new(model.clone(), ram.clone()).unwrap();
+        let table = Interrupts::new(false, &mut ram).unwrap();
+        unit.start(Some(&table));
+        assert_eq!(model.write(NETWORK, 0x5000), Some(0x5000));
+        assert_eq!(model.interrupt(NETWORK, Message::to(3, 0x51)), None);
+        // Until one of its devices must not see everything.
+        unit.add(DISK).unwrap();
+        unit.show(DISK, Sight::All);
+        assert_eq!(model.write(NETWORK, 0x5000), Some(0x5000));
+        lend(&mut unit, &mut ram, NETWORK, 0x10_0000, &[0x5000]);
+        assert_eq!(model.write(DISK, 0x5000), Some(0x5000));
+        assert_eq!((model.write(NETWORK, 0x5000), model.write(NETWORK, 0x10_0000)), (None, Some(0x5000)));
     }
 }
 
@@ -386,14 +427,14 @@ fn a_device_that_never_stops_failing_can_be_ignored() {
         let mut unit = started(&model);
         lend(&mut unit, &mut ram, NETWORK, 0x10_0000, &[0x5000]);
         assert_eq!(model.write(NETWORK, 0), None);
-        while unit.look_at_faults(|_| ()) {}
+        assert_eq!(faults(&unit).len(), 1);
         unit.ignore(NETWORK);
         assert_eq!(model.write(NETWORK, 0), None);
         assert_eq!(model.write(NETWORK, 0x10_0000), Some(0x5000), "for the rest, all is the same");
-        assert!(!unit.has_faults());
+        assert_eq!(faults(&unit), []);
         unit.hide(NETWORK);
         assert_eq!(model.write(NETWORK, 0), None);
-        assert!(unit.has_faults(), "whatever comes later is news");
+        assert_eq!(faults(&unit).len(), 1, "whatever comes later is news");
         // Without anything else in its bus.
         unit.ignore(0x3300);
     }
@@ -438,9 +479,8 @@ fn only_its_own_interrupts_arrive() {
             table.clear(0x51, &mut ram);
             unit.forget_interrupts();
             assert_eq!(model.interrupt(NETWORK, message), None);
-            let mut faults = Vec::new();
-            while unit.look_at_faults(|fault| faults.push(fault)) {}
-            assert_eq!(faults[0], Fault { source: DISK, reason: 0x26, attempt: Attempt::Interrupt(0x51) });
+            let first = Fault { source: DISK, reason: 0x26, attempt: Attempt::Interrupt(0x51) };
+            assert_eq!(faults(&unit)[0], first);
         }
     }
 }
@@ -471,4 +511,32 @@ fn a_unit_that_stops_answering_stops_the_system() {
     let mut unit = started(&model);
     model.stop_answering();
     unit.forget(Domain(5));
+}
+
+#[test]
+fn the_interrupts_work_in_the_best_way_that_all_can_use() {
+    const CHECKS: u8 = 1 << 0;
+    const AVOIDS: u8 = 1 << 1;
+    let narrow = Capabilities { extended: model::REST.extended & !(1 << 4), ..model::REST };
+    let none = Capabilities { extended: model::REST.extended & !(1 << 3), ..model::REST };
+    let checks = |flags, units: &[Capabilities]| {
+        Checks::of(&dmar_tests::parse(&dmar_tests::table(flags, &[])), units.iter().copied())
+    };
+    let all = [model::REST, model::GRAPHICS];
+    assert_eq!(checks(CHECKS, &all), Checks::All);
+    assert_eq!(checks(CHECKS, &[model::REST, narrow]), Checks::OnlyNarrow);
+    assert_eq!(checks(CHECKS | AVOIDS, &all), Checks::OnlyNarrow, "the firmware asks for it");
+    assert_eq!(checks(CHECKS, &[model::REST, none]), Checks::Nothing);
+    assert_eq!(checks(0, &all), Checks::Nothing, "the firmware says that it does not work");
+
+    let modes = |has, was_on| {
+        [Checks::All, Checks::OnlyNarrow, Checks::Nothing].map(|checks| {
+            let Mode { is_x2apic, is_checked } = Mode::choose(has, was_on, checks);
+            (is_x2apic, is_checked)
+        })
+    };
+    assert_eq!(modes(false, false), [(false, true), (false, true), (false, false)]);
+    assert_eq!(modes(true, false), [(true, true), (false, true), (false, false)]);
+    // Sometimes nobody can go back.
+    assert_eq!(modes(true, true), [(true, true), (true, false), (true, false)]);
 }

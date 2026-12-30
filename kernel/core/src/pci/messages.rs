@@ -2,6 +2,8 @@
 
 use core::ops::Range;
 
+use alisio_abi::boot::PAGE_SIZE;
+
 use super::{Config, Function, MESSAGE_TABLE, MESSAGES, ZONES, Zone};
 
 /// What the device has to write, and where.
@@ -100,6 +102,29 @@ impl Table {
         self.offset..self.offset + u64::from(self.count) * Self::ENTRY as u64
     }
 
+    /// Its address, in the zone where it is.
+    fn place(&self, zone: &Zone) -> Range<u64> {
+        let Range { start, end } = self.range();
+        zone.address + start..zone.address + end
+    }
+
+    /// All the pages where some of it is.
+    pub fn pages(&self, zone: &Zone) -> Range<u64> {
+        let Range { start, end } = self.place(zone);
+        start / PAGE_SIZE * PAGE_SIZE..end.next_multiple_of(PAGE_SIZE)
+    }
+
+    /// The addresses that its driver cannot have. If somebody checks which device sends each interrupt, a
+    /// page that also has other registers does no harm.
+    pub fn hidden(&self, zone: &Zone, are_checked: bool) -> Range<u64> {
+        let Range { start, end } = self.place(zone);
+        if !are_checked {
+            return start..end;
+        }
+        let (start, end) = (start.next_multiple_of(PAGE_SIZE), end / PAGE_SIZE * PAGE_SIZE);
+        start..end.max(start)
+    }
+
     /// Whether the device uses it. All its entries should be right before that.
     pub fn set<C: Config>(&self, function: &Function<C>, is_on: bool) {
         const ON: u32 = 1 << 31;
@@ -138,6 +163,8 @@ impl Single {
         } else {
             self.set(function, !is_silent);
         }
+        // The answer comes after what it had already sent.
+        function.0.read(self.at);
     }
 }
 

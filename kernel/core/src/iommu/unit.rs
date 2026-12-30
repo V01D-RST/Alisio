@@ -66,7 +66,7 @@ impl Capabilities {
     }
 
     /// Those of the addresses that devices can use.
-    pub fn address_bits(&self) -> u32 {
+    fn address_bits(&self) -> u32 {
         (self.basic >> 16 & 0x3f) as u32 + 1
     }
 
@@ -76,9 +76,13 @@ impl Capabilities {
         (3..=5).filter(move |levels| basic >> (8 + levels - 2) & 1 != 0)
     }
 
-    /// The fewest that the tables can have for addresses of that many bits.
-    pub fn levels(&self, bits: u32) -> Option<u32> {
-        self.all_levels().find(|levels| 12 + 9 * levels >= bits)
+    /// The fewest that the tables can have for addresses of that many bits, or the most that there are if
+    /// they are not enough. And how many bits devices can use then.
+    pub fn levels_and_bits(&self, wanted: u32) -> (u32, u32) {
+        let bits_of = |levels: u32| (12 + 9 * levels).min(self.address_bits());
+        let enough = self.all_levels().find(|levels| bits_of(*levels) >= wanted);
+        let levels = enough.or(self.all_levels().next_back()).expect("it was checked");
+        (levels, bits_of(levels))
     }
 
     /// Whether it sees what the CPUs have not written to the RAM yet.
@@ -204,8 +208,9 @@ impl fmt::Display for Attempt {
     }
 }
 
-/// How many times to ask before giving up. Each one takes at least 0.1 microseconds in any computer.
-const PATIENCE: u32 = 5_000_000;
+/// How many times to ask before giving up. Each one takes at least 0.1 microseconds in any computer, and those
+/// that wait for the unit in other CPUs have less patience than seconds.
+const PATIENCE: u32 = 1_000_000;
 
 /// Pages that a unit needs, besides those for each bus.
 const PAGES: usize = 3;
@@ -231,11 +236,15 @@ pub struct Unit<R, M> {
     asked: u32,
     /// One bit for each domain that is in use.
     domains: [u64; 4],
+    /// Whether some device must not see everything.
+    must_translate: bool,
+    /// How far [`Self::start`] has gone.
+    has_queue: bool,
     has_started: bool,
 }
 
 impl<R: Registers, M: Memory> Unit<R, M> {
-    /// This does not change anything in the unit.
+    /// This does not change anything in the unit until [`Self::start`]. The rest can be used before.
     pub fn new(registers: R, mut memory: M) -> Result<Self, Unfit> {
         let capabilities = Self::look_at(&registers);
         capabilities.check()?;
@@ -256,6 +265,8 @@ impl<R: Registers, M: Memory> Unit<R, M> {
             // 0 is of the unit if it remembers what there is not (6.1), and the other is for those that see
             // everything.
             domains: [1 << 0 | 1 << EVERYTHING.0, 0, 0, 0],
+            must_translate: false,
+            has_queue: false,
             has_started: false,
         })
     }
@@ -265,9 +276,8 @@ impl<R: Registers, M: Memory> Unit<R, M> {
         Capabilities { basic, extended }
     }
 
-    /// Turns it on. From here on devices only see what [`Self::show`] says, now or later, and with
-    /// `interrupts`, they only send those that are there. The firmware may have left it on, with something
-    /// else.
+    /// From here on the unit does what this says, whatever the firmware left. With `interrupts`, devices only
+    /// send those that are there.
     pub fn start(&mut self, interrupts: Option<&Interrupts>) {
         self.set_silent(true);
         if self.is(CHECK_INTERRUPTS) {
@@ -280,14 +290,14 @@ impl<R: Registers, M: Memory> Unit<R, M> {
             self.wait_until(is_empty);
             self.command(USE_QUEUE, false);
         }
-        while self.look_at_faults(|_| ()) {}
+        while self.take_fault().is_some() {}
         self.registers.write(FAULT_STATUS, TOO_MANY | QUEUE_ERRORS);
 
         self.tail = 0;
         self.registers.write_wide(QUEUE_TAIL, 0);
         self.registers.write_wide(QUEUE, self.queue); // one page, and 16 bytes for each thing
         self.command(USE_QUEUE, true);
-        self.has_started = true;
+        self.has_queue = true;
 
         self.registers.write_wide(ROOT, self.root); // legacy mode: 128 bits for each device
         self.command(SET_ROOT, true);
@@ -302,10 +312,17 @@ impl<R: Registers, M: Memory> Unit<R, M> {
             self.forget_interrupts();
             self.command(CHECK_INTERRUPTS, true);
         }
-        if !self.is(TRANSLATE) {
+        self.stop_protecting();
+        self.has_started = true;
+        self.translate();
+    }
+
+    /// Without this, all the devices see everything, unless the firmware left it on. Nothing turns it off
+    /// then: Linux does not either, because some graphics cards hang.
+    fn translate(&mut self) {
+        if self.has_started && self.must_translate && !self.is(TRANSLATE) {
             self.command(TRANSLATE, true);
         }
-        self.stop_protecting();
     }
 
     /// The firmware can leave some memory that no device reaches, whatever the tables say (11.4.8).
@@ -381,7 +398,7 @@ impl<R: Registers, M: Memory> Unit<R, M> {
     fn forget_everything(&mut self) {
         /// Of what there is for each device (6.5.2.1).
         const ALL_DEVICES: [u64; 2] = [0b01 << 4 | 1, 0];
-        if self.has_started {
+        if self.has_queue {
             // In that order (6.5.3.3).
             self.tell(&[ALL_DEVICES, self.all_pages(None)]);
         }
@@ -434,7 +451,7 @@ impl<R: Registers, M: Memory> Unit<R, M> {
         self.root + u64::from(source / 256) * 16
     }
 
-    /// Prepares what is necessary to [`Self::show`] something to a device. It still sees nothing.
+    /// Prepares what is necessary to [`Self::show`] something to a device, or to [`Self::hide`] it all.
     pub fn add(&mut self, source: u16) -> Result<(), Error> {
         const PRESENT: u64 = 1 << 0;
         if self.entry_of(source).is_none() {
@@ -463,6 +480,8 @@ impl<R: Registers, M: Memory> Unit<R, M> {
         self.memory.show(entry + 8, high);
         self.memory.show(entry, low);
         self.forget_everything();
+        self.must_translate |= sight != Sight::All;
+        self.translate();
     }
 
     /// From when this returns, the device sees nothing.
@@ -470,10 +489,12 @@ impl<R: Registers, M: Memory> Unit<R, M> {
         let entry = self.entry_of(source).expect("it was added");
         self.memory.show(entry, 0);
         self.forget_everything();
+        self.must_translate = true;
+        self.translate();
     }
 
-    /// From here on, what the device tries and cannot do is not a fault for [`Self::look_at_faults`], until
-    /// what it sees changes.
+    /// From here on, what the device tries and cannot do is not a fault for [`Self::take_fault`], until what it sees
+    /// changes.
     pub fn ignore(&mut self, source: u16) {
         const NO_FAULTS: u64 = 1 << 1;
         if let Some(entry) = self.entry_of(source) {
@@ -483,7 +504,7 @@ impl<R: Registers, M: Memory> Unit<R, M> {
         }
     }
 
-    /// What to send when there are faults, if not [`Self::set_silent`]. `upper` is the upper half of the
+    /// What to send when there are faults. `upper` is the upper half of the
     /// address, where the CPUs with identifiers of 32 bits have the rest of them (5.1.6).
     pub fn tell_faults(&self, message: Message, upper: u32) {
         self.registers.write(FAULT_DATA, message.data);
@@ -494,7 +515,7 @@ impl<R: Registers, M: Memory> Unit<R, M> {
 
     /// Whether it does not tell anybody that there are faults. If there were any that nobody has looked at,
     /// it tells it later (11.4.7.2).
-    pub fn set_silent(&self, is_silent: bool) {
+    fn set_silent(&self, is_silent: bool) {
         const SILENT: u32 = 1 << 31;
         const OTHERS: u32 = 0x3fff_ffff;
         let control = self.registers.read(FAULT_CONTROL) & OTHERS;
@@ -503,30 +524,31 @@ impl<R: Registers, M: Memory> Unit<R, M> {
         self.registers.read(FAULT_CONTROL);
     }
 
-    pub fn has_faults(&self) -> bool {
-        self.registers.read(FAULT_STATUS) & (TOO_MANY | IS_PENDING) != 0
-    }
-
-    /// Tells the faults that there are, from the oldest, and makes room for more. Returns whether there
-    /// already are others.
-    pub fn look_at_faults(&self, mut tell: impl FnMut(Fault)) -> bool {
+    /// Something that a device could not do, more or less from the oldest. After `None`, the unit tells it
+    /// when there is another one.
+    pub fn take_fault(&self) -> Option<Fault> {
         const IS_THERE: u32 = 1 << 31;
         let (start, count) = self.capabilities.faults();
-        let status = self.registers.read(FAULT_STATUS);
-        if status & IS_PENDING != 0 {
-            let first = status >> 8 & 0xff;
-            for index in (0..count).map(|step| (first + step) % count) {
-                let at = start + 16 * index;
-                let words = [0, 4, 8, 12].map(|offset| self.registers.read(at + offset));
-                if words[3] & IS_THERE == 0 {
-                    break;
-                }
-                tell(Fault::new(words));
-                self.registers.write(at + 12, IS_THERE);
+        // Each time, only if something came while this was looking. A unit that contradicts itself must not
+        // keep this CPU for ever.
+        for _ in 0..100 {
+            let status = self.registers.read(FAULT_STATUS);
+            if status & (TOO_MANY | IS_PENDING) == 0 {
+                break;
             }
+            let first = status >> 8 & 0xff;
+            for at in (0..count).map(|step| start + 16 * ((first + step) % count)) {
+                let reason = self.registers.read(at + 12);
+                if reason & IS_THERE != 0 {
+                    let [low, high, source] = [0, 4, 8].map(|offset| self.registers.read(at + offset));
+                    self.registers.write(at + 12, IS_THERE);
+                    return Some(Fault::new([low, high, source, reason]));
+                }
+            }
+            // There were no more. It lost others, and until it knows that this knows it, it does not look.
+            self.registers.write(FAULT_STATUS, TOO_MANY);
         }
-        self.registers.write(FAULT_STATUS, TOO_MANY);
-        self.has_faults()
+        None
     }
 }
 

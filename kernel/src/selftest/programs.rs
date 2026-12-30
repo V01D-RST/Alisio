@@ -2,7 +2,7 @@
 //! `user/src/bin/probe`, but some tests write their own code over it.
 
 use alloc::boxed::Box;
-use alloc::sync::Arc;
+use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::arch::asm;
 use core::cell::Cell;
@@ -39,10 +39,12 @@ pub fn run(test: &str, file: &'static [u8], others: &'static [u8]) {
         "deaf-service" => return services(file, others, 1),
         "absent-services" => return services(file, others, 2),
         "devices" => return devices(file, others),
-        "device-services" => {
-            without_leaks(1, || drive(file, others, 2));
-            return println!("self-test: drivers left nothing behind");
-        }
+        "device-services" => return drivers(file, others, 2),
+        "device-mistakes" => return drivers(file, others, 4),
+        "device-services-with-mistakes" => return drivers(file, others, 5),
+        // Nobody can drive it a second time.
+        "device-that-is-contained" => return drive(file, others, 6),
+        "device-with-needs" => return drivers(file, others, 7),
         "device-that-does-not-stop" => return drive(file, others, 1),
         "calls" => calls,
         "registers" => registers,
@@ -231,7 +233,7 @@ fn faults(file: &'static [u8]) {
     let is_right = match &sgdt {
         Ending::Fault { cause, .. } => hides_tables && cause.vector == PROTECTION,
         Ending::Exit(code) => !hides_tables && *code == SURVIVED,
-        Ending::Killed | Ending::OutOfMemory => false,
+        Ending::Killed | Ending::OutOfMemory | Ending::BadDevice => false,
     };
     assert!(is_right, "sgdt {sgdt}");
 
@@ -719,6 +721,11 @@ fn drive(file: &'static [u8], others: &'static [u8], detail: u64) {
     expect_success(load(file, DEVICES, detail).with_others(others).expect("there is memory").run());
 }
 
+fn drivers(file: &'static [u8], others: &'static [u8], detail: u64) {
+    without_leaks(1, || drive(file, others, detail));
+    println!("self-test: drivers left nothing behind");
+}
+
 /// Nobody can see the memory of the others because a device says that its registers are there.
 fn believe_no_device() {
     let registers_at = |address: u64| {
@@ -728,7 +735,7 @@ fn believe_no_device() {
         (configuration[0], configuration[4]) = (0x11e8_1234, address as u32);
         // SAFETY: only the device uses it, and it goes before.
         let device = unsafe { Device::pretend(configuration.as_mut_ptr()) };
-        device.start(1).expect("nobody else has it");
+        device.start(1, Weak::new()).expect("nobody else has it");
         device.registers(1, 0).map(|memory| memory.size())
     };
     let own = Memory::new(PAGE_SIZE).unwrap();

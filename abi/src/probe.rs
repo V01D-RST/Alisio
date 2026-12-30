@@ -2,6 +2,8 @@
 //! run instead of the first one: what it does depends on the number that it starts with. The
 //! lowest [`DETAIL_SHIFT`] bits choose, and the rest are a detail.
 
+use core::ops::Range;
+
 pub const DETAIL_SHIFT: u32 = 8;
 
 /// Says hello, and ends with the detail as its code.
@@ -69,7 +71,13 @@ pub const SERVICES: u64 = 20;
 /// Starts drivers that fail in every way, one after another, for the same devices. With 1 as detail, one
 /// of those devices does not stop when it has to. With 2, they are services, and others use them. With 3,
 /// those drivers do anything, from many threads at once.
+/// With 4, their devices try what they cannot do, and with 5, that happens to services: both need an IOMMU.
+/// With 6, one of those devices does not stop, but an IOMMU contains it. With 7, one of them always needs
+/// [`NEEDED_BY_DEVICE`].
 pub const DEVICES: u64 = 21;
+
+/// Memory of the firmware of a PC, that in QEMU can be read.
+pub const NEEDED_BY_DEVICE: Range<u64> = 0xe_0000..0xf_0000;
 
 /// From here on, what the program does when it is a child of itself.
 pub const CHILDREN: u64 = 100;

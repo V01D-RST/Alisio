@@ -7,6 +7,7 @@ use crate::random::Random;
 use alloc::collections::BTreeMap;
 use alloc::{vec, vec::Vec};
 use core::cell::{Cell, RefCell};
+use core::ops::Range;
 
 /// The configuration of a device, with what happens when it is written.
 struct Model {
@@ -26,6 +27,8 @@ struct Model {
     disobeys: bool,
     /// It never comes back from a reset.
     dies: bool,
+    /// Whether nothing was written since the last time that somebody read something.
+    has_answered: Cell<bool>,
 }
 
 const POWER: u16 = 0x40;
@@ -86,6 +89,7 @@ impl Model {
             resets: 0.into(),
             disobeys: false,
             dies: false,
+            has_answered: true.into(),
         }
     }
 
@@ -112,6 +116,11 @@ impl Model {
 
     fn with(self, at: u16, value: u32) -> Self {
         self.words.borrow_mut().insert(at, value);
+        self
+    }
+
+    fn can_write(mut self, at: u16, bits: u32) -> Self {
+        self.writable.insert(at, bits);
         self
     }
 
@@ -145,6 +154,7 @@ impl Model {
 impl Config for &Model {
     fn read(&self, offset: u16) -> u32 {
         self.check(offset);
+        self.has_answered.set(true);
         if self.is_gone.get() || self.now.get() < self.away_until.get() {
             return u32::MAX;
         }
@@ -154,6 +164,7 @@ impl Config for &Model {
 
     fn write(&self, offset: u16, value: u32) {
         self.check(offset);
+        self.has_answered.set(false);
         if self.is_gone.get() || self.now.get() < self.away_until.get() {
             return;
         }
@@ -209,6 +220,8 @@ fn each_place_has_its_own_configuration() {
     assert_eq!(place(0xff, 0x1f, 7).offset(), 0xfff_f000);
     assert_eq!(place(0x3b, 0x1f, 3).signature(), 0x3bfb);
     assert_eq!(place(0, 2, 0).signature(), 0x10);
+    assert_eq!(Place::signed(0, 0x3bfb), place(0x3b, 0x1f, 3));
+    assert_eq!(Place::signed(7, 0x10), Place { segment: 7, ..place(0, 2, 0) });
 }
 
 #[test]
@@ -651,6 +664,7 @@ fn a_single_message_is_told_where_to_go() {
         }
         for is_silent in [true, false, true, false] {
             single.silence(&function, is_silent);
+            assert!(model.has_answered.get(), "something can be on its way");
             assert_eq!(is_on(), silent.is_some() || !is_silent);
             if let Some(at) = silent {
                 assert_eq!(model.at(SINGLE + at) & 1, is_silent.into());
@@ -700,5 +714,59 @@ fn nonsense_does_not_matter() {
     for next in [0x40, 0x41, 0x50] {
         let model = Model::new().with(0x34, 0x40).with(0x40, next << 8 | 0xff).with(0x50, 0x40ff);
         assert_eq!(Function(&model).messages(&ALL_ZONES), None);
+    }
+}
+
+#[test]
+fn a_page_with_messages_and_registers_can_be_given_if_messages_are_checked() {
+    let table = |offset, count: u32| {
+        let model = Model::new().with(TABLE, (count - 1) << 16 | 0x11).with(TABLE + 4, offset);
+        Function(&model).find_table().unwrap()
+    };
+    let zone = Zone { address: 0x10_0000, size: 0x4000 };
+    let hidden = |table: Table| (table.hidden(&zone, false), table.hidden(&zone, true));
+    let count = |hidden: Range<u64>| zone.pages(&hidden, &[]).unwrap().flatten().count();
+    // With other registers in the only page, before and after.
+    let one = table(0x2040, 4);
+    let (all, shared) = hidden(one);
+    assert_eq!(all, 0x10_2040..0x10_2080);
+    assert_eq!((count(all), count(shared)), (3, 4));
+    assert_eq!(one.pages(&zone), 0x10_2000..0x10_3000);
+    // One and a half pages: from the middle of one, and until the middle of another.
+    assert_eq!(hidden(table(0x2800, 0x180)), (0x10_2800..0x10_4000, 0x10_3000..0x10_4000));
+    assert_eq!(hidden(table(0x2000, 0x180)), (0x10_2000..0x10_3800, 0x10_2000..0x10_3000));
+    assert_eq!(table(0x2800, 0x100).pages(&zone), 0x10_2000..0x10_4000);
+    assert_eq!(count(hidden(table(0x2800, 0x100)).1), 4);
+    // In a zone that is smaller than a page.
+    let (small, one) = (Zone { address: 0x10_0400, size: 0x400 }, table(0, 4));
+    let count = |are_checked| small.pages(&one.hidden(&small, are_checked), &[]).unwrap().flatten().count();
+    assert_eq!((count(false), count(true)), (0, 1));
+    assert_eq!(one.pages(&small), 0x10_0000..0x10_1000);
+}
+
+#[test]
+fn what_devices_say_to_each_other_goes_through_the_unit() {
+    const ACCESS_CONTROL: u16 = 0x148;
+    let bridge = |can: u32| {
+        Model::new()
+            .with(0x100, 0x1481_0001) // something else goes first
+            .with(ACCESS_CONTROL, 0x0001_000d)
+            .with(ACCESS_CONTROL + 4, can)
+            .can_write(ACCESS_CONTROL + 4, 0x7f << 16)
+    };
+    // All, and only a part of it. Nothing else can change.
+    for (can, expected) in [(0x7f, 0x1d), (0x0f, 0x0d), (0x20, 0)] {
+        let model = bridge(can);
+        Function(&model).keep_apart();
+        assert_eq!(model.at(ACCESS_CONTROL + 4), can | expected << 16);
+    }
+    let model = bridge(0x7f).with(ACCESS_CONTROL + 4, 0x0040_007f);
+    Function(&model).keep_apart();
+    assert_eq!(model.at(ACCESS_CONTROL + 4), 0x005d_007f, "what the firmware chose stays");
+    // Those without it, and those that lead back to the beginning.
+    for model in [Model::new(), Model::new().with(0x100, 0x1001_0001), Model::new().with(0x100, u32::MAX)] {
+        let before = model.words.borrow().clone();
+        Function(&model).keep_apart();
+        assert_eq!(*model.words.borrow(), before);
     }
 }

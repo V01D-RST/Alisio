@@ -1,6 +1,7 @@
 //! Interrupts of devices that go through the units: each device can only send its own (5.1).
 
-use super::Memory;
+use super::{Capabilities, Memory};
+use crate::acpi::Remapping;
 use crate::pci::Message;
 
 /// What the messages of the devices mean. All the units share it, because each interrupt has the number of
@@ -45,5 +46,48 @@ impl Interrupts {
     /// From when the units forget it, nobody can send it.
     pub fn clear(&mut self, vector: u8, memory: &mut impl Memory) {
         memory.show(self.place_of(vector), 0);
+    }
+}
+
+/// What the units can do with the interrupts of the devices.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Checks {
+    Nothing,
+    /// Only for CPUs with identifiers of 8 bits.
+    OnlyNarrow,
+    All,
+}
+
+impl Checks {
+    /// Of all of them at once.
+    pub fn of(table: &Remapping, units: impl Iterator<Item = Capabilities>) -> Self {
+        let (mut all, mut narrow) = (true, table.checks_interrupts());
+        for unit in units {
+            all &= unit.has_wide_ids();
+            narrow &= unit.checks_interrupts();
+        }
+        match (narrow, all && !table.avoids_x2apic()) {
+            (false, _) => Self::Nothing,
+            (true, false) => Self::OnlyNarrow,
+            (true, true) => Self::All,
+        }
+    }
+}
+
+/// How the interrupts of a computer work.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Mode {
+    pub is_x2apic: bool,
+    /// Whether each device can only send its own.
+    pub is_checked: bool,
+}
+
+impl Mode {
+    /// If the CPUs have x2APIC mode, and if the firmware left it on: then it can be impossible to go back.
+    pub fn choose(has_x2apic: bool, was_on: bool, checks: Checks) -> Self {
+        // For Intel, that mode needs units that know it (Intel SDM vol. 3A, 13.12.7).
+        let is_x2apic = has_x2apic && (was_on || checks == Checks::All);
+        let is_checked = checks == Checks::All || checks == Checks::OnlyNarrow && !is_x2apic;
+        Self { is_x2apic, is_checked }
     }
 }

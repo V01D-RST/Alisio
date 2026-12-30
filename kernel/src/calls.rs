@@ -32,7 +32,7 @@ use crate::waits::{Channel, Event, Reply};
 
 /// The thread that calls.
 pub struct Caller<'a> {
-    pub process: &'a Process,
+    pub process: &'a Arc<Process>,
     /// What it sees.
     pub view: &'a mut View,
     pub thread: &'a Thread,

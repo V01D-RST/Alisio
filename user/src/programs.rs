@@ -57,6 +57,7 @@ impl fmt::Display for Ending {
         match self.0 {
             Status::KILLED => write!(f, "was ended by another program"),
             Status::OUT_OF_MEMORY => write!(f, "ran out of memory"),
+            Status::DEVICE_FAILED => write!(f, "ended because its device tried something that it cannot do"),
             status if status == Status::exited(detail) => write!(f, "ended with code {detail}"),
             _ => write!(f, "failed with exception {detail}"),
         }

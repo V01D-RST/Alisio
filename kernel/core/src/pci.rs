@@ -41,6 +41,12 @@ impl Place {
     pub fn signature(self) -> u16 {
         u16::from(self.bus) << 8 | u16::from(self.device) << 3 | u16::from(self.function)
     }
+
+    /// The one with that [`Self::signature`].
+    pub fn signed(segment: u16, signature: u16) -> Self {
+        let [bus, rest] = signature.to_be_bytes();
+        Self { segment, bus, device: rest >> 3, function: rest & 0b111 }
+    }
 }
 
 impl fmt::Display for Place {
@@ -107,6 +113,8 @@ const POWER_MANAGEMENT: u8 = 0x01;
 const MESSAGES: u8 = 0x05;
 const PCI_EXPRESS: u8 = 0x10;
 const MESSAGE_TABLE: u8 = 0x11;
+/// Of the extended ones.
+const ACCESS_CONTROL: u16 = 0x0d;
 
 impl<C: Config> Function<C> {
     /// `None` if there is nothing, or it does not answer.
@@ -171,6 +179,36 @@ impl<C: Config> Function<C> {
             next = (capability >> 8) as u8;
         }
         None
+    }
+
+    /// Offset of one of those that only PCI Express has.
+    fn find_extended_capability(&self, wanted: u16) -> Option<u16> {
+        /// After the first 256 bytes.
+        const FIRST: u16 = 0x100;
+        let mut at = FIRST;
+        for _ in 0..(C::SIZE - FIRST) / 4 {
+            let capability = self.0.read(at);
+            if capability as u16 == wanted {
+                return Some(at);
+            }
+            at = (capability >> 20) as u16 & !3;
+            if at < FIRST {
+                break;
+            }
+        }
+        None
+    }
+
+    /// If it is a bridge, what the devices behind it send goes up to the unit that checks it, even if it is
+    /// for another of them (Access Control Services).
+    pub fn keep_apart(&self) {
+        // Of what it can do, and of what it does, 16 bits after: who sends each thing is who it says, and
+        // requests, answers and what never went through the unit go up.
+        const ALL: u32 = 1 << 0 | 1 << 2 | 1 << 3 | 1 << 4;
+        if let Some(at) = self.find_extended_capability(ACCESS_CONTROL) {
+            let control = self.0.read(at + 4);
+            self.0.write(at + 4, control | (control & ALL) << 16);
+        }
     }
 
     fn command(&self) -> u32 {

@@ -37,29 +37,33 @@ const fn driver(name: Name, number: u64, which: Which) -> Entry {
     Entry { drives: Some(which), ..service(name, number, &[LOG_SERVICE]) }
 }
 
-const TABLE: &[Entry] = &[
-    once(Name::new("client"), USES_DRIVERS, &[LOG_SERVICE, DRIVER, BROKEN, ABSENT]),
-    once(Name::new("witness"), NOTICES_NOTHING, &[LOG_SERVICE, COUNTER, DRIVER]),
-    driver(DRIVER, SERVES, MODEL),
-    driver(BROKEN, FAILS_AT_ONCE, CARD_MODEL),
-    driver(ABSENT, SERVES, Which::Model { vendor: 0x1234, model: 0xffff }),
-    service(COUNTER, COUNTS, &[LOG_SERVICE]),
-    services::LOG,
-];
+/// The devices also make mistakes if something checks what they do.
+const fn table(are_checked: bool) -> [Entry; 7] {
+    let client = USES_DRIVERS | (are_checked as u64) << DETAIL_SHIFT;
+    [
+        once(Name::new("client"), client, &[LOG_SERVICE, DRIVER, BROKEN, ABSENT]),
+        once(Name::new("witness"), NOTICES_NOTHING, &[LOG_SERVICE, COUNTER, DRIVER]),
+        driver(DRIVER, SERVES, MODEL),
+        driver(BROKEN, FAILS_AT_ONCE, CARD_MODEL),
+        driver(ABSENT, SERVES, Which::Model { vendor: 0x1234, model: 0xffff }),
+        service(COUNTER, COUNTS, &[LOG_SERVICE]),
+        services::LOG,
+    ]
+}
 
-pub fn manage_them(first: First) {
+pub fn manage_them(are_checked: bool, first: First) {
     let starter = Starter::new(&first, ARCHIVE, PLACE).expect("the kernel gives it");
     let before = open_handles();
-    manager::run(TABLE, starter, first.machine);
+    manager::run(&table(are_checked), starter, first.machine);
     assert_eq!(open_handles(), before);
     log!("self-test: nothing was left of the drivers");
 }
 
-pub fn be_one(what: u64, channel: Handle) {
+pub fn be_one(what: u64, detail: u64, channel: Handle) {
     let own = receive_own(channel).expect("whoever started this left them there");
     match what {
         SERVES => serve(&own, channel),
-        USES_DRIVERS => use_drivers(&own),
+        USES_DRIVERS => use_drivers(&own, detail != 0),
         NOTICES_NOTHING => notice_nothing(&own),
         _ => {
             let device = own.find(DEVICE).expect("the manager gives it");
@@ -76,6 +80,8 @@ const FACTORIAL: u8 = 1;
 const COPY: u8 = 2;
 /// Starts to copy, and fails like that.
 const COPY_AND_FAIL: u8 = 3;
+/// Reads one, and its device starts to write in the other one, but not where it was told.
+const COPY_WRONG: u8 = 4;
 
 fn serve(own: &Own, channel: Handle) {
     let edu =
@@ -91,6 +97,7 @@ fn serve(own: &Own, channel: Handle) {
                         continue;
                     }
                     (&[COPY], &[from, to]) => copy_pages(&edu, from, to, |()| ()).is_ok(),
+                    (&[COPY_WRONG], &[from, to]) => copy_wrong(&edu, from, to).is_ok(),
                     (&[COPY_AND_FAIL, how], &[from, to]) => {
                         copy_pages(&edu, from, to, |()| fail(how)).is_ok()
                     }
@@ -121,6 +128,23 @@ fn copy_pages(edu: &Edu, from: Handle, to: Handle, in_between: impl FnOnce(())) 
     in_between(());
     edu.wait_until_copied();
     Ok(())
+}
+
+fn copy_wrong(edu: &Edu, from: Handle, to: Handle) -> Result<(), Error> {
+    let mut from_address = [0];
+    let mut to_address = [0];
+    // SAFETY: whoever has sent them knows it.
+    let _from = unsafe { edu.device.lend(from, 0, Rights::READ, &mut from_address) }?;
+    // SAFETY: as above.
+    let _to = unsafe { edu.device.lend(to, 0, Rights::WRITE, &mut to_address) }?;
+    // SAFETY: the first one is lent to it. The other is not, and the IOMMU knows it.
+    unsafe {
+        edu.copy(from_address[0], false);
+        edu.start_copy(to_address[0] ^ 1 << 38, true);
+    }
+    loop {
+        _ = wait_any(&[], NEVER);
+    }
 }
 
 /// A page of this program, for others.
@@ -158,7 +182,7 @@ fn factorial(driver: &mut Service, number: u32) -> Result<u32, Failure> {
     Ok(u32::from_le_bytes(letter.bytes().try_into().expect("it is a number")))
 }
 
-fn use_drivers(own: &Own) {
+fn use_drivers(own: &Own, are_checked: bool) {
     let start = now();
     let mut driver = service_of(own, DRIVER);
     let [from, to] = [HERE, THERE].map(|place| Page::new(own, place));
@@ -172,9 +196,12 @@ fn use_drivers(own: &Own) {
 
         // When this knows that the driver has failed, its device does not touch this memory any more.
         fill(to.place, OLD);
+        let is_device = are_checked && round == 2;
         let how = [BY_MISTAKE, BY_ITSELF][round % 2];
-        assert_eq!(ask_to_copy(&mut driver, &[COPY_AND_FAIL, how], &from, &to), Err(Failure::Lost));
+        let what: &[u8] = if is_device { &[COPY_WRONG] } else { &[COPY_AND_FAIL, how] };
+        assert_eq!(ask_to_copy(&mut driver, what, &from, &to), Err(Failure::Lost));
         let has_finished = is_all(to.place, NEW);
+        assert!(!is_device || !has_finished, "the device was told to write in another place");
         assert!(has_finished || is_all(to.place, OLD), "it only wrote a part");
         was_in_time += u32::from(!has_finished);
         // The next one is using the same device by then.

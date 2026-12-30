@@ -15,7 +15,7 @@ mod unit;
 use alisio_abi::boot::PAGE_SIZE;
 
 pub use addresses::Addresses;
-pub use interrupts::Interrupts;
+pub use interrupts::{Checks, Interrupts, Mode};
 pub use scopes::{Care, look_after};
 pub use tables::{Access, Tables};
 pub use unit::{Attempt, Capabilities, Domain, Fault, Registers, Sight, Unfit, Unit};

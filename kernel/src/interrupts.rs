@@ -7,12 +7,11 @@ use alisio_abi::boot::PAGE_SIZE;
 use alisio_arch::apic::{self, IoApic, LocalApic};
 use alisio_arch::cpu;
 use alisio_kcore::acpi::{InterruptControllers, NmiInput};
-use alisio_kcore::cpu::{Cpu, Feature};
 
 use crate::console::println;
 use crate::lock::Lock;
 use crate::once::Once;
-use crate::{devices, memory, space, threads, time};
+use crate::{devices, iommu, memory, space, threads, time};
 
 /// Vector of the timer of each CPU.
 pub const TIMER: u8 = 0xf0;
@@ -20,6 +19,8 @@ pub const TIMER: u8 = 0xf0;
 const WAKE: u8 = 0xf1;
 /// Another CPU has removed memory from the space of the program that is here.
 const FORGET: u8 = 0xf2;
+/// An IOMMU has not let a device do something.
+pub const BLOCKED: u8 = 0xf3;
 /// Interrupts that went away before the CPU could ask which one they were.
 const SPURIOUS: u8 = 0xff;
 
@@ -68,12 +69,12 @@ pub static UNEXPECTED: AtomicU32 = AtomicU32::new(0);
 ///
 /// # Safety
 /// Only once, after `crash::catch_exceptions` and `memory::take_over`. `controllers` must be
-/// what the firmware says.
-pub unsafe fn start(controllers: &InterruptControllers, processor: &Cpu) -> &'static LocalApic {
+/// what the firmware says, and `is_x2apic` what `iommu::start` has chosen.
+pub unsafe fn start(controllers: &InterruptControllers, is_x2apic: bool) -> &'static LocalApic {
     // SAFETY: the kernel does not use the registers in any other way. If they are needed in
     // memory, they are mapped for good.
     let apic = unsafe {
-        if processor.has(Feature::X2apic) {
+        if is_x2apic {
             LocalApic::x2apic()
         } else {
             let registers = memory::map_device(LocalApic::physical_address(), PAGE_SIZE);
@@ -181,6 +182,7 @@ pub fn handle(vector: u8) {
         }
         WAKE => threads::on_interrupt(false),
         FORGET => space::forget_tables_here(),
+        BLOCKED => iommu::on_interrupt(),
         SPURIOUS => (),
         _ if devices::arrive(vector) => (),
         _ => {

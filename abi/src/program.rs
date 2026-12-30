@@ -451,6 +451,9 @@ impl Status {
     pub const KILLED: Self = Self(3 << 32);
     /// It wrote in a page that it shared with a copy, and there was no memory for another one.
     pub const OUT_OF_MEMORY: Self = Self(4 << 32);
+    /// One of the devices that it drives tried something that it cannot do, as using a memory that it was
+    /// not lent. See [`DRIVE`].
+    pub const DEVICE_FAILED: Self = Self(5 << 32);
 
     pub const fn exited(code: u32) -> Self {
         Self(1 << 32 | code as u64)

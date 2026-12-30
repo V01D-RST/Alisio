@@ -33,6 +33,12 @@ fn entry_for(table: u64, level: u32, address: u64) -> u64 {
 }
 
 impl Tables {
+    /// Pages that putting that many bytes somewhere can need, at most. Not counting the first one.
+    pub const fn most_pages(size: u64) -> u64 {
+        // At each level, one more at each end.
+        (size >> 21) + (size >> 30) + (size >> 39) + (size >> 48) + 4 * 2
+    }
+
     /// Nothing is anywhere. `None` without memory.
     pub fn new(levels: u32, memory: &mut impl Memory) -> Option<Self> {
         Some(Self { root: memory.take_table()?, levels })
