@@ -11,7 +11,7 @@
 mod messages;
 mod power;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 mod zones;
 
 use alloc::vec::Vec;
@@ -35,6 +35,11 @@ impl Place {
     /// Of its configuration, from that of bus 0 (Enhanced Configuration Access Mechanism).
     pub fn offset(self) -> u64 {
         u64::from(self.bus) << 20 | u64::from(self.device) << 15 | u64::from(self.function) << 12
+    }
+
+    /// How what it does is signed, in its segment (requester ID).
+    pub fn signature(self) -> u16 {
+        u16::from(self.bus) << 8 | u16::from(self.device) << 3 | u16::from(self.function)
     }
 }
 
@@ -126,18 +131,22 @@ impl<C: Config> Function<C> {
         self.header() & 0x7f != 0
     }
 
-    /// The bus behind this, if it is a bridge, and whether there can only be one device in it.
-    fn bus_behind(&self) -> Option<(u8, bool)> {
+    /// `None` if it is not a bridge, or of a kind that no computer of today has.
+    fn leads_to(&self) -> Option<Way> {
         const BRIDGE: u8 = 1;
         const ROOT_PORT: u32 = 4;
-        const SWITCH_PORT: u32 = 6;
+        const TO_SWITCH: u32 = 5;
+        const FROM_SWITCH: u32 = 6;
         if self.header() & 0x7f != BRIDGE {
             return None;
         }
         let bus = (self.0.read(BUSES) >> 8) as u8;
-        // One end of a cable. Some devices answer as if they were all those that fit in a bus.
         let kind = self.find_capability(PCI_EXPRESS).map(|at| self.0.read(at) >> 20 & 0xf);
-        Some((bus, matches!(kind, Some(ROOT_PORT | SWITCH_PORT))))
+        Some(Way {
+            bus,
+            has_one: matches!(kind, Some(ROOT_PORT | FROM_SWITCH)),
+            hides_who: !matches!(kind, Some(ROOT_PORT | TO_SWITCH | FROM_SWITCH)),
+        })
     }
 
     /// Offset of one of the things that it says that it can do.
@@ -174,6 +183,18 @@ impl<C: Config> Function<C> {
     }
 }
 
+/// Where a bridge leads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Way {
+    pub bus: u8,
+    /// It is one end of a cable, so there can only be one device. Some answer as if they were all those that
+    /// fit in a bus.
+    has_one: bool,
+    /// It can put its own name, or another, in what the devices behind it do (D51397-019, 3.12.1 and
+    /// 3.12.2).
+    pub hides_who: bool,
+}
+
 /// Something that [`find_all`] has found.
 pub struct Found<C> {
     pub place: Place,
@@ -181,6 +202,8 @@ pub struct Found<C> {
     pub identity: Identity,
     /// Position in the list of the bridge that leads to it.
     pub behind: Option<usize>,
+    /// If it is a bridge.
+    pub leads_to: Option<Way>,
 }
 
 /// All that there is in a group of buses, where the firmware left it. `config` says how to reach each
@@ -210,9 +233,9 @@ pub fn find_all<C: Config>(
                     // Without the first one there are no others, but there can be holes later.
                     if place.function == 0 { break } else { continue }
                 };
-                let (is_alone, bus) = (!function.has_others(), function.bus_behind());
-                next.extend(bus.map(|(bus, is_only_one)| (bus, Some(found.len()), is_only_one)));
-                found.push(Found { place, function, identity, behind });
+                let (is_alone, leads_to) = (!function.has_others(), function.leads_to());
+                next.extend(leads_to.map(|way| (way.bus, Some(found.len()), way.has_one)));
+                found.push(Found { place, function, identity, behind, leads_to });
                 if place.function == 0 && is_alone {
                     break;
                 }

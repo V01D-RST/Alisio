@@ -207,6 +207,8 @@ fn each_place_has_its_own_configuration() {
     assert_eq!(place(0, 1, 0).offset(), 0x8000);
     assert_eq!(place(1, 0, 0).offset(), 0x10_0000);
     assert_eq!(place(0xff, 0x1f, 7).offset(), 0xfff_f000);
+    assert_eq!(place(0x3b, 0x1f, 3).signature(), 0x3bfb);
+    assert_eq!(place(0, 2, 0).signature(), 0x10);
 }
 
 #[test]
@@ -226,31 +228,33 @@ fn a_device_says_what_it_is() {
 }
 
 /// A computer: what each place says, as its first words.
-struct Computer(BTreeMap<Place, BTreeMap<u16, u32>>);
+#[derive(Default)]
+pub struct Computer(BTreeMap<Place, BTreeMap<u16, u32>>);
 
 impl Computer {
-    const DEVICE: u32 = 0;
+    pub const DEVICE: u32 = 0;
     const SEVERAL: u32 = 0x80_0000;
 
-    fn add(&mut self, bus: u8, device: u8, function: u8, header: u32) -> &mut BTreeMap<u16, u32> {
+    pub fn add(&mut self, bus: u8, device: u8, function: u8, header: u32) -> &mut BTreeMap<u16, u32> {
         let id = u32::from(bus) << 24 | u32::from(device) << 16 | 0x8086;
         let words = BTreeMap::from([(0x00, id), (0x0c, header)]);
         self.0.entry(Place { segment: 0, bus, device, function }).insert_entry(words).into_mut()
     }
 
-    fn bridge(&mut self, bus: u8, device: u8, behind: u8) -> &mut BTreeMap<u16, u32> {
+    /// As those of the first ones, that say nothing of PCI Express.
+    pub fn bridge(&mut self, bus: u8, device: u8, behind: u8) -> &mut BTreeMap<u16, u32> {
         let words = self.add(bus, device, 0, 0x1_0000);
         words.insert(0x18, 0xff << 16 | u32::from(behind) << 8 | u32::from(bus));
         words
     }
 
-    /// As those of PCI Express, which only have one device behind.
-    fn port(&mut self, bus: u8, device: u8, behind: u8, kind: u32) {
+    /// One of PCI Express, of that kind.
+    pub fn port(&mut self, bus: u8, device: u8, behind: u8, kind: u32) {
         let words = self.bridge(bus, device, behind);
         words.extend([(0x04, 0x10_0000), (0x34, 0x40), (0x40, kind << 20 | 0x10)]);
     }
 
-    fn find_all(&self, buses: RangeInclusive<u8>) -> Vec<(u8, u8, u8, Option<usize>)> {
+    pub fn all(&self, buses: RangeInclusive<u8>) -> Vec<Found<Words<'_>>> {
         let mut asked = BTreeMap::new();
         let config = |place| {
             let times: &mut u32 = asked.entry(place).or_default();
@@ -258,12 +262,16 @@ impl Computer {
             assert_eq!(*times, 1, "{place} again");
             Some(Words(self.0.get(&place)))
         };
-        let found = find_all(0, buses, config);
+        find_all(0, buses, config)
+    }
+
+    fn find_all(&self, buses: RangeInclusive<u8>) -> Vec<(u8, u8, u8, Option<usize>)> {
+        let found = self.all(buses);
         found.iter().map(|f| (f.place.bus, f.place.device, f.place.function, f.behind)).collect()
     }
 }
 
-struct Words<'a>(Option<&'a BTreeMap<u16, u32>>);
+pub struct Words<'a>(Option<&'a BTreeMap<u16, u32>>);
 
 impl Config for Words<'_> {
     fn read(&self, offset: u16) -> u32 {
@@ -277,7 +285,7 @@ impl Config for Words<'_> {
 
 #[test]
 fn all_the_functions_of_a_bus_are_found() {
-    let mut computer = Computer(BTreeMap::new());
+    let mut computer = Computer::default();
     computer.add(0, 0, 0, Computer::DEVICE);
     computer.add(0, 0, 1, Computer::DEVICE); // it does not say that it has more than one
     computer.add(0, 2, 1, Computer::SEVERAL); // without the first there are no others
@@ -293,7 +301,7 @@ fn all_the_functions_of_a_bus_are_found() {
 
 #[test]
 fn bridges_lead_to_other_buses() {
-    let mut computer = Computer(BTreeMap::new());
+    let mut computer = Computer::default();
     computer.bridge(0, 1, 5);
     computer.add(0, 2, 0, Computer::DEVICE);
     computer.bridge(5, 3, 6);
@@ -310,7 +318,7 @@ fn bridges_lead_to_other_buses() {
 #[test]
 fn a_cable_only_has_one_device() {
     for (kind, count) in [(4, 1), (6, 1), (5, 2), (7, 2)] {
-        let mut computer = Computer(BTreeMap::new());
+        let mut computer = Computer::default();
         computer.port(0, 0, 1, kind);
         computer.add(1, 0, 0, Computer::DEVICE);
         computer.add(1, 1, 0, Computer::DEVICE);
@@ -319,8 +327,33 @@ fn a_cable_only_has_one_device() {
 }
 
 #[test]
+fn says_where_each_bridge_leads_and_whether_it_hides_who_is_there() {
+    let mut computer = Computer::default();
+    computer.add(0, 0, 0, Computer::DEVICE);
+    computer.bridge(0, 1, 9);
+    for kind in 4..=8 {
+        computer.port(0, kind, kind, kind.into());
+    }
+    let found: Vec<_> = computer.all(0..=0).iter().map(|found| found.leads_to).collect();
+    let way = |bus, has_one, hides_who| Some(Way { bus, has_one, hides_who });
+    // Ports of the computer, and both ends of a switch. What is behind the others can be of the old buses.
+    assert_eq!(
+        found,
+        [
+            None,
+            way(9, false, true),
+            way(4, true, false),
+            way(5, false, false),
+            way(6, true, false),
+            way(7, false, true),
+            way(8, false, true)
+        ]
+    );
+}
+
+#[test]
 fn bridges_that_lead_back_do_not_matter() {
-    let mut computer = Computer(BTreeMap::new());
+    let mut computer = Computer::default();
     computer.bridge(0, 1, 0); // also what one says that the firmware did not prepare
     computer.bridge(0, 2, 1);
     computer.bridge(0, 3, 1);
@@ -653,7 +686,7 @@ fn nonsense_does_not_matter() {
             }
         }
         let function = Function(&model);
-        function.bus_behind();
+        function.leads_to();
         function.zone_addresses();
         let _ = function
             .messages(&function.zone_addresses().map(|a| a.map(|address| Zone { address, size: 64 })));

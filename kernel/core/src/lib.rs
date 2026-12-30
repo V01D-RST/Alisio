@@ -15,6 +15,7 @@ mod growing;
 pub mod handles;
 #[cfg(test)]
 mod interleavings;
+pub mod iommu;
 pub mod locks;
 pub mod log_codes;
 pub mod memory;

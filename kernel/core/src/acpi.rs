@@ -2,11 +2,16 @@
 //!
 //! The tables come from the firmware: every length and address in them is checked before use.
 
+mod dmar;
 mod madt;
 mod mcfg;
 
+pub use dmar::{Remapping, Reserved, Scope, UnitPlace};
 pub use madt::{InterruptControllers, NmiInput, Processor};
 pub use mcfg::ConfigurationSpace;
+
+#[cfg(test)]
+pub(crate) use dmar::tests as dmar_tests;
 
 /// Clock of the power management timer, in Hz (4.8.3.3).
 pub const TIMER_HZ: u32 = 3_579_545;
@@ -81,6 +86,11 @@ pub fn configuration_spaces<'a>(
     memory: impl Fn(u64, usize) -> Option<&'a [u8]>,
 ) -> impl Iterator<Item = ConfigurationSpace> {
     find_table(root, b"MCFG", memory).into_iter().flat_map(mcfg::parse)
+}
+
+/// What there is about the IOMMUs, as [`fixed_description`].
+pub fn remapping<'a>(root: u64, memory: impl Fn(u64, usize) -> Option<&'a [u8]>) -> Option<Remapping<'a>> {
+    find_table(root, b"DMAR", memory).map(Remapping::parse)
 }
 
 /// The signatures of all the intact tables in the list, as [`fixed_description`].
