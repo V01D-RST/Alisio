@@ -4,7 +4,7 @@
 use alloc::vec::Vec;
 use core::hint::spin_loop;
 use core::ops::Range;
-use core::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU8, AtomicU16, AtomicU32, AtomicU64, Ordering};
 
 use alisio_abi::boot::PAGE_SIZE;
 use alisio_arch::cpu;
@@ -12,6 +12,7 @@ use alisio_arch::machine_check::{self, HardwareError};
 use alisio_kcore::cpu::Cpu;
 use alisio_kcore::protection::Protection;
 
+use crate::accounts::AccountId;
 use crate::lock::Lock;
 use crate::once::Once;
 use crate::stack::Stacks;
@@ -57,8 +58,12 @@ pub struct PerCpu {
     pub ticks: Ticks,
     /// Where the stack that it is using starts.
     pub stack_start: AtomicU64,
-    /// Where the stack of a thread that has just ended here starts, until nobody uses it. Or 0.
+    /// The account of the thread that is here: see `accounts`.
+    pub account: AtomicU16,
+    /// Where the stack of a thread that has just ended here starts, until nobody uses it, and who pays
+    /// for it. Or 0.
     pub ended_stack: AtomicU64,
+    pub ended_owner: AtomicU16,
     /// What it had to say when it stopped.
     hardware_error: Lock<Option<HardwareError>>,
 }
@@ -81,7 +86,9 @@ impl PerCpu {
             forget_asked: AtomicU64::new(0),
             forget_done: AtomicU64::new(0),
             ticks: Ticks::new(),
+            account: AtomicU16::new(AccountId::KERNEL.number()),
             ended_stack: AtomicU64::new(0),
+            ended_owner: AtomicU16::new(AccountId::KERNEL.number()),
             hardware_error: Lock::new(None),
         }
     }

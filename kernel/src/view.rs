@@ -87,24 +87,23 @@ impl View {
         result
     }
 
-    /// After a page fault of the program of this process. Whether it can try again, because one of the
-    /// spaces does let it do that.
-    pub fn solve(&mut self, address: u64, error_code: u64) -> bool {
+    /// After a page fault of the program of this process. If there is no error, it can try again: one of
+    /// the spaces does let it do that.
+    pub fn solve(&mut self, address: u64, error_code: u64) -> Result<(), Error> {
         if is_write_to_protected(error_code) {
-            self.space_with(address, 1).is_ok_and(|space| space.allow_write(address).is_ok())
+            self.space_with(address, 1)?.allow_write(address)
         } else {
             self.complete(address)
         }
     }
 
-    /// Whether the tables did not know about something that one of the spaces may have there.
-    fn complete(&mut self, address: u64) -> bool {
-        let Some(guest) = &self.guest else { return false };
-        if !ADDRESSES.contains(&address) {
-            return false;
-        }
+    /// Something that one of the spaces may have there, and the tables did not know about it.
+    fn complete(&mut self, address: u64) -> Result<(), Error> {
+        let guest = self.guest.as_ref().filter(|_| ADDRESSES.contains(&address));
+        let guest = guest.ok_or(Error::BAD_ADDRESS)?;
         let entry = entry_of(address);
-        guest.root.complete(entry, if entry == UPPER_ENTRY { &self.own } else { &guest.space })
+        let space = if entry == UPPER_ENTRY { &self.own } else { &guest.space };
+        guest.root.complete(entry, space).then_some(()).ok_or(Error::BAD_ADDRESS)
     }
 
     /// Where a part of the memory is. It must be in one of the two spaces.

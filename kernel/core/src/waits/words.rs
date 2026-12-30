@@ -1,6 +1,7 @@
 //! Waiting for a word of memory to change. There can be as many words as bytes, so only those that
 //! somebody waits for have a place, and they share a few locks.
 
+use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
 use alloc::collections::btree_map::Entry;
 use alloc::sync::Arc;
@@ -20,7 +21,8 @@ pub const BUCKETS: usize = 256;
 #[repr(align(64))]
 pub struct Bucket<W: World> {
     key: Key,
-    places: BTreeMap<Word, Place<W>>,
+    /// The list is of all, and each place, of the first one that waits there.
+    places: BTreeMap<Word, Box<Place<W>>>,
 }
 
 struct Place<W: World> {
@@ -40,8 +42,14 @@ impl<W: World> Bucket<W> {
         self.places.get(&word)?.line.first().cloned()
     }
 
-    fn add(&mut self, word: Word, spot: Spot<W>) -> &mut Place<W> {
-        let place = self.places.entry(word).or_insert_with(|| Place { line: Line::new(), debt: Debt::new() });
+    fn add(&mut self, word: Word, spot: Spot<W>, world: &W) -> &mut Place<W> {
+        let place = match self.places.entry(word) {
+            Entry::Occupied(place) => place.into_mut(),
+            Entry::Vacant(vacant) => {
+                let place = Box::new(Place { line: Line::new(), debt: Debt::new() });
+                world.reserve_for_all(|| vacant.insert(place))
+            }
+        };
         place.line.add(&mut self.key, spot.clone());
         spot.entry().links.get_mut(&mut self.key).word = Some(word);
         place
@@ -98,7 +106,7 @@ impl<W: World> Waits<'_, W> {
         }
         if enters {
             entry.bucket.store(number, Ordering::Relaxed);
-            let place = bucket.add(*word, Spot { wait: wait.clone(), index });
+            let place = bucket.add(*word, Spot { wait: wait.clone(), index }, &self.world);
             if wait.is_for_one() {
                 let loans = &mut self.loans();
                 place.debt.set_owner(owner.as_ref(), loans);
@@ -211,7 +219,7 @@ impl<W: World> Waits<'_, W> {
                 continue;
             }
             spot.entry().bucket.store(last, Ordering::Relaxed);
-            let place = buckets.to().add(to, spot.clone());
+            let place = buckets.to().add(to, spot.clone(), &self.world);
             drop(state);
             if spot.wait.is_for_one() {
                 place.debt.lend(&spot.wait.waiter, &mut self.loans());

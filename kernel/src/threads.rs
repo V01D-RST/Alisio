@@ -15,6 +15,7 @@ pub use alisio_kcore::scheduler::ThreadId;
 use alisio_kcore::scheduler::{Held, Importance, Place, Scheduler, World};
 use alisio_paging::MapError;
 
+use crate::accounts::{self, AccountId, Resource};
 use crate::lock::{self, Counted, Counts, Lock};
 use crate::once::Once;
 use crate::program::Presence;
@@ -22,14 +23,23 @@ use crate::{cpus, interrupts, memory, stack, time};
 
 /// Its locks can be dropped in any order, so it is only used with interrupts off.
 static SCHEDULER: Once<Scheduler<Kernel>> = Once::new();
-static STACKS: Lock<Stacks> = Lock::new(Stacks { free: Vec::new(), count: 0 });
+static STACKS: Lock<Stacks> = Lock::new(Stacks { free: Vec::new(), empty: Vec::new(), count: 0 });
 
+/// Where stacks start. There is always room in both lists for all of them.
 struct Stacks {
-    /// Of threads that ended. There is always room here for all of them.
-    free: Vec<Range<u64>>,
-    /// How many there are, in total.
+    /// Of threads that ended.
+    free: Vec<u64>,
+    /// Places without memory.
+    empty: Vec<u64>,
+    /// How many places there are, with stacks that are in use or not.
     count: usize,
 }
+
+/// Stacks that go back at once: all the CPUs have to forget them.
+const BATCH: usize = 16;
+
+/// There is no reason to keep more than these for other threads.
+pub const MOST_FREE_STACKS: usize = 3 * BATCH;
 
 struct Kernel;
 
@@ -58,6 +68,10 @@ struct Thread {
     /// Who waits until it ends.
     joiner: Option<ThreadId>,
     program: Option<ProgramThread>,
+    /// The current one, if it is not running: see `accounts`.
+    account: AccountId,
+    /// Who pays for the thread and its stack.
+    owner: AccountId,
 }
 
 /// The one that a thread is running.
@@ -79,18 +93,23 @@ struct Activity {
     alarm: Option<u64>,
 }
 
+/// Why there is not another thread.
 #[derive(Debug)]
-pub struct OutOfMemory;
+pub enum SpawnError {
+    OutOfMemory,
+    /// The group, or one that contains it, has as many as it can.
+    TooMany,
+}
 
-impl From<TryReserveError> for OutOfMemory {
+impl From<TryReserveError> for SpawnError {
     fn from(_: TryReserveError) -> Self {
-        Self
+        Self::OutOfMemory
     }
 }
 
-impl From<MapError> for OutOfMemory {
+impl From<MapError> for SpawnError {
     fn from(_: MapError) -> Self {
-        Self
+        Self::OutOfMemory
     }
 }
 
@@ -145,8 +164,34 @@ pub unsafe fn run(place: Place) -> ! {
     }
 }
 
-/// Starts a thread.
-pub fn spawn<F: FnOnce() + Send + 'static>(importance: Importance, job: F) -> Result<Handle, OutOfMemory> {
+/// Starts a thread of the kernel.
+pub fn spawn(importance: Importance, job: impl FnOnce() + Send + 'static) -> Result<Handle, SpawnError> {
+    spawn_for(AccountId::KERNEL, importance, job)
+}
+
+/// Starts a thread for which somebody else pays. The caller must have a `Room` there.
+pub fn spawn_for(
+    owner: AccountId,
+    importance: Importance,
+    job: impl FnOnce() + Send + 'static,
+) -> Result<Handle, SpawnError> {
+    accounts::try_charge(owner, Resource::Threads, 1).map_err(|_| SpawnError::TooMany)?;
+    accounts::charge(owner, Resource::Pages, stack::THREAD_PAGES);
+    // The kernel keeps its lists, and stacks for others.
+    accounts::under(AccountId::KERNEL, || add(owner, importance, job)).inspect_err(|_| give_back(owner))
+}
+
+/// What [`spawn_for`] charged for a thread that is not there any more.
+fn give_back(owner: AccountId) {
+    accounts::give_back(owner, Resource::Threads, 1);
+    accounts::give_back(owner, Resource::Pages, stack::THREAD_PAGES);
+}
+
+fn add<F: FnOnce() + Send + 'static>(
+    owner: AccountId,
+    importance: Importance,
+    job: F,
+) -> Result<Handle, SpawnError> {
     const { assert!(size_of::<F>() <= 1024, "it would take too much of the stack") };
     let stack = new_stack()?;
     // The job goes at the end of the stack, because boxes stop the kernel if there is no
@@ -158,8 +203,15 @@ pub fn spawn<F: FnOnce() + Send + 'static>(importance: Importance, job: F) -> Re
         place.write(job);
         context::prepare(place.cast(), begin::<F>, place)
     };
-    let thread =
-        Thread { stack_pointer, stack: stack.clone(), has_ended: false, joiner: None, program: None };
+    let thread = Thread {
+        stack_pointer,
+        stack: stack.clone(),
+        has_ended: false,
+        joiner: None,
+        program: None,
+        account: owner,
+        owner,
+    };
     let added = lock::without_interrupts(|| scheduler().add(importance, thread, cpus::current().number));
     match added {
         Ok(id) => {
@@ -169,31 +221,57 @@ pub fn spawn<F: FnOnce() + Send + 'static>(importance: Importance, job: F) -> Re
         Err(e) => {
             // SAFETY: it has just been written there, and no thread will take it.
             drop(unsafe { place.read() });
-            STACKS.lock().free.push(stack);
+            STACKS.lock().free.push(stack.start);
             Err(e.into())
         }
     }
 }
 
-/// How many stacks there have been at once, at most: they are kept for other threads.
+/// How many stacks there are, and how many there have been at once.
 #[cfg(feature = "qemu")]
-pub fn stacks() -> usize {
-    STACKS.lock().count
+pub fn stacks() -> [usize; 2] {
+    let stacks = STACKS.lock();
+    [stacks.count - stacks.empty.len(), stacks.count]
 }
 
-fn new_stack() -> Result<Range<u64>, OutOfMemory> {
+fn new_stack() -> Result<Range<u64>, SpawnError> {
     let mut stacks = STACKS.lock();
-    if let Some(stack) = stacks.free.pop() {
-        return Ok(stack);
+    if let Some(start) = stacks.free.pop() {
+        return Ok(stack::starting_at(start));
     }
-    let number = stacks.count;
-    // They are never unmapped: other CPUs could still remember where they were.
-    stacks.free.try_reserve(number + 1)?;
-    stacks.count += 1;
+    let start = match stacks.empty.pop() {
+        Some(start) => start,
+        None => {
+            let number = stacks.count;
+            stacks.free.try_reserve(number + 1)?;
+            stacks.empty.try_reserve(number + 1)?;
+            stacks.count += 1;
+            stack::of_thread(number).start
+        }
+    };
     drop(stacks);
-    let stack = stack::of_thread(number);
-    memory::map_stack(&stack)?;
+    let stack = stack::starting_at(start);
+    memory::map_stack(&stack).inspect_err(|_| STACKS.lock().empty.push(start))?;
     Ok(stack)
+}
+
+/// If there are too many free stacks, gives back their memory. It waits for other CPUs, so nothing can
+/// be locked.
+fn give_back_stacks() {
+    loop {
+        let mut stacks = STACKS.lock();
+        let Some(rest) =
+            stacks.free.len().checked_sub(BATCH).filter(|rest| *rest >= MOST_FREE_STACKS - BATCH)
+        else {
+            return;
+        };
+        let mut batch = [0; BATCH];
+        batch.copy_from_slice(&stacks.free[rest..]);
+        stacks.free.truncate(rest);
+        drop(stacks);
+        memory::unmap_stacks(batch.map(stack::starting_at));
+        STACKS.lock().empty.extend(batch);
+    }
 }
 
 /// The first code of each thread.
@@ -213,11 +291,13 @@ extern "sysv64" fn begin<F: FnOnce()>(job: *mut F) -> ! {
     if let Some(joiner) = with(current(), end).expect("it is running") {
         wake(joiner);
     }
+    give_back_stacks();
     lock::without_interrupts(|| {
         let this = cpus::current();
         let (thread, held) = scheduler().exit(this.number, cpu::timestamp(), &mut call);
         // This is still using it, so whoever comes next will give it back.
         this.ended_stack.store(thread.stack.start, Ordering::Relaxed);
+        this.ended_owner.store(thread.owner.number(), Ordering::Relaxed);
         reschedule(held);
     });
     unreachable!("a thread that had ended is running");
@@ -383,18 +463,20 @@ fn reschedule(mut held: Held<'static, Kernel>) {
                 // SAFETY: the thread is still on this CPU, and interrupts are off.
                 unsafe { (*program.0).leave() };
             }
+            thread.account = AccountId::from_number(this.account.load(Ordering::Relaxed));
             &raw mut thread.stack_pointer
         }
         Some(None) => &raw mut nowhere,
     };
-    let (to, stack_start, program) = match next {
-        None => (idle_stack_pointer, this.stacks.main.start, None),
+    let (to, stack_start, program, account) = match next {
+        None => (idle_stack_pointer, this.stacks.main.start, None, AccountId::KERNEL),
         Some(id) => {
             let thread = held.thread(id).expect("a CPU only runs the threads that it has");
-            (thread.stack_pointer, thread.stack.start, thread.program)
+            (thread.stack_pointer, thread.stack.start, thread.program, thread.account)
         }
     };
     this.stack_start.store(stack_start, Ordering::Relaxed);
+    this.account.store(account.number(), Ordering::Relaxed);
     // SAFETY: `enter_program` was told so.
     unsafe { use_tables_of(program) };
     held.into_guard().leave_locked();
@@ -418,6 +500,7 @@ unsafe fn arrive() {
     let ended = this.ended_stack.load(Ordering::Relaxed);
     if ended != 0 {
         this.ended_stack.store(0, Ordering::Relaxed);
-        STACKS.lock().free.push(stack::starting_at(ended));
+        STACKS.lock().free.push(ended);
+        give_back(AccountId::from_number(this.ended_owner.load(Ordering::Relaxed)));
     }
 }

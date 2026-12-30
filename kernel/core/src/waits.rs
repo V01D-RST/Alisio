@@ -58,6 +58,11 @@ pub trait World: Locks {
     fn wake(&mut self, thread: Self::Thread);
     /// The same.
     fn set_importance(&mut self, thread: Self::Thread, importance: Importance);
+    /// Runs something whose memory is not of whoever waits: others may still need it when that one has
+    /// gone.
+    fn reserve_for_all<R>(&self, job: impl FnOnce() -> R) -> R {
+        job()
+    }
 }
 
 pub struct Message<W: World> {

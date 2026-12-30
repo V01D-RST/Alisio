@@ -15,6 +15,7 @@ use system::{call, exit, log};
 
 mod clones;
 mod failures;
+mod groups;
 mod guests;
 mod load;
 mod messages;
@@ -69,6 +70,7 @@ extern "sysv64" fn start(number: u64, given: u64) -> ! {
         FAILURES => failures::start_them(detail, own),
         GUESTS => guests::run_them(process, space),
         CLONES => clones::make_them(process, space),
+        GROUPS => groups::use_them(process, space),
         WAIT_FOR_EVER if detail == 0 => objects::be_a_child(objects::WAITS_FOR_NOTHING, 0, given),
         WAIT_FOR_EVER => messages::wait_for_answer(to_handle(0)),
         _ => panic!("nobody knows how to do {what}"),

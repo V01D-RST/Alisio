@@ -6,6 +6,7 @@ use core::ops::RangeInclusive;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use alisio_abi::program::*;
+use system::groups::OWN;
 use system::log;
 use system::messages::*;
 use system::objects::*;
@@ -299,7 +300,7 @@ fn share_with_another(space: Handle) {
     map(space, THERE, memory, 0, PAGE, RW).expect("nothing uses these addresses");
     let child = create_space().expect("there is memory");
     map(child, HERE, memory, 0, PAGE, RW).expect("the space is empty");
-    let child = start_child_in(child, space, SHARES, 0, None);
+    let child = start_child_in(OWN, child, space, SHARES, 0, None);
     count_together(THERE);
     wait_for(ConditionKind::ENDED, child, soon()).expect("it does the same as this one");
     assert_eq!(status(child), Ok(Status::exited(0)));

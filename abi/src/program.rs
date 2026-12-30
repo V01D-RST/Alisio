@@ -52,9 +52,12 @@ pub const CLOSE: u64 = 3;
 /// Handle [COPY], rights. Gives another handle to the same object with those rights, which the
 /// first one must have.
 pub const COPY: u64 = 4;
-/// Size, of up to 1 GiB. Gives a `Memory` full of zeros, which nobody sees yet.
+/// Size, of up to 1 GiB, and a group. Gives a `Memory` full of zeros, which nobody sees yet.
+///
+/// In this call, and in the others that get a group, it is the one that will pay for what the call
+/// gives: a handle [CONTROL], or 0 for that of this process.
 pub const CREATE_MEMORY: u64 = 5;
-/// Gives a `Space` with nothing in it.
+/// Group. Gives a `Space` with nothing in it. The group also pays for what it will need.
 pub const CREATE_SPACE: u64 = 6;
 /// Space [CONTROL], address, memory [READ and those of the access], offset in it, size, access.
 /// The access is some of READ, WRITE and EXECUTE. The first one must be there, and the other two
@@ -63,7 +66,8 @@ pub const CREATE_SPACE: u64 = 6;
 pub const MAP: u64 = 7;
 /// Space [CONTROL], address, size. Afterwards there is nothing there, even if there was not.
 pub const UNMAP: u64 = 8;
-/// Space [CONTROL]. Gives a `Process` that will see it, and that has no handles nor threads.
+/// Space [CONTROL], group. Gives a `Process` that will see it, and that has no handles nor threads. It
+/// will always be in that group.
 pub const CREATE_PROCESS: u64 = 9;
 /// Process [CONTROL], address of its code, end of its stack, number for `rdi`, handle to give it
 /// [SEND] or 0, and 0 for a thread that is as important as this one, or [`BACKGROUND`]. Gives a
@@ -72,9 +76,10 @@ pub const CREATE_PROCESS: u64 = 9;
 pub const START_THREAD: u64 = 10;
 /// This thread only. The program ends with its last one.
 pub const EXIT_THREAD: u64 = 11;
-/// Process [CONTROL]. Ends it, if it had not.
+/// Process or group [CONTROL]. Ends it, if it had not. For a group, this is to end all that it has inside,
+/// and nothing more can start there.
 pub const KILL: u64 = 12;
-/// Process or thread [WAIT]. Gives its [`Status`].
+/// Process, thread or group [WAIT]. Gives its [`Status`].
 pub const STATUS: u64 = 13;
 
 /// Nanoseconds since the computer was turned on. It never goes back.
@@ -140,12 +145,35 @@ pub const INTERRUPT: u64 = 26;
 /// them last left them, so a translator must not use them, or keep them somewhere.
 pub const ENTER: u64 = 27;
 
-/// Space [CONTROL]. Gives another `Space`, which has the same: see [`COPIED`], [`OMITTED`] and
+/// Space [CONTROL], group. Gives another `Space`, which has the same: see [`COPIED`], [`OMITTED`] and
 /// [`ZEROED`]. If somebody changes something at the same time, the new one can have it or not.
 pub const CLONE: u64 = 28;
 
+// All the processes are in some group. What they use counts for it, and also for those that contain it.
+
+/// Group. Gives another `Group`, inside that one, without limits of its own. It ends, as if with [`KILL`],
+/// when nobody has a handle to it.
+pub const CREATE_GROUP: u64 = 29;
+/// Group [CONTROL], [`MEMORY`] or [`THREADS`], how much it can have from here on, or [`NO_LIMIT`]. Nobody
+/// loses what they already have.
+pub const SET_LIMIT: u64 = 30;
+/// Group [WAIT], or 0 for that of this process, [`MEMORY`] or [`THREADS`], and [`USED`] or [`LIMIT`].
+pub const LOOK_AT_GROUP: u64 = 31;
+
 /// The highest number.
-pub const LAST_CALL: u64 = CLONE;
+pub const LAST_CALL: u64 = LOOK_AT_GROUP;
+
+/// How many groups can contain one, besides that of the first program.
+pub const MAX_DEPTH: usize = 8;
+/// In bytes: what programs have, and what the kernel needs for them. With almost all of it in use, a call
+/// can fail even if it needs less than what is left.
+pub const MEMORY: u64 = 0;
+pub const THREADS: u64 = 1;
+/// Now.
+pub const USED: u64 = 0;
+/// That of the group itself. Those that contain it have others.
+pub const LIMIT: u64 = 1;
+pub const NO_LIMIT: u64 = u64::MAX;
 
 /// For [`START_THREAD`]: work that nobody is waiting for.
 pub const BACKGROUND: u64 = 1;
@@ -153,7 +181,8 @@ pub const BACKGROUND: u64 = 1;
 /// has its own. The memory does not change, so WRITE is not needed for it. While nobody writes in a
 /// page, there is only one of it, and that is when it can still show what others write in the memory.
 ///
-/// Without memory for another page, whoever writes there fails.
+/// Without memory for another page, whoever writes there ends: see [`Status::OUT_OF_MEMORY`] and
+/// [`Reason::MEMORY`].
 pub const COPIED: u64 = 1 << 8;
 /// For [`MAP`]: the copies of the space have nothing there.
 pub const OMITTED: u64 = 2 << 8;
@@ -198,7 +227,7 @@ pub struct ConditionKind(pub u32);
 impl ConditionKind {
     /// Of an event.
     pub const ACTIVE: Self = Self(1);
-    /// Of a process or a thread.
+    /// Of a process, a thread or a group. A group has ended when nothing is left in it.
     pub const ENDED: Self = Self(2);
     /// Of a channel: there is a message, or there will never be one.
     pub const MESSAGE: Self = Self(3);
@@ -267,6 +296,9 @@ impl Reason {
     pub const FAULT: Self = Self(1);
     /// Somebody used [`INTERRUPT`]. The program had nothing to do with it.
     pub const INTERRUPT: Self = Self(2);
+    /// It wanted to write where it can, in a page that it shares with a copy, and there is no memory for
+    /// another one. It can go on once there is.
+    pub const MEMORY: Self = Self(3);
 }
 
 /// Messages that fit in each direction of a channel.
@@ -351,22 +383,25 @@ pub mod first_rights {
     pub const SPACE: Rights = ANY.and(Rights::CONTROL);
     pub const PROCESS: Rights = ANY.and(Rights::CONTROL).and(Rights::WAIT);
     pub const THREAD: Rights = ANY.and(Rights::CONTROL).and(Rights::WAIT);
+    pub const GROUP: Rights = ANY.and(Rights::CONTROL).and(Rights::WAIT);
     pub const EVENT: Rights = ANY.and(Rights::SIGNAL).and(Rights::WAIT);
     pub const CHANNEL: Rights = ANY.and(Rights::READ).and(Rights::WRITE).and(Rights::WAIT);
     /// There can only be one.
     pub const REPLY: Rights = Rights::SEND.and(Rights::WRITE).and(Rights::WAIT);
 }
 
-/// How a process or a thread is doing: why it ended in the upper half, and a detail in the lower.
+/// How a process, a thread or a group is doing: why it ended in the upper half, and a detail in the lower.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(transparent)]
 pub struct Status(pub u64);
 
 impl Status {
     pub const NOT_ENDED: Self = Self(0);
-    /// A thread never says anything else.
+    /// Threads and groups never say anything else.
     pub const ENDED: Self = Self::exited(0);
     pub const KILLED: Self = Self(3 << 32);
+    /// It wrote in a page that it shared with a copy, and there was no memory for another one.
+    pub const OUT_OF_MEMORY: Self = Self(4 << 32);
 
     pub const fn exited(code: u32) -> Self {
         Self(1 << 32 | code as u64)
@@ -396,15 +431,15 @@ impl Error {
     pub const WRONG_OBJECT: Self = Self(5);
     /// The handle does not allow it.
     pub const NO_PERMISSION: Self = Self(6);
-    /// There is none left for programs, or this one has too many handles.
+    /// There is none left for programs, or for the group, or this one has too many handles.
     pub const OUT_OF_MEMORY: Self = Self(7);
-    /// The process has ended, or is about to.
+    /// The process or the group has ended, or is about to.
     pub const ENDED: Self = Self(8);
     /// It was not ready before the limit.
     pub const TIMED_OUT: Self = Self(9);
     /// Somebody interrupted this thread.
     pub const INTERRUPTED: Self = Self(10);
-    /// The channel has no room for more messages.
+    /// There cannot be more: messages in the channel, threads in the group, or groups that contain it.
     pub const FULL: Self = Self(11);
     /// The other side of the channel is closed, or there will be no answer, or nobody wants it.
     pub const CLOSED: Self = Self(12);

@@ -4,6 +4,7 @@
 
 extern crate alloc;
 
+pub mod accounts;
 pub mod acpi;
 pub mod clock;
 pub mod cmdline;

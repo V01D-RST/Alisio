@@ -147,6 +147,11 @@ impl Machine {
         self.ask(at!(guest_store), value, address);
     }
 
+    /// The same, when it may not end in a call.
+    pub fn try_to_store(&mut self, address: u64, value: u64) -> Reason {
+        self.go(at!(guest_store), value, 0, address)
+    }
+
     /// Adds 1 in `address`, that many times.
     pub fn add(&mut self, address: u64, times: u64) {
         self.ask(at!(guest_add), times, address);

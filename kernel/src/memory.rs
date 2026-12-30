@@ -3,20 +3,23 @@
 
 use core::ops::Range;
 use core::ptr::NonNull;
-use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU16, AtomicU32, AtomicU64, Ordering};
 
 use alisio_abi::boot::{BootInfo, DIRECT_MAP_BASE, FRAMEBUFFER_BASE, MemoryRegion, PAGE_SIZE, ram_ranges};
 use alisio_arch::cpu;
 use alisio_heap::PageSource;
+use alisio_kcore::accounts::PageOwners;
 use alisio_kcore::cpu::{Cpu, Feature};
 use alisio_kcore::memory::without;
 use alisio_kcore::page_allocator::{LOWEST, Layout, PageAllocator};
 use alisio_kcore::page_users::PageUsers;
-use alisio_paging::{Access, Caching, FrameSource, MapError, PageTables, for_each_table};
+use alisio_paging::{Access, Caching, FrameSource, MapError, PageTables, find, for_each_table};
 
+use crate::accounts::{self, AccountId, Resource};
 use crate::console::println;
 use crate::lock::Lock;
 use crate::once::Once;
+use crate::space;
 use crate::stack::Stacks;
 
 const DATA: Access = Access { user: false, writable: true, executable: false, caching: Caching::Normal };
@@ -33,6 +36,35 @@ static USERS: Once<PageUsers> = Once::new();
 
 pub fn page_users() -> &'static PageUsers<'static> {
     USERS.get().expect("it is ready before there are programs")
+}
+
+/// Who each block of pages is charged to. For those that are free, it says that it is the kernel.
+static OWNERS: Once<PageOwners> = Once::new();
+
+/// Of the block that the kernel sees there.
+pub fn owner_of(block: NonNull<u8>) -> AccountId {
+    let address = block.as_ptr() as u64 - DIRECT_MAP_BASE;
+    OWNERS.get().map_or(AccountId::KERNEL, |owners| owners.of(address))
+}
+
+/// A block of pages for somebody. It has to be charged apart.
+fn allocate(pages: &mut PageAllocator, order: usize, owner: AccountId) -> Option<u64> {
+    let block = pages.allocate(order)?;
+    if owner != AccountId::KERNEL {
+        OWNERS.get().expect("nobody else has an account before").set(block, owner);
+    }
+    Some(block)
+}
+
+/// Gives it back, whoever has it.
+fn free(pages: &mut PageAllocator, block: u64, order: usize) {
+    if let Some(owners) = OWNERS.get()
+        && owners.of(block) != AccountId::KERNEL
+    {
+        accounts::give_back(owners.of(block), Resource::Pages, 1 << order);
+        owners.set(block, AccountId::KERNEL);
+    }
+    pages.free(block, order).expect("memory freed twice");
 }
 
 /// Physical address of the kernel's own page tables. Programs have others.
@@ -86,8 +118,11 @@ fn has_room(pages: &PageAllocator, wanted: u64) -> bool {
 
 /// A promise that some pages will be there. Whatever is done for a program has one before it uses
 /// any memory: if everybody checked what is free and then took it, together they could leave
-/// nothing for the kernel.
-pub struct Room(u64);
+/// nothing for the kernel. It is charged to the current account, so nobody goes over their limit either.
+pub struct Room {
+    account: AccountId,
+    count: u64,
+}
 
 #[cfg(feature = "qemu")]
 pub fn promised() -> u64 {
@@ -95,17 +130,25 @@ pub fn promised() -> u64 {
 }
 
 impl Room {
-    /// The most that a call needs for small things: the stack of a thread, page tables, objects,
-    /// and lists of up to 32 KiB. [`KernelPages`] looks after larger ones.
-    pub const SMALL: u64 = 32;
+    /// The most that a call needs for small things: the stack of a thread or a few page tables, two lists
+    /// of up to 32 KiB, and four new blocks of the heap. [`KernelPages`] looks after larger ones.
+    pub const SMALL: u64 = 40;
 
-    /// `None` if that would leave the kernel without what is only for it.
+    /// `None` if that is more than what the account can have, or if it would leave the kernel without
+    /// what is only for it.
     pub fn new(count: u64) -> Option<Self> {
+        let account = accounts::current();
+        accounts::try_charge(account, Resource::Pages, count).ok()?;
         let pages = PAGES.lock();
-        has_room(pages.as_ref()?, count).then(|| {
+        let has_room = pages.as_ref().is_some_and(|pages| has_room(pages, count));
+        if has_room {
             PROMISED.fetch_add(count, Ordering::Relaxed);
-            Self(count)
-        })
+        }
+        drop(pages);
+        if !has_room {
+            accounts::give_back(account, Resource::Pages, count);
+        }
+        has_room.then(|| Self { account, count })
     }
 
     /// One of the pages, empty. There are always as many as were promised.
@@ -127,9 +170,11 @@ impl Room {
 
     /// With whatever it had.
     fn take(&mut self) -> u64 {
-        self.0 = self.0.checked_sub(1).expect("more pages than were promised");
+        self.count = self.count.checked_sub(1).expect("more pages than were promised");
         let mut pages = PAGES.lock();
-        let page = pages.as_mut().and_then(|pages| pages.allocate(0)).expect("it was promised");
+        // It has already been charged.
+        let page =
+            pages.as_mut().and_then(|pages| allocate(pages, 0, self.account)).expect("it was promised");
         PROMISED.fetch_sub(1, Ordering::Relaxed);
         page
     }
@@ -137,25 +182,28 @@ impl Room {
 
 impl Drop for Room {
     fn drop(&mut self) {
-        PROMISED.fetch_sub(self.0, Ordering::Relaxed);
+        PROMISED.fetch_sub(self.count, Ordering::Relaxed);
+        accounts::give_back(self.account, Resource::Pages, self.count);
     }
 }
 
 /// Gives back a page from [`Room::take_page`], or a page table.
 pub fn free_page(page: u64) {
-    let mut pages = PAGES.lock();
-    pages.as_mut().expect("it came from there").free(page, 0).expect("it is not free");
+    free(PAGES.lock().as_mut().expect("it came from there"), page, 0);
 }
 
 type Change<'a> = &'a mut PageTables<Frames<'a, 'static>>;
 
 /// Runs `change` on the kernel's own tables, which are the same for all the CPUs. It may add to
-/// them, because no CPU remembers that something was missing, but not change what is there.
+/// them, because no CPU remembers that something was missing. If it removes something, the CPUs still
+/// remember it.
 fn with_tables(change: impl FnOnce(Change) -> Result<(), MapError>) -> Result<(), MapError> {
     // SAFETY: only whoever holds the lock changes them.
-    unsafe { change_tables(kernel_root(), change) }
+    accounts::under(AccountId::KERNEL, || unsafe { change_tables(kernel_root(), change) })
 }
 
+/// If more tables are needed, the current account pays for them.
+///
 /// # Safety
 /// `root` must be the root of valid tables that nobody else is changing, unless they are the
 /// kernel's own. The rest is as in [`with_tables`].
@@ -163,8 +211,9 @@ pub unsafe fn change_tables(
     root: u64,
     change: impl FnOnce(Change) -> Result<(), MapError>,
 ) -> Result<(), MapError> {
+    let owner = accounts::current();
     let mut pages = PAGES.lock();
-    let frames = Frames(pages.as_mut().ok_or(MapError::OutOfMemory)?);
+    let frames = Frames { pages: pages.as_mut().ok_or(MapError::OutOfMemory)?, owner };
     // SAFETY: promised by the caller. The lock protects the kernel's own.
     change(&mut unsafe { PageTables::open(root, frames, false) })
 }
@@ -187,7 +236,7 @@ pub fn map_device(address: u64, size: u64) -> Result<*mut u32, MapError> {
     Ok(direct_map(address).cast())
 }
 
-/// Puts memory where a stack goes, for good. Its size must be a power of 2, and a single table
+/// Puts memory where a stack goes. Its size must be a power of 2, and a single table
 /// must be enough for it.
 pub fn map_stack(stack: &Range<u64>) -> Result<(), MapError> {
     let len = stack.end - stack.start;
@@ -206,6 +255,24 @@ pub fn map_stack(stack: &Range<u64>) -> Result<(), MapError> {
     })
 }
 
+/// Takes away what [`map_stack`] put in those places. It waits for other CPUs, so nothing can be locked.
+/// Nothing can be using them.
+pub fn unmap_stacks<const N: usize>(stacks: [Range<u64>; N]) {
+    let blocks = stacks.map(|stack| {
+        let size = stack.end - stack.start;
+        // SAFETY: nobody frees the kernel's tables, and nobody else changes this part of them.
+        let first = unsafe { find(kernel_root(), direct_map, stack.start) }.expect("it is mapped");
+        with_tables(|tables| tables.unmap(stack.start, size)).expect("there are only small pages");
+        (first.phys, (size / PAGE_SIZE).ilog2() as usize)
+    });
+    space::make_cpus_forget(|_| true);
+    let mut pages = PAGES.lock();
+    let pages = pages.as_mut().expect("they came from there");
+    for (block, order) in blocks {
+        pages.free(block, order).expect("nobody uses it");
+    }
+}
+
 /// Prepares page tables for a CPU that is starting: everything that the kernel sees, and also
 /// the page at `code`, executable, at its own physical address.
 ///
@@ -214,7 +281,8 @@ pub fn map_stack(stack: &Range<u64>) -> Result<(), MapError> {
 /// [`unmap_startup`], or after the kernel changes its own.
 pub unsafe fn map_startup(root: u64, code: u64) -> Result<(), MapError> {
     let mut pages = PAGES.lock();
-    let frames = Frames(pages.as_mut().ok_or(MapError::OutOfMemory)?);
+    let pages = pages.as_mut().ok_or(MapError::OutOfMemory)?;
+    let frames = Frames { pages, owner: AccountId::KERNEL };
     let ours = direct_map(kernel_root());
     // SAFETY: the page is for this use, and an empty table is valid.
     unsafe {
@@ -263,6 +331,14 @@ unsafe fn free_memory(regions: &[MemoryRegion]) -> PageAllocator<'static> {
         core::slice::from_raw_parts(start, count)
     };
     USERS.set(PageUsers(users));
+    let (address, count) = layout.owners();
+    // SAFETY: the same, in another part.
+    let owners = unsafe {
+        let start: *mut AtomicU16 = direct_map(address).cast();
+        start.write_bytes(0, count);
+        core::slice::from_raw_parts(start, count)
+    };
+    OWNERS.set(PageOwners(owners));
     PageAllocator::new(regions, &layout, storage)
 }
 
@@ -274,7 +350,8 @@ fn build_tables(
     pages: &mut PageAllocator,
     processor: &Cpu,
 ) -> Result<u64, MapError> {
-    let mut tables = PageTables::new(Frames(pages), processor.has(Feature::HugePages))?;
+    let mut tables =
+        PageTables::new(Frames { pages, owner: AccountId::KERNEL }, processor.has(Feature::HugePages))?;
     let image = info.kernel_image;
     for ram in ram_ranges(regions) {
         // Not the kernel: it would be a way around the permissions of its own mapping.
@@ -323,8 +400,16 @@ fn kernel_parts() -> impl Iterator<Item = (Range<u64>, Access)> {
         .chain(Stacks::of_first_cpu().all().map(|stack| (stack, DATA)))
 }
 
-/// [`PAGES`], as the heap needs them.
-pub struct KernelPages;
+/// [`PAGES`], as the heap of an account needs them.
+pub struct KernelPages {
+    owner: AccountId,
+}
+
+impl KernelPages {
+    pub const fn of(owner: AccountId) -> Self {
+        Self { owner }
+    }
+}
 
 /// Blocks of up to 32 KiB can use what is only for the kernel.
 const LARGEST_NEEDED: usize = 3;
@@ -333,31 +418,43 @@ const LARGEST_NEEDED: usize = 3;
 // them are in the direct map.
 unsafe impl PageSource for KernelPages {
     fn allocate(&mut self, order: usize) -> Option<NonNull<u8>> {
-        let mut pages = PAGES.lock();
-        let pages = pages.as_mut()?;
         // What needs so much is a list that depends on programs. Whoever asks for it can go on
         // without it, unlike with smaller blocks.
-        if order > LARGEST_NEEDED && !has_room(pages, 1 << order) {
-            return None;
+        let is_needed = order <= LARGEST_NEEDED;
+        let count = 1 << order;
+        match is_needed {
+            true => accounts::charge(self.owner, Resource::Pages, count),
+            false => accounts::try_charge(self.owner, Resource::Pages, count).ok()?,
         }
-        NonNull::new(direct_map(pages.allocate(order)?).cast())
+        let mut pages = PAGES.lock();
+        let pages = pages.as_mut().filter(|pages| is_needed || has_room(pages, count));
+        let block = pages.and_then(|pages| allocate(pages, order, self.owner));
+        if block.is_none() {
+            accounts::give_back(self.owner, Resource::Pages, count);
+        }
+        NonNull::new(direct_map(block?).cast())
     }
 
     unsafe fn free(&mut self, block: NonNull<u8>, order: usize) {
         let address = block.as_ptr() as u64 - DIRECT_MAP_BASE;
         if let Some(pages) = &mut *PAGES.lock() {
-            pages.free(address, order).expect("memory freed twice");
+            free(pages, address, order);
         }
     }
 }
 
-pub struct Frames<'a, 'b>(&'a mut PageAllocator<'b>);
+pub struct Frames<'a, 'b> {
+    pages: &'a mut PageAllocator<'b>,
+    owner: AccountId,
+}
 
 // SAFETY: the allocator hands out each page of RAM once, aligned, and here it is zeroed. All
 // of them are in the direct map, both the loader's and ours.
 unsafe impl FrameSource for Frames<'_, '_> {
     fn zeroed_frame(&mut self) -> Option<u64> {
-        let frame = self.0.allocate(0)?;
+        let frame = allocate(self.pages, 0, self.owner)?;
+        // Whoever asked for it had a `Room`.
+        accounts::charge(self.owner, Resource::Pages, 1);
         // SAFETY: as above.
         unsafe { direct_map(frame).cast::<u8>().write_bytes(0, PAGE_SIZE as usize) };
         Some(frame)

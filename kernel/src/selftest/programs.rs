@@ -17,6 +17,7 @@ use alisio_kcore::exception::Exception;
 use alisio_kcore::scheduler::Importance::Normal;
 use alisio_paging::{LARGE_PAGE_SIZE, Page, find, for_each_page};
 
+use crate::accounts;
 use crate::console::println;
 use crate::memory::{self, ONLY_FOR_KERNEL, PAGES, Room, direct_map};
 use crate::process::Ending;
@@ -45,6 +46,7 @@ pub fn run(test: &str, file: &'static [u8], others: &'static [u8]) {
         "messages" => messages,
         "guests" => guests,
         "clones" => clones,
+        "groups" => groups,
         "load" => load_waits,
         "loans" => |file| expect_success(load(file, LOANS, cpus::working().count() as u64).run()),
         "space" => space_at_once,
@@ -192,8 +194,10 @@ const DOUBTFUL: &[(&str, &[u8], [u64; 2])] = &[
 ];
 
 fn faults(file: &'static [u8]) {
-    let before = free_pages();
     let run = |code, detail| run_code(file, code, detail);
+    // The kernel keeps the list of the groups.
+    run(&[], 0);
+    let before = free_pages();
     let fails = |name: &str, code, detail| match run(code, detail) {
         Ending::Fault { cause, .. } => cause,
         ending => panic!("{name} {ending}"),
@@ -212,7 +216,7 @@ fn faults(file: &'static [u8]) {
     let is_right = match &sgdt {
         Ending::Fault { cause, .. } => hides_tables && cause.vector == PROTECTION,
         Ending::Exit(code) => !hides_tables && *code == SURVIVED,
-        Ending::Killed => false,
+        Ending::Killed | Ending::OutOfMemory => false,
     };
     assert!(is_right, "sgdt {sgdt}");
 
@@ -395,15 +399,19 @@ fn memory(file: &'static [u8]) {
 /// not count, because the kernel keeps some blocks of the heap. It also keeps the stacks of
 /// threads, but those are known.
 fn without_leaks(times: usize, job: impl Fn()) {
-    // Each stack has 8 pages, and a table is enough for many.
-    let used = || threads::stacks() as u64 * 8 + threads::stacks() as u64 / 16;
+    // Each stack has 8 pages, and a table is enough for many, but it stays there.
+    let used = || {
+        let [stacks, places] = threads::stacks().map(|count| count as u64);
+        stacks * 8 + places / 16
+    };
     job();
     let before = free_pages() + used();
     (0..times).for_each(|_| job());
     // Some programs may still be ending.
     let limit = cpu::timestamp() + time::ticks_in(10_000_000);
-    while before > free_pages() + used() + 32 {
-        assert!(cpu::timestamp() < limit, "{before} pages before, and {} after", free_pages() + used());
+    while before > free_pages() + used() + 32 || accounts::count() > 0 {
+        let (after, groups) = (free_pages() + used(), accounts::count());
+        assert!(cpu::timestamp() < limit, "{before} pages before, and {after} and {groups} groups after");
         threads::sleep(10_000);
     }
 }
@@ -418,7 +426,8 @@ fn objects(file: &'static [u8]) {
 
 /// Even if the threads take a while to notice.
 fn only_the_first_ending_counts(file: &[u8]) {
-    let Program { process, .. } = load(file, HELLO, 0);
+    // Its group ends with this.
+    let Program { process, group: _group, .. } = load(file, HELLO, 0);
     let space = process.join().unwrap();
     process.end(Ending::Exit(5));
     process.end(Ending::Killed);
@@ -571,6 +580,11 @@ fn clones(file: &'static [u8]) {
     println!("self-test: copies left nothing behind");
 }
 
+fn groups(file: &'static [u8]) {
+    without_leaks(2, || expect_success(load(file, GROUPS, 0).run()));
+    println!("self-test: groups left nothing behind");
+}
+
 const WRITABLE: Rights = Rights::READ.and(Rights::WRITE);
 
 /// A space with memory that each of its copies will have for itself.
@@ -639,13 +653,17 @@ fn copies_without_memory() {
     drop(kept);
     copy.write(addresses.start, &[1]).unwrap();
     // It fails in the middle of what others have already seen, and nothing stays.
-    let large = space_to_copy(HOARDERS..HOARDERS + 32 * (2 << 20));
+    let addresses = HOARDERS..HOARDERS + 32 * (2 << 20);
+    let large = space_to_copy(addresses.clone());
+    let memory = Arc::new(Memory::new(addresses.end - addresses.start).unwrap());
+    let after = addresses.end..addresses.end + memory.size();
+    large.map(after.clone(), &memory, 0, WRITABLE, WhenCloned::Copied).unwrap();
     let free = free_pages() - ONLY_FOR_KERNEL;
-    // Enough for the list of its pages, but not for the tables.
-    let kept = Room::new(free - 80).unwrap();
+    // Enough for one of them, but not for the other one.
+    let kept = Room::new(free - 150).unwrap();
     assert!(matches!(large.copy(), Err(Error::OUT_OF_MEMORY)));
     drop(kept);
-    large.write(HOARDERS, &[1]).unwrap();
+    [addresses.start, after.start].into_iter().for_each(|place| large.write(place, &[1]).unwrap());
     large.check_tables();
 }
 

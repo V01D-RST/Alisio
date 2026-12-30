@@ -39,6 +39,7 @@ const OTHERS_BASE: u64 = 0xffff_d000_0000_0000;
 /// Virtual address of the stacks of the threads.
 const THREADS_BASE: u64 = 0xffff_d800_0000_0000;
 const THREAD_SIZE: u64 = 32 * 1024;
+pub const THREAD_PAGES: u64 = THREAD_SIZE / PAGE_SIZE;
 
 /// Where the stack of a thread goes, with as much unmapped memory right below. The caller has
 /// to map it.

@@ -15,15 +15,18 @@ use alisio_kcore::exception::{Exception, PAGE_FAULT};
 use alisio_kcore::handles::HandleTable;
 use alisio_kcore::scheduler::{Importance, ThreadId};
 
+use crate::accounts::{self, AccountId};
 use crate::calls::{self, Caller};
 use crate::console::println;
+use crate::groups::{Group, OpenGroup};
 use crate::lock::Lock;
 use crate::program::{Others, Presence};
 use crate::space::{Memory, Space};
+use crate::threads::{self, SpawnError};
 use crate::view::View;
+use crate::waits;
 use crate::waits::{Channel, End, Event, Message, Parcel, Reply, Waiter};
 use crate::{cpus, interrupts};
-use crate::{threads, waits};
 
 /// What a handle can lead to.
 #[derive(Clone)]
@@ -35,6 +38,7 @@ pub enum Object {
     Event(Arc<Event>),
     Channel(Arc<Channel>),
     Reply(Arc<Reply>),
+    Group(Arc<OpenGroup>),
 }
 
 /// How a program ended.
@@ -46,6 +50,8 @@ pub enum Ending {
     Fault { cause: Exception, registers: Registers },
     /// Another one decided it.
     Killed,
+    /// It wrote in a page that it shared with a copy, and there was none for it.
+    OutOfMemory,
 }
 
 impl Ending {
@@ -54,6 +60,7 @@ impl Ending {
             Self::Exit(code) => Status::exited(*code),
             Self::Fault { cause, .. } => Status::failed(cause.vector as u8),
             Self::Killed => Status::KILLED,
+            Self::OutOfMemory => Status::OUT_OF_MEMORY,
         }
     }
 }
@@ -67,6 +74,7 @@ impl fmt::Display for Ending {
                 write!(f, "failed: {cause}\n{}", stop.frame(registers))
             }
             Self::Killed => write!(f, "was ended by another program"),
+            Self::OutOfMemory => write!(f, "ended because there was no memory for what it wrote"),
         }
     }
 }
@@ -98,7 +106,11 @@ impl fmt::Display for Name {
 }
 
 pub struct Process {
+    /// Never repeated.
+    pub id: u64,
     pub name: Name,
+    /// It pays for all that the process needs.
+    pub group: Arc<Group>,
     pub handles: Lock<HandleTable<Object>>,
     state: Lock<State>,
     /// So that its threads find out soon.
@@ -149,10 +161,12 @@ impl Thread {
 }
 
 impl Process {
-    /// Without threads nor handles, but with room for the first ones.
-    pub fn new(name: Name, space: Arc<Space>) -> Result<Self, Error> {
+    /// Without threads nor handles, but with room for the first ones. The current account must be that of
+    /// the group.
+    pub fn new(name: Name, space: Arc<Space>, group: Arc<Group>) -> Result<Arc<Self>, Error> {
         static LAST: AtomicU64 = AtomicU64::new(0);
-        let mut handles = HandleTable::new(LAST.fetch_add(1, Ordering::Relaxed));
+        let id = LAST.fetch_add(1, Ordering::Relaxed) + 1;
+        let mut handles = HandleTable::new(id);
         handles.reserve(1)?;
         let mut running = Vec::new();
         running.try_reserve(1).map_err(|_| Error::OUT_OF_MEMORY)?;
@@ -166,7 +180,15 @@ impl Process {
             waiter: None,
         };
         let (is_ending, over) = (AtomicBool::new(false), Arc::new(Event::new(false)));
-        Ok(Self { name, handles: Lock::new(handles), state: Lock::new(state), is_ending, over })
+        let (handles, state) = (Lock::new(handles), Lock::new(state));
+        let process = Arc::new(Self { id, name, group, handles, state, is_ending, over });
+        process.group.add_process(&process)?;
+        Ok(process)
+    }
+
+    /// Who pays for what it needs.
+    pub fn account(&self) -> AccountId {
+        self.group.account
     }
 
     /// Whether it was decided. Its threads must do nothing more for it.
@@ -204,7 +226,8 @@ impl Process {
             next = position;
         }
         // Whoever started the first one tells how it ended.
-        if matches!(ending, Ending::Fault { .. }) && self.name.number != 0 {
+        let is_strange = matches!(ending, Ending::Fault { .. } | Ending::OutOfMemory);
+        if is_strange && self.name.number != 0 {
             println!("{} {ending}", self.name);
         }
     }
@@ -248,6 +271,7 @@ impl Process {
         if let Some(waiter) = waiter {
             threads::wake(waiter);
         }
+        self.group.remove_process(self.id);
     }
 
     /// Waits until it is over. Only one thread of the kernel can do this.
@@ -276,8 +300,11 @@ impl Process {
             process.run(space, registers, &thread);
             process.leave(true);
         };
-        // If there is no memory, everything that the job had is dropped.
-        threads::spawn(importance, job).map(drop).map_err(|_| Error::OUT_OF_MEMORY)
+        // If there cannot be another thread, everything that the job had is dropped.
+        threads::spawn_for(self.account(), importance, job).map(drop).map_err(|error| match error {
+            SpawnError::OutOfMemory => Error::OUT_OF_MEMORY,
+            SpawnError::TooMany => Error::FULL,
+        })
     }
 
     /// Runs the program in this thread until it does not have to go on. `thread` is this one.
@@ -303,11 +330,20 @@ impl Process {
                     }
                 }
                 vector if interrupts::is_interrupt(vector) => (),
-                PAGE_FAULT if view.solve(fault_address, stop.error_code) => (),
                 vector => {
                     let error_code = stop.error_code;
-                    let cause = Exception { vector, error_code, fault_address, stack_guard: 0..0 };
-                    self.end(Ending::Fault { cause, registers: registers.clone() });
+                    let result = match vector {
+                        PAGE_FAULT => view.solve(fault_address, error_code),
+                        _ => Err(Error::BAD_ARGUMENT),
+                    };
+                    match result {
+                        Ok(()) => (),
+                        Err(Error::OUT_OF_MEMORY) => self.end(Ending::OutOfMemory),
+                        Err(_) => {
+                            let cause = Exception { vector, error_code, fault_address, stack_guard: 0..0 };
+                            self.end(Ending::Fault { cause, registers: registers.clone() });
+                        }
+                    }
                 }
             }
         }
@@ -324,9 +360,14 @@ impl Process {
     /// Runs the first thread in this one, and waits for the rest. There is nobody else to give the
     /// program anything, so it gets a channel with a message that has its process and its space, and
     /// maybe the archive with others.
-    pub fn run_first(self: Arc<Self>, mut registers: Registers, others: Option<Others>) -> Ending {
+    pub fn run_first(self: Arc<Self>, registers: Registers, others: Option<Others>) -> Ending {
+        accounts::under(self.account(), || self.clone().prepare_and_run(registers, others));
+        self.wait()
+    }
+
+    fn prepare_and_run(self: Arc<Self>, mut registers: Registers, others: Option<Others>) {
         // It may have been ended before it could start.
-        let Ok(space) = self.join() else { return self.wait() };
+        let Ok(space) = self.join() else { return };
         let [own, other] = End::pair().map(|end| Arc::new(Channel(end)));
         let mut objects = alloc::vec![
             (Object::Process(self.clone()), first_rights::PROCESS),
@@ -347,6 +388,12 @@ impl Process {
         registers.rsi = handle.map_err(|(_, e)| e).expect("there is room for one").0.into();
         self.run(space, registers, &Thread::new(Importance::Normal));
         self.leave(true);
-        self.wait()
+    }
+}
+
+impl Drop for Process {
+    fn drop(&mut self) {
+        // It may never have started.
+        self.group.remove_process(self.id);
     }
 }

@@ -10,6 +10,7 @@ use alisio_kcore::locks::{Key, Locks};
 use alisio_kcore::scheduler::{Importance, ThreadId};
 use alisio_kcore::waits::{self, BUCKETS, Bucket, Table, Waits, Word, WordSize, World};
 
+use crate::accounts::{self, AccountId};
 use crate::lock::{self, Counted, Counts};
 use crate::process::{Object, Process};
 use crate::space::word_in_kernel;
@@ -73,6 +74,10 @@ impl World for Threads {
 
     fn set_importance(&mut self, thread: ThreadId, importance: Importance) {
         self.look_again |= threads::set_importance(thread, importance);
+    }
+
+    fn reserve_for_all<R>(&self, job: impl FnOnce() -> R) -> R {
+        accounts::under(AccountId::KERNEL, job)
     }
 }
 

@@ -113,6 +113,7 @@ impl Caller<'_> {
                 (ConditionKind::ACTIVE, Object::Event(event)) => Element::Notice(event.clone()),
                 (ConditionKind::ENDED, Object::Process(process)) => Element::Notice(process.over.clone()),
                 (ConditionKind::ENDED, Object::Thread(thread)) => Element::Notice(thread.over.clone()),
+                (ConditionKind::ENDED, Object::Group(group)) => Element::Notice(group.0.over.clone()),
                 (ConditionKind::CLOSED, Object::Reply(reply)) => Element::GivenUp(reply.0.clone()),
                 (kind, Object::Channel(channel)) => {
                     let end = channel.0.clone();

@@ -3,6 +3,7 @@
 //! First come the mistakes that can be seen in the arguments alone, then the handles, in order,
 //! and then the rest. Whatever uses memory has a [`Room`] for it, but not while it waits.
 
+mod groups;
 mod guests;
 mod messages;
 mod waits;
@@ -17,7 +18,9 @@ use alisio_arch::cpu;
 use alisio_arch::gateway::Registers;
 use alisio_kcore::scheduler::Importance;
 
+use crate::accounts::{self, AccountId};
 use crate::console::println;
+use crate::groups::OpenGroup;
 use crate::memory::Room;
 use crate::process::{Ending, Object, Process, Thread};
 use crate::space::{Memory, Space, WhenCloned};
@@ -49,11 +52,11 @@ pub fn answer(mut caller: Caller, registers: &mut Registers) -> ControlFlow<()> 
             LOG => caller.log(a, b),
             CLOSE => caller.close(a),
             COPY => caller.copy(a, b),
-            CREATE_MEMORY => caller.create_memory(a),
-            CREATE_SPACE => caller.create_space(),
+            CREATE_MEMORY => caller.create_memory(a, b),
+            CREATE_SPACE => caller.create_space(a),
             MAP => caller.map([a, b, c, d, e, f]),
             UNMAP => caller.unmap(a, b, c),
-            CREATE_PROCESS => caller.create_process(a),
+            CREATE_PROCESS => caller.create_process(a, b),
             START_THREAD => caller.start_thread([a, b, c, d, e, f]),
             EXIT_THREAD => return ControlFlow::Break(()),
             KILL => caller.kill(a),
@@ -72,7 +75,10 @@ pub fn answer(mut caller: Caller, registers: &mut Registers) -> ControlFlow<()> 
             REQUEUE => caller.requeue([a, b, c, d, e, f]),
             INTERRUPT => caller.interrupt(a),
             ENTER => caller.enter(a, b),
-            CLONE => caller.clone_space(a),
+            CLONE => caller.clone_space(a, b),
+            CREATE_GROUP => caller.create_group(a),
+            SET_LIMIT => caller.set_limit(a, b, c),
+            LOOK_AT_GROUP => caller.look_at_group(a, b, c),
             _ => Err(Error::UNKNOWN_CALL),
         }
     };
@@ -95,7 +101,8 @@ fn to_rights(number: u64) -> Result<Rights, Error> {
     rights.filter(|rights| Rights::ALL.include(*rights)).ok_or(Error::BAD_ARGUMENT)
 }
 
-/// For the small things that most calls need. It must last until the end of the call.
+/// For the small things that most calls need, from the current account. It must last until the end of the
+/// call.
 fn find_room() -> Result<Room, Error> {
     Room::new(Room::SMALL).ok_or(Error::OUT_OF_MEMORY)
 }
@@ -115,6 +122,23 @@ macro_rules! kinds {
     };
 }
 kinds!(Memory Space Process Thread Event Channel Reply);
+
+impl Kind for OpenGroup {
+    fn pick(object: &Object) -> Option<&Arc<Self>> {
+        if let Object::Group(group) = object { Some(group) } else { None }
+    }
+}
+
+/// Runs something that uses memory for another program, or maybe for this one.
+fn on_account_of<R>(account: AccountId, job: impl FnOnce() -> Result<R, Error>) -> Result<R, Error> {
+    if account == accounts::current() {
+        return job();
+    }
+    accounts::under(account, || {
+        let _room = find_room()?;
+        job()
+    })
+}
 
 impl Caller<'_> {
     fn object<T: Kind>(&self, handle: u64, needed: Rights) -> Result<Arc<T>, Error> {
@@ -165,18 +189,15 @@ impl Caller<'_> {
         copy.map(|handle| handle.0.into())
     }
 
-    fn create_memory(&self, size: u64) -> Answer {
+    fn create_memory(&self, size: u64, group: u64) -> Answer {
         if size == 0 || !size.is_multiple_of(PAGE_SIZE) {
             return Err(Error::BAD_ARGUMENT);
         }
-        let _room = find_room()?;
-        let memory = Memory::new(size)?;
-        self.give(Object::Memory(Arc::new(memory)), first_rights::MEMORY)
+        self.create(group, first_rights::MEMORY, |_| Ok(Object::Memory(Arc::new(Memory::new(size)?))))
     }
 
-    fn create_space(&self) -> Answer {
-        let _room = find_room()?;
-        self.give(Object::Space(Arc::new(Space::new()?)), first_rights::SPACE)
+    fn create_space(&self, group: u64) -> Answer {
+        self.create(group, first_rights::SPACE, |_| Ok(Object::Space(Arc::new(Space::new()?))))
     }
 
     fn map(&self, [space, address, memory, offset, size, access]: [u64; 6]) -> Answer {
@@ -198,10 +219,9 @@ impl Caller<'_> {
         space.map(address..end, &memory, offset, access, when_cloned).map(|()| 0)
     }
 
-    fn clone_space(&self, space: u64) -> Answer {
+    fn clone_space(&self, space: u64, group: u64) -> Answer {
         let space = self.object::<Space>(space, Rights::CONTROL)?;
-        let _room = find_room()?;
-        self.give(Object::Space(Arc::new(space.copy()?)), first_rights::SPACE)
+        self.create(group, first_rights::SPACE, |_| Ok(Object::Space(Arc::new(space.copy()?))))
     }
 
     fn unmap(&self, space: u64, address: u64, size: u64) -> Answer {
@@ -210,11 +230,12 @@ impl Caller<'_> {
         space.unmap(address..end).map(|()| 0)
     }
 
-    fn create_process(&self, space: u64) -> Answer {
+    fn create_process(&self, space: u64, group: u64) -> Answer {
         let space = self.object::<Space>(space, Rights::CONTROL)?;
-        let _room = find_room()?;
-        let process = Process::new(self.process.name.next(), space)?;
-        self.give(Object::Process(Arc::new(process)), first_rights::PROCESS)
+        let name = self.process.name.next();
+        self.create(group, first_rights::PROCESS, |group| {
+            Process::new(name, space, group.clone()).map(Object::Process)
+        })
     }
 
     fn start_thread(&self, [process, code, stack, number, given, importance]: [u64; 6]) -> Answer {
@@ -227,7 +248,7 @@ impl Caller<'_> {
         let given = if given == 0 { None } else { Some(to_handle(given)?) };
         let _room = find_room()?;
         // What could be wrong with the other handle comes after this.
-        let space = process.join()?;
+        let space = on_account_of(process.account(), || process.join())?;
         let mut registers = Registers { rip: code, rsp: stack, rdi: number, ..Registers::default() };
         // Whoever waits for the answer needs what the new thread does, even before it starts.
         let pick = |object: &Object| Reply::pick(object).map(|reply| reply.0.clone());
@@ -239,10 +260,12 @@ impl Caller<'_> {
         };
         let result = self.hand_over(&process, given, |handle| {
             registers.rsi = handle.map_or(0, |handle| handle.0.into());
-            let thread = Arc::new(Thread::new(importance));
+            let account = process.account();
+            let thread = on_account_of(account, || Ok(Arc::new(Thread::new(importance))))?;
             let handle = self.give(Object::Thread(thread.clone()), first_rights::THREAD)?;
             set_holder(&thread);
-            if let Err(e) = process.clone().start_thread(space, registers, thread) {
+            let start = || process.clone().start_thread(space, registers, thread);
+            if let Err(e) = on_account_of(account, start) {
                 set_holder(self.thread);
                 self.close(handle).ok();
                 return Err(e);
@@ -265,7 +288,8 @@ impl Caller<'_> {
     ) -> Answer {
         let Some(handle) = handle else { return job(None) };
         let (object, rights) = self.process.handles.lock().take(handle, Rights::SEND)?;
-        let inserted = to.handles.lock().insert(object, rights);
+        // The caller has room for this, wherever it is charged.
+        let inserted = accounts::under(to.account(), || to.handles.lock().insert(object, rights));
         let result = match inserted {
             Ok(there) => job(Some(there)).map_err(|e| {
                 // The other process may have closed it, if it guessed the number.
@@ -290,8 +314,17 @@ impl Caller<'_> {
         }
     }
 
-    fn kill(&self, process: u64) -> Answer {
-        self.object::<Process>(process, Rights::CONTROL)?.end(Ending::Killed);
+    fn kill(&self, handle: u64) -> Answer {
+        let pick =
+            |object: &Object| matches!(object, Object::Process(_) | Object::Group(_)).then(|| object.clone());
+        let object = self.process.handles.lock().get(to_handle(handle)?, Rights::CONTROL, pick)?;
+        // As in `object`.
+        cpu::wait_for_checks();
+        match object {
+            Object::Group(group) => group.0.close(),
+            Object::Process(process) => process.end(Ending::Killed),
+            _ => unreachable!("nothing else was picked"),
+        }
         Ok(0)
     }
 
@@ -299,6 +332,7 @@ impl Caller<'_> {
         let pick = |object: &Object| match object {
             Object::Process(process) => Some(process.status()),
             Object::Thread(thread) => Some(thread.status()),
+            Object::Group(group) => Some(group.0.status()),
             _ => None,
         };
         self.process.handles.lock().get(to_handle(handle)?, Rights::WAIT, pick).map(|status| status.0)

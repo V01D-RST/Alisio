@@ -5,6 +5,7 @@ use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use alisio_abi::probe::*;
 use alisio_abi::program::*;
+use system::groups::OWN;
 use system::messages::{ask, create_channel, receive, send};
 use system::objects::*;
 use system::waits::{create_event, on};
@@ -12,7 +13,7 @@ use system::{call, exit, log};
 
 use crate::failures::{self, FAILS};
 use crate::team::{close_all, soon};
-use crate::{load, messages, waits};
+use crate::{groups, load, messages, waits};
 
 /// Exits at once, with the detail as its code.
 pub const EXITS: u64 = CHILDREN;
@@ -21,7 +22,7 @@ pub const EXITS: u64 = CHILDREN;
 const SNOOPS: u64 = CHILDREN + 1;
 /// Writes 1 where its parent may have left some memory.
 const WRITES: u64 = CHILDREN + 2;
-const NEVER_ENDS: u64 = CHILDREN + 3;
+pub const NEVER_ENDS: u64 = CHILDREN + 3;
 /// Only its thread ends.
 const LEAVES: u64 = CHILDREN + 4;
 /// Ends with the first number that is not 0 at the start of the memory that its parent has left.
@@ -63,6 +64,8 @@ pub fn be_a_child(what: u64, detail: u64, given: Handle) {
         IGNORES => messages::ignore(given),
         SHARES => load::count_together(HERE),
         FAILS => failures::answer_some_and_fail(detail, given),
+        groups::WRITES_LATER => groups::write_later(),
+        groups::GREEDY => groups::be_greedy(detail, given),
         _ => panic!("nobody knows how to be the child {what}"),
     }
 }
@@ -94,9 +97,16 @@ fn check_that_nothing_accepts(handle: Handle, expected: Error) {
         (WAKE, [letter, 1, number, 0, 0, 0]),
         (REQUEUE, [letter, 0, 4, 1, letter, number]),
         (INTERRUPT, [number, 0, 0, 0, 0, 0]),
+        (CLONE, [number, 0, 0, 0, 0, 0]),
+        (CREATE_MEMORY, [PAGE, number, 0, 0, 0, 0]),
+        (CREATE_SPACE, [number, 0, 0, 0, 0, 0]),
+        (CREATE_GROUP, [number, 0, 0, 0, 0, 0]),
+        (SET_LIMIT, [number, 0, 0, 0, 0, 0]),
+        (LOOK_AT_GROUP, [number, 0, 0, 0, 0, 0]),
     ] {
-        if matches!(call_number, WAKE | REQUEUE) && number == 0 {
-            continue; // it means nobody
+        let can_be_nobody = [WAKE, REQUEUE, CREATE_MEMORY, CREATE_SPACE, CREATE_GROUP, LOOK_AT_GROUP];
+        if can_be_nobody.contains(&call_number) && number == 0 {
+            continue; // or itself
         }
         // SAFETY: they must do nothing.
         let answer = unsafe { call(call_number, arguments) };
@@ -134,11 +144,18 @@ pub fn code() -> u64 {
 /// Starts this same program again, in another process. `space` is the one of this program.
 pub fn start_child(space: Handle, what: u64, detail: u64, given: Option<Handle>) -> Handle {
     let child = create_space().expect("there is memory");
-    start_child_in(child, space, what, detail, given)
+    start_child_in(OWN, child, space, what, detail, given)
 }
 
-/// The same, in a space that may have something more.
-pub fn start_child_in(child: Handle, space: Handle, what: u64, detail: u64, given: Option<Handle>) -> Handle {
+/// The same, in a group and in a space that may have something more.
+pub fn start_child_in(
+    group: Handle,
+    child: Handle,
+    space: Handle,
+    what: u64,
+    detail: u64,
+    given: Option<Handle>,
+) -> Handle {
     let [rodata, data, end] =
         [&raw const __rodata_start, &raw const __data_start, &raw const __end].map(|symbol| symbol as u64);
     for (start, end, access) in [(code(), rodata, RX), (rodata, data, Rights::READ), (data, end, RW)] {
@@ -146,7 +163,7 @@ pub fn start_child_in(child: Handle, space: Handle, what: u64, detail: u64, give
             continue;
         }
         let size = (end - start).next_multiple_of(PAGE);
-        let memory = create_memory(size).expect("there is memory");
+        let memory = create_memory_in(group, size).expect("there is memory");
         map(space, HERE, memory, 0, size, RW).expect("nothing uses these addresses");
         // SAFETY: both have that size, and only this writes in the new one. The rest of the last
         // page also is of this program. Then nobody uses it.
@@ -157,10 +174,10 @@ pub fn start_child_in(child: Handle, space: Handle, what: u64, detail: u64, give
         map(child, start, memory, 0, size, access).expect("the space was empty");
         close(memory).expect("it is open");
     }
-    let stack = create_memory(STACK_SIZE).expect("there is memory");
+    let stack = create_memory_in(group, STACK_SIZE).expect("there is memory");
     map(child, STACK_END - STACK_SIZE, stack, 0, STACK_SIZE, RW).expect("the space was empty");
     close(stack).expect("it is open");
-    let process = create_process(child).expect("there is memory");
+    let process = create_process_in(group, child).expect("there is memory");
     close(child).expect("it is open");
     let number = what | detail << DETAIL_SHIFT;
     let code = crate::_start as *const () as u64;
@@ -365,7 +382,7 @@ fn check_children(space: Handle) {
     for (access, status, contents) in [(Rights::READ, Status::failed(14), 0), (RW, Status::exited(0), 1)] {
         let child = create_space().expect("there is memory");
         map(child, HERE, shared, 0, PAGE, access).expect("the space is empty");
-        assert_eq!(wait_for(start_child_in(child, space, WRITES, 0, None)), status);
+        assert_eq!(wait_for(start_child_in(OWN, child, space, WRITES, 0, None)), status);
         assert_eq!(read(THERE), contents);
     }
     // SAFETY: nothing is using it.

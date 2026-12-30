@@ -28,7 +28,7 @@ pub fn move_to_line(word: &AtomicU32, to: &AtomicU32) {
     }
 }
 
-pub fn close_all<const N: usize>(handles: [Handle; N]) {
+pub fn close_all(handles: impl IntoIterator<Item = Handle>) {
     handles.into_iter().for_each(|handle| close(handle).expect("it is open"));
 }
 

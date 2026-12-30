@@ -14,7 +14,9 @@ use alisio_elf::image::{self, ImageError, Part};
 use alisio_elf::{Elf, ElfError};
 use alisio_kcore::cpu::Feature;
 
+use crate::accounts;
 use crate::console::println;
+use crate::groups::OpenGroup;
 use crate::memory::Room;
 use crate::process::{Ending, Name, Process};
 use crate::space::{self, Memory, Space, WhenCloned};
@@ -235,6 +237,8 @@ pub struct Program {
     pub space: Arc<Space>,
     /// What its first thread starts with.
     pub registers: Registers,
+    /// Of this program, and of all those that it starts.
+    pub group: OpenGroup,
     others: Option<Others>,
 }
 
@@ -247,6 +251,18 @@ impl Program {
         let elf = Elf::parse(file).map_err(LoadError::Corrupt)?;
         let parts = image::parts(&elf).map_err(LoadError::Refused)?;
         let _room = Room::new(Room::SMALL).ok_or(LoadError::OutOfMemory)?;
+        let group = OpenGroup::new(None)?;
+        accounts::under(group.0.account, || Self::load_in(name, &elf, parts, argument, group))
+    }
+
+    fn load_in<'a>(
+        name: &'static str,
+        elf: &Elf,
+        parts: impl Iterator<Item = Part<'a>>,
+        argument: u64,
+        group: OpenGroup,
+    ) -> Result<Self, LoadError> {
+        let _room = Room::new(Room::SMALL).ok_or(LoadError::OutOfMemory)?;
         let space = Space::new()?;
         for Part { addresses, contents, rights } in parts {
             let mut memory = Memory::new(addresses.end - addresses.start)?;
@@ -255,23 +271,30 @@ impl Program {
         }
         let registers = Registers { rip: elf.entry(), rsp: STACK_END, rdi: argument, ..Registers::default() };
         let space = Arc::new(space);
-        let process = Process::new(Name { family: name, number: 0 }, space.clone())?;
-        Ok(Self { process: Arc::new(process), space, registers, others: None })
+        let process = Process::new(Name { family: name, number: 0 }, space.clone(), group.0.clone())?;
+        Ok(Self { process, space, registers, group, others: None })
     }
 
     /// Gives it the archive with other programs, for it to start them.
     pub fn with_others(self, archive: &[u8]) -> Result<Self, LoadError> {
         let len = archive.len() as u64;
-        let mut memory = Memory::new(len.next_multiple_of(PAGE_SIZE))?;
-        memory.fill(archive);
-        Ok(Self { others: Some((Arc::new(memory), len)), ..self })
+        let memory = accounts::under(self.group.0.account, || {
+            let mut memory = Memory::new(len.next_multiple_of(PAGE_SIZE))?;
+            memory.fill(archive);
+            Ok::<_, Error>(Arc::new(memory))
+        });
+        Ok(Self { others: Some((memory?, len)), ..self })
     }
 
-    /// Runs the program, with its first thread in this one, until it ends.
+    /// Runs the program, with its first thread in this one, until it ends. Those that it has started
+    /// end then too.
     pub fn run(self) -> Ending {
-        let Self { process, space, registers, others } = self;
+        let Self { process, space, registers, group, others } = self;
         // So that its memory is free when it ends.
         drop(space);
-        process.run_first(registers, others)
+        let ending = process.run_first(registers, others);
+        group.0.close();
+        group.0.wait();
+        ending
     }
 }

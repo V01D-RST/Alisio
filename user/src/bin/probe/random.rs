@@ -45,6 +45,7 @@ enum Kind {
     Event,
     Channel,
     Reply,
+    Group,
 }
 
 #[derive(Clone, Copy)]
@@ -188,6 +189,8 @@ fn one_call(state: &mut State, number: u64, step: u32) -> bool {
         MAP | UNMAP | CREATE_PROCESS | CLONE => Kind::Space,
         SIGNAL | CLEAR => Kind::Event,
         INTERRUPT => Kind::Thread,
+        SET_LIMIT | LOOK_AT_GROUP => Kind::Group,
+        KILL | STATUS if state.random.below(4) == 0 => Kind::Group,
         _ => Kind::Process,
     };
     let handles = [state.handle(kind), state.handle(Kind::Memory)];
@@ -207,6 +210,13 @@ fn one_call(state: &mut State, number: u64, step: u32) -> bool {
     // Too much for all, but that they could have: the others would be left without any.
     let memory_size = if (MOST_MEMORY..2 << 30).contains(&size) { size % MOST_MEMORY } else { size };
     let is_size = memory_size != 0 && memory_size.is_multiple_of(PAGE);
+    // Whoever pays for something new.
+    let group = if state.random.below(2) == 0 { 0 } else { state.handle(Kind::Group) };
+    let has_group = |state: &State| match group {
+        0 => Ok(()),
+        group => state.check(group, &[Kind::Group], Rights::CONTROL),
+    };
+    let resource = state.random.one_of([MEMORY, MEMORY, THREADS]);
     let mut can_have_ended = false;
     // What the handles deserve, if the arguments are not wrong by themselves.
     let (arguments, expected) = match number {
@@ -217,9 +227,22 @@ fn one_call(state: &mut State, number: u64, step: u32) -> bool {
             ([first, rights, 0, 0, 0, 0], state.check(first, &ALL_KINDS, needed))
         }
         CREATE_MEMORY => {
-            ([memory_size, 0, 0, 0, 0, 0], if is_size { Ok(()) } else { Err(Error::BAD_ARGUMENT) })
+            let expected = if is_size { has_group(state) } else { Err(Error::BAD_ARGUMENT) };
+            ([memory_size, group, 0, 0, 0, 0], expected)
         }
-        CREATE_SPACE => ([0; 6], Ok(())),
+        CREATE_SPACE | CREATE_GROUP => ([group, 0, 0, 0, 0, 0], has_group(state)),
+        SET_LIMIT | LOOK_AT_GROUP if resource > THREADS => {
+            ([first, resource, 0, 0, 0, 0], Err(Error::BAD_ARGUMENT))
+        }
+        SET_LIMIT => {
+            let limit = state.random.one_of([NO_LIMIT, NO_LIMIT, 64 * PAGE, 3]);
+            ([first, resource, limit, 0, 0, 0], state.check(first, &[Kind::Group], Rights::CONTROL))
+        }
+        LOOK_AT_GROUP if offset > LIMIT => ([first, resource, offset, 0, 0, 0], Err(Error::BAD_ARGUMENT)),
+        LOOK_AT_GROUP if first == 0 => ([0, resource, offset, 0, 0, 0], Ok(())),
+        LOOK_AT_GROUP => {
+            ([first, resource, offset, 0, 0, 0], state.check(first, &[Kind::Group], Rights::WAIT))
+        }
         MAP => {
             let rights = access & u64::from(Rights::ALL.0);
             let expected = if ![0, COPIED, OMITTED, ZEROED].contains(&(access - rights)) {
@@ -240,7 +263,8 @@ fn one_call(state: &mut State, number: u64, step: u32) -> bool {
         }
         UNMAP => ([first, address, size, 0, 0, 0], state.check(first, &[Kind::Space], Rights::CONTROL)),
         CREATE_PROCESS | CLONE => {
-            ([first, 0, 0, 0, 0, 0], state.check(first, &[Kind::Space], Rights::CONTROL))
+            let expected = state.check(first, &[Kind::Space], Rights::CONTROL);
+            ([first, group, 0, 0, 0, 0], expected.and_then(|()| has_group(state)))
         }
         START_THREAD if offset > BACKGROUND => {
             ([first, address, size, 0, second, offset], Err(Error::BAD_ARGUMENT))
@@ -255,8 +279,8 @@ fn one_call(state: &mut State, number: u64, step: u32) -> bool {
             }
             ([first, address, size, 0, given, offset], expected)
         }
-        KILL => ([first, 0, 0, 0, 0, 0], state.check(first, &[Kind::Process], Rights::CONTROL)),
-        STATUS => ([first, 0, 0, 0, 0, 0], state.check(first, &[Kind::Process, Kind::Thread], Rights::WAIT)),
+        KILL => ([first, 0, 0, 0, 0, 0], state.check(first, &[Kind::Process, Kind::Group], Rights::CONTROL)),
+        STATUS => ([first, 0, 0, 0, 0, 0], state.check(first, &KINDS_THAT_END, Rights::WAIT)),
         TIME | CREATE_CHANNEL => ([0; 6], Ok(())),
         CREATE_EVENT => {
             ([offset, 0, 0, 0, 0, 0], if offset <= MANUAL { Ok(()) } else { Err(Error::BAD_ARGUMENT) })
@@ -273,8 +297,13 @@ fn one_call(state: &mut State, number: u64, step: u32) -> bool {
         (Ok(()), Ok(_)) => true,
         // The handles were right, but not the rest.
         (Ok(()), Err(error)) => match number {
-            MAP | UNMAP => [Error::BAD_ARGUMENT, Error::BAD_ADDRESS].contains(&error),
-            START_THREAD => error == Error::ENDED,
+            // The space can be of a group with a limit.
+            MAP | UNMAP => [Error::BAD_ARGUMENT, Error::BAD_ADDRESS, Error::OUT_OF_MEMORY].contains(&error),
+            START_THREAD => [Error::ENDED, Error::FULL, Error::OUT_OF_MEMORY].contains(&error),
+            CREATE_GROUP if error == Error::FULL => group != 0,
+            CREATE_MEMORY | CREATE_SPACE | CREATE_PROCESS | CLONE | CREATE_GROUP if group != 0 => {
+                [Error::ENDED, Error::OUT_OF_MEMORY].contains(&error)
+            }
             // Too much, or too many programs with memory at the same time.
             CREATE_MEMORY | CLONE => error == Error::OUT_OF_MEMORY,
             _ => false,
@@ -300,20 +329,32 @@ fn one_call(state: &mut State, number: u64, step: u32) -> bool {
         CREATE_MEMORY => state.add(value, Kind::Memory, first_rights::MEMORY),
         CREATE_SPACE | CLONE => state.add(value, Kind::Space, first_rights::SPACE),
         CREATE_PROCESS => state.add(value, Kind::Process, first_rights::PROCESS),
+        CREATE_GROUP => state.add(value, Kind::Group, first_rights::GROUP),
+        LOOK_AT_GROUP => assert!(offset == LIMIT || value < 1 << 30, "{value:#x}"),
         START_THREAD => {
             state.add(value, Kind::Thread, first_rights::THREAD);
             if arguments[4] != 0 {
                 state.remove(arguments[4]);
             }
         }
-        STATUS => assert!(value >> 32 <= 3, "{value:#x}"),
+        STATUS => assert!(value >> 32 <= 4, "{value:#x}"),
         _ => assert_eq!(value, 0),
     }
     true
 }
 
-const ALL_KINDS: [Kind; 7] =
-    [Kind::Memory, Kind::Space, Kind::Process, Kind::Thread, Kind::Event, Kind::Channel, Kind::Reply];
+const ALL_KINDS: [Kind; 8] = [
+    Kind::Memory,
+    Kind::Space,
+    Kind::Process,
+    Kind::Thread,
+    Kind::Event,
+    Kind::Channel,
+    Kind::Reply,
+    Kind::Group,
+];
+
+const KINDS_THAT_END: [Kind; 3] = [Kind::Process, Kind::Thread, Kind::Group];
 
 /// Two words that nobody writes.
 static WORDS: Words = Words([const { AtomicU32::new(7) }; 2]);
@@ -445,7 +486,7 @@ impl State {
             let is_word = (6..=9).contains(&kind);
             let (kinds, usual): (&[Kind], _) = match kind {
                 1 => (&[Kind::Event], Kind::Event),
-                2 => (&[Kind::Process, Kind::Thread], Kind::Process),
+                2 => (&KINDS_THAT_END, Kind::Process),
                 5 => (&[Kind::Channel, Kind::Reply], Kind::Reply),
                 _ => (&[Kind::Channel], Kind::Channel),
             };
@@ -524,7 +565,12 @@ impl State {
         let answer = unsafe { call(ENTER, [space, address]) };
         assert_eq!(answer.map(drop), expected, "step {step}, enter {space:#x} {address:#x}: {guest:x?}");
         let Ok(reason) = answer.map(Reason) else { return false };
-        assert!(reason == Reason::CALL || reason == Reason::FAULT && guest.vector < 32, "{guest:x?}");
+        let is_known = match reason {
+            Reason::CALL | Reason::MEMORY => true,
+            Reason::FAULT => guest.vector < 32,
+            _ => false,
+        };
+        assert!(is_known, "{reason:?} {guest:x?}");
         true
     }
 
@@ -587,7 +633,7 @@ const CHILD: [u8; 18] =
     [0xb9, 0x40, 0x4b, 0x4c, 0, 0xff, 0xc9, 0x75, 0xfc, 0xb8, EXIT as u8, 0, 0, 0, 0x31, 0xff, 0x0f, 0x05];
 
 /// Threads of this program, besides the first one.
-const THREADS: u64 = 5;
+const OTHERS: u64 = 5;
 
 pub fn call_at_once(seed: u64, process: Handle, space: Handle) {
     // Programs that only exist for a few milliseconds, in a space where they can lose their code at
@@ -605,7 +651,7 @@ pub fn call_at_once(seed: u64, process: Handle, space: Handle) {
     for (place, handle) in SHARED.iter().zip([code, child_space].into_iter().chain(children)) {
         place.store(handle.0, Ordering::Relaxed);
     }
-    for number in 1..=THREADS {
+    for number in 1..=OTHERS {
         // Where they still see it when they run others.
         let stack = UPPER_PART.start + 0x5000_0000 + number * 2 * STACK_SIZE;
         start_second(process, space, stack, call_without_end, seed << 8 | number);
@@ -653,6 +699,7 @@ extern "sysv64" fn call_without_end(seed: u64, _: u64) -> ! {
             not_same(&WORDS.0[random.below(2) as usize], 7, Handle(0)),
             on(ConditionKind(1 + random.below(5) as u32), Handle(second as u32)),
         ];
+        let group = if random.below(4) == 0 { second } else { 0 };
         let arguments = match number {
             COPY => {
                 // Those that this kind of object can have.
@@ -674,7 +721,14 @@ extern "sysv64" fn call_without_end(seed: u64, _: u64) -> ! {
             REQUEUE => {
                 [word, 7, 4, random.below(2) | random.below(3) << 32, WORDS.address(random.below(2)), 0]
             }
-            CREATE_MEMORY => [size, 0, 0, 0, 0, 0],
+            CREATE_MEMORY => [size, group, 0, 0, 0, 0],
+            CREATE_SPACE | CREATE_GROUP => [group, 0, 0, 0, 0, 0],
+            CREATE_PROCESS | CLONE => [first, group, 0, 0, 0, 0],
+            SET_LIMIT => {
+                let limit = if random.below(2) == 0 { NO_LIMIT } else { random.below(1 << 22) };
+                [first, random.below(2), limit, 0, 0, 0]
+            }
+            LOOK_AT_GROUP => [first, random.below(2), random.below(2), 0, 0, 0],
             MAP => {
                 let access = access | random.one_of([0, COPIED, COPIED, ZEROED]);
                 [first, address, second, 0, size.min(4 * PAGE), access]
@@ -687,9 +741,8 @@ extern "sysv64" fn call_without_end(seed: u64, _: u64) -> ! {
         let answer = unsafe { call(number, arguments) };
         let Ok(value) = answer else { continue };
         match number {
-            COPY | CREATE_MEMORY | CREATE_SPACE | CREATE_PROCESS | START_THREAD | CREATE_EVENT | CLONE => {
-                keep(&mut random, Handle(value as u32));
-            }
+            COPY | CREATE_MEMORY | CREATE_SPACE | CREATE_PROCESS | START_THREAD | CREATE_EVENT | CLONE
+            | CREATE_GROUP => keep(&mut random, Handle(value as u32)),
             CREATE_CHANNEL => {
                 // Two channels, each one inside the other, would never go away: a side that can be
                 // sent never gets anything.

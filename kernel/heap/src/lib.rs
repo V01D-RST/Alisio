@@ -36,6 +36,8 @@ pub struct Heap<P> {
     pages: P,
     /// For each size, a list of the slabs that have some free place.
     slabs: [Option<NonNull<Slab>>; SIZES],
+    /// Whether the last slab of each size stays when it is empty, in case another object is needed soon.
+    keeps_blocks: bool,
 }
 
 /// The start of a block that small objects of the same size share. It takes the first places.
@@ -108,7 +110,41 @@ unsafe impl<P: Send> Send for Heap<P> {}
 
 impl<P: PageSource> Heap<P> {
     pub const fn new(pages: P) -> Self {
-        Self { pages, slabs: [None; SIZES] }
+        Self { pages, slabs: [None; SIZES], keeps_blocks: true }
+    }
+
+    /// If not, this does not have any memory while there are no objects.
+    pub fn keep_blocks(&mut self, keeps: bool) {
+        self.keeps_blocks = keeps;
+        if keeps {
+            return;
+        }
+        for index in 0..SIZES {
+            let mut next = self.slabs[index];
+            // SAFETY: slabs in the lists are valid, and nobody else refers to them. The empty ones do
+            // not have any object.
+            unsafe {
+                while let Some(slab) = next {
+                    next = slab.as_ref().next;
+                    if slab.as_ref().is_empty() {
+                        self.unlink(index, slab);
+                        self.pages.free(slab.cast(), SLAB_ORDER);
+                    }
+                }
+            }
+        }
+    }
+
+    /// The start of the block of pages where an object is.
+    ///
+    /// # Safety
+    /// It must come from [`allocate`](Self::allocate), with the same `layout`.
+    pub unsafe fn block_of(object: NonNull<u8>, layout: Layout) -> NonNull<u8> {
+        match Kind::of(layout) {
+            // SAFETY: slabs are aligned to their size, so this stays in the same one.
+            Kind::Small { .. } => unsafe { object.sub(object.addr().get() % SLAB_SIZE) },
+            Kind::Large { .. } => object,
+        }
     }
 
     /// Never waits: `None` if there is not enough memory.
@@ -152,10 +188,10 @@ impl<P: PageSource> Heap<P> {
         };
         let size = SMALLEST << index;
         let offset = object.addr().get() % SLAB_SIZE;
-        // SAFETY: slabs are aligned to their size, so this one starts there. It is valid
-        // while it has objects, and nobody else refers to it.
+        // SAFETY: promised by the caller. The slab is valid while it has objects, and nobody else
+        // refers to it.
         unsafe {
-            let mut slab = object.sub(offset).cast::<Slab>();
+            let mut slab = Self::block_of(object, layout).cast::<Slab>();
             let was_full = slab.as_ref().free_count == 0;
             assert!(
                 slab.as_ref().size == size
@@ -167,9 +203,8 @@ impl<P: PageSource> Heap<P> {
             if was_full {
                 self.link(index, slab);
             }
-            // The last one stays, in case another object is needed soon.
-            let alone = slab.as_ref().next.is_none() && slab.as_ref().previous.is_none();
-            if slab.as_ref().is_empty() && !alone {
+            let is_alone = slab.as_ref().next.is_none() && slab.as_ref().previous.is_none();
+            if slab.as_ref().is_empty() && !(is_alone && self.keeps_blocks) {
                 self.unlink(index, slab);
                 self.pages.free(slab.cast(), SLAB_ORDER);
             }
@@ -315,6 +350,60 @@ mod tests {
             object.free(&mut heap);
         }
         assert!(20_000 - heap.pages.left <= KEPT_PAGES);
+    }
+
+    #[test]
+    fn a_heap_can_give_back_even_the_last_block() {
+        const LIMIT: usize = 100;
+        let mut heap = Heap::new(Pages::new(LIMIT));
+        let sizes = [16, 16, 100, 2000, 5000];
+        let mut objects: Vec<_> =
+            sizes.iter().map(|size| Object::new(&mut heap, layout(*size, 8), 7).unwrap()).collect();
+        objects.pop().unwrap().free(&mut heap);
+        objects.pop().unwrap().free(&mut heap);
+        // Two sizes are in use, and the block of the other one is there just in case.
+        assert_eq!(LIMIT - heap.pages.left, 3 * 4);
+        heap.keep_blocks(false);
+        assert_eq!(LIMIT - heap.pages.left, 2 * 4);
+        objects.into_iter().for_each(|object| object.free(&mut heap));
+        assert_eq!(heap.pages.left, LIMIT);
+        // It can still be used, but it does not keep anything.
+        Object::new(&mut heap, layout(16, 8), 7).unwrap().free(&mut heap);
+        assert_eq!(heap.pages.left, LIMIT);
+        heap.keep_blocks(true);
+        Object::new(&mut heap, layout(16, 8), 7).unwrap().free(&mut heap);
+        assert_eq!(LIMIT - heap.pages.left, 4);
+    }
+
+    #[test]
+    fn an_empty_block_is_found_wherever_it_is() {
+        const LIMIT: usize = 100;
+        const PLACES: usize = SLAB_SIZE / 2048 - 1;
+        let mut heap = Heap::new(Pages::new(LIMIT));
+        let mut objects: Vec<_> =
+            (0..=PLACES).map(|_| Object::new(&mut heap, layout(2048, 8), 7).unwrap()).collect();
+        // The second block is empty, and then the first one also has a free place.
+        objects.pop().unwrap().free(&mut heap);
+        objects.pop().unwrap().free(&mut heap);
+        assert_eq!(LIMIT - heap.pages.left, 2 * 4);
+        heap.keep_blocks(false);
+        assert_eq!(LIMIT - heap.pages.left, 4);
+        objects.into_iter().for_each(|object| object.free(&mut heap));
+        assert_eq!(heap.pages.left, LIMIT);
+    }
+
+    #[test]
+    fn the_block_of_an_object_is_known() {
+        let mut heap = Heap::new(Pages::new(2000));
+        for size in [16, 100, 2048, 2049, 100_000] {
+            for _ in 0..30 {
+                let layout = layout(size, 8);
+                let object = heap.allocate(layout).unwrap();
+                // SAFETY: it comes from there.
+                let block = unsafe { Heap::<Pages>::block_of(object, layout) }.addr().get();
+                assert!(heap.pages.lent.contains_key(&block), "{size}");
+            }
+        }
     }
 
     #[test]

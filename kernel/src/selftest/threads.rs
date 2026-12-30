@@ -352,6 +352,12 @@ fn run_out_of_memory() {
     threads.into_iter().for_each(Handle::join);
     drop(waste);
     assert_eq!(Arc::strong_count(&witness), 1);
+    // Their stacks also go back, except for a few.
+    let limit = cpu::timestamp() + time::ticks_in(10_000_000);
+    while threads::stacks()[0] > threads::MOST_FREE_STACKS + 8 {
+        assert!(cpu::timestamp() < limit, "there still are {:?} stacks", threads::stacks());
+        sleep(1000);
+    }
     spawn(Normal, move || drop(witness)).join();
     println!("self-test: {error:?} after {count} threads, and then everything went on");
 }
