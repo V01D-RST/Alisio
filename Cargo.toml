@@ -29,6 +29,10 @@ multiple_unsafe_ops_per_block = "allow"
 [profile.dev]
 panic = "abort"
 
+[profile.test.package.alisio-kcore]
+# Some of its tests try hundreds of thousands of orders of the threads. All the checks stay.
+opt-level = 1
+
 [profile.release]
 panic = "abort"
 # A wrapped integer in a kernel is a security bug; pay for the checks until measured.

@@ -36,6 +36,10 @@ impl ThreadId {
     pub fn for_tests(slot: u32) -> Self {
         Self { slot, generation: 0 }
     }
+
+    pub fn slot(self) -> usize {
+        self.slot as usize
+    }
 }
 
 /// A thread runs this long before another one that deserves it more takes its place.

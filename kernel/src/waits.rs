@@ -1,36 +1,73 @@
-//! What programs wait for. `alisio_kcore::waits` decides, under a single lock, and this obeys.
+//! What programs wait for. `alisio_kcore::waits` decides, and this obeys (docs/adr/0009).
 //!
-//! That lock comes before those of the threads and the memory. Nothing that a program could have a
-//! handle to is dropped while it is held, because dropping a channel or a reply takes it.
+//! Its locks come before those of the threads and the memory. Nothing that a program could have a
+//! handle to is dropped while one is held, because dropping a channel or a reply takes others.
 
 use alloc::sync::Arc;
 use core::sync::atomic::{AtomicU8, AtomicU16, AtomicU32, AtomicU64, Ordering};
 
 use alisio_kcore::scheduler::{Importance, ThreadId};
-use alisio_kcore::waits::{self, Carried, End, Waits, Word, WordSize, World};
+use alisio_kcore::waits::{self, BUCKETS, Bucket, Exclusive, Key, Table, Waits, Word, WordSize, World};
 
-use crate::lock::Lock;
+use crate::lock::{self, Guard, Lock};
 use crate::process::{Object, Process};
 use crate::space::word_in_kernel;
 use crate::{threads, time};
 
-pub type Event = waits::Notice<Object>;
-pub type Waiter = waits::Waiter<Object>;
-pub type Outcome = waits::Outcome<Object>;
-pub type Element = waits::Element<Object>;
-pub type Message = waits::Message<Object>;
-pub type Parcel = waits::Parcel<Object>;
+pub type Event = waits::Notice<Threads>;
+pub type Waiter = waits::Waiter<Threads>;
+pub type Outcome = waits::Outcome<Threads>;
+pub type Element = waits::Element<Threads>;
+pub type Entry = waits::Entry<Threads>;
+pub type Message = waits::Message<Threads>;
+pub type Parcel = waits::Parcel<Threads>;
+pub type Owner = waits::Owner<Threads>;
+pub type End = waits::End<Threads>;
 
-// SAFETY: there is no other one.
-static WAITS: Lock<Waits<Object, Threads>> = Lock::new(unsafe { Waits::new(Threads { look_again: false }) });
+static TABLE: Table<Threads> =
+    Table { buckets: [const { Counted::new(Bucket::new()) }; BUCKETS], loans: Counted::new(Key::new()) };
+/// Ticks of the clock that the CPUs have waited for any of the locks of the logic.
+static WAITED: AtomicU64 = AtomicU64::new(0);
+
+/// A lock of the logic.
+pub struct Counted<T>(Lock<T>);
+
+impl<T> Counted<T> {
+    const fn new(value: T) -> Self {
+        Self(Lock::new(value))
+    }
+}
+
+impl<T> Exclusive<T> for Counted<T> {
+    type Guard<'a>
+        = Guard<'a, T>
+    where
+        T: 'a;
+
+    fn new(value: T) -> Self {
+        Self::new(value)
+    }
+
+    #[track_caller]
+    fn lock(&self) -> Guard<'_, T> {
+        self.0.lock_and_count(&WAITED)
+    }
+}
 
 /// What the logic needs from the rest of the kernel.
 pub struct Threads {
-    /// This CPU may have something better to do, once the lock is released.
+    /// This CPU may have something better to do, once nothing is locked.
     look_again: bool,
 }
 
 impl World for Threads {
+    type Object = Object;
+    type Lock<T: Send> = Counted<T>;
+
+    fn as_reply(object: &Object) -> Option<&Arc<waits::Reply<Self>>> {
+        if let Object::Reply(reply) = object { Some(&reply.0) } else { None }
+    }
+
     fn read(&self, word: Word, place: u64, size: WordSize) -> u64 {
         // SAFETY: it is memory of the program that is calling, which it keeps meanwhile, and it is
         // aligned. Interrupts are off, because of the lock. Any CPU can be writing there.
@@ -56,16 +93,16 @@ impl World for Threads {
 
 /// Ticks of the clock that the CPUs have waited to change something here.
 pub fn waited() -> u64 {
-    WAITS.waited()
+    WAITED.load(Ordering::Relaxed)
 }
 
 /// Runs something that can start or end waits.
-pub fn with<R>(job: impl FnOnce(&mut Waits<Object, Threads>) -> R) -> R {
-    let mut waits = WAITS.lock();
-    let result = job(&mut waits);
-    let look_again = core::mem::take(&mut waits.world.look_again);
-    drop(waits);
-    if look_again {
+pub fn with<R>(job: impl FnOnce(&mut Waits<Threads>) -> R) -> R {
+    let mut waits = Waits::new(&TABLE, Threads { look_again: false });
+    // The logic does not drop its locks in any particular order. And whoever waits for one of them
+    // must not find that another thread has the CPU of whoever has it.
+    let result = lock::without_interrupts(|| job(&mut waits));
+    if waits.world.look_again {
         threads::look_again();
     }
     result
@@ -73,7 +110,7 @@ pub fn with<R>(job: impl FnOnce(&mut Waits<Object, Threads>) -> R) -> R {
 
 /// Blocks this thread, which has started to wait, until that ends, until that time, or until the
 /// process has to end. In that case it does not matter how.
-pub fn block(waiter: &Arc<Waiter>, process: &Process, until: Option<u64>) -> Outcome {
+pub fn block(waiter: &Arc<Waiter>, process: &Process, mut until: Option<u64>) -> Outcome {
     loop {
         threads::park(until);
         let otherwise = if process.is_ending() {
@@ -83,6 +120,10 @@ pub fn block(waiter: &Arc<Waiter>, process: &Process, until: Option<u64>) -> Out
         } else {
             None
         };
+        if otherwise.is_some() {
+            // If it goes on, somebody is ending it, and will wake this up at once.
+            until = None;
+        }
         if let Some(outcome) = with(|waits| waits.finish(waiter, otherwise)) {
             return outcome;
         }
@@ -90,7 +131,7 @@ pub fn block(waiter: &Arc<Waiter>, process: &Process, until: Option<u64>) -> Out
 }
 
 /// One of the sides of a channel. It is open while this exists.
-pub struct Channel(pub End<Object>);
+pub struct Channel(pub End);
 
 impl Drop for Channel {
     fn drop(&mut self) {
@@ -110,16 +151,10 @@ impl Drop for Channel {
 }
 
 /// Whoever has this has to answer. If it is dropped, there will be no answer.
-pub struct Reply(pub Arc<waits::Reply<Object>>);
+pub struct Reply(pub Arc<waits::Reply<Threads>>);
 
 impl Drop for Reply {
     fn drop(&mut self) {
         with(|waits| waits.close_reply(&self.0));
-    }
-}
-
-impl Carried for Object {
-    fn as_reply(&self) -> Option<&Arc<waits::Reply<Self>>> {
-        if let Self::Reply(reply) = self { Some(&reply.0) } else { None }
     }
 }

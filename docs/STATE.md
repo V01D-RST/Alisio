@@ -176,8 +176,9 @@ En el HP y el MSI no se ha probado nada.
   programa no pueda saber, porque la CPU podría filtrarlos (Spectre).
   - Las tablas de páginas de un espacio no se liberan hasta que se libera el espacio.
 - **Esperas y mensajes:**
-  - **Todas las esperas pasan por un solo candado, y en el Lenovo no basta**: con las 16 CPU cambiando de hilo a la vez, cada cambio
-    tarda 22 veces más ([medidas](rendimiento/README.md)). Hay que repartirlo: [#37](https://github.com/V01D-RST/Alisio/issues/37).
+  - En el Lenovo, con las 16 CPU cambiando de hilo a la vez, cada cambio tardaba 22 veces más ([medidas](rendimiento/README.md)). El
+    candado de las esperas ya está repartido ([decisión 0009](adr/0009-candados-de-las-esperas.md)), **sin probar en hardware real**. La
+    cola de hilos sigue teniendo uno solo: [#37](https://github.com/V01D-RST/Alisio/issues/37).
   - Despertar a miles de hilos a la vez se hace con las interrupciones cortadas.
   - Dos canales metidos cada uno en un mensaje del otro no se liberan nunca, ni al terminar el programa. Se resolverá con `Group`.
   - Mientras nadie recibe un mensaje, no se sabe quién hará el trabajo, así que quien pregunta aún no presta su importancia.
@@ -221,8 +222,8 @@ En el HP y el MSI no se ha probado nada.
 
 ## Siguiente paso
 
-La primera de las [tareas de la fase 2](fase-2-tareas.md): repartir el candado de las esperas,
-[#37](https://github.com/V01D-RST/Alisio/issues/37).
+Terminar la primera de las [tareas de la fase 2](fase-2-tareas.md), [#37](https://github.com/V01D-RST/Alisio/issues/37): repartir
+también el candado de la cola de hilos.
 
 Las siguientes versiones las publica el usuario con un [flujo de GitHub Actions](pruebas/README.md). Su último paso, crear la versión,
 está sin probar hasta que lo lance por primera vez.

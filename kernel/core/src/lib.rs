@@ -11,6 +11,8 @@ pub mod cpu;
 pub mod exception;
 pub mod font;
 pub mod handles;
+#[cfg(test)]
+mod interleavings;
 pub mod memory;
 pub mod page_allocator;
 pub mod page_users;

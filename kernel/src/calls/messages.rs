@@ -6,12 +6,12 @@ use core::mem::{offset_of, size_of};
 
 use alisio_abi::program::*;
 use alisio_arch::cpu;
-use alisio_kcore::waits::{self as logic, End, Mode, SendError};
+use alisio_kcore::waits::{self as logic, Mode, SendError};
 
 use super::{Answer, Caller, find_room};
 use crate::process::Object;
 use crate::time;
-use crate::waits::{self, Channel, Element, Message, Outcome, Parcel, Reply};
+use crate::waits::{self, Channel, Element, End, Message, Outcome, Parcel, Reply};
 
 /// What goes before the bytes.
 const HEADER: usize = offset_of!(Letter, bytes);

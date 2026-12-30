@@ -7,7 +7,7 @@
 use alloc::collections::TryReserveError;
 use alloc::vec::Vec;
 use core::ops::Range;
-use core::sync::atomic::Ordering;
+use core::sync::atomic::{AtomicU64, Ordering};
 
 use alisio_arch::{context, cpu};
 pub use alisio_kcore::scheduler::ThreadId;
@@ -19,6 +19,8 @@ use crate::program::Presence;
 use crate::{cpus, interrupts, memory, stack, time};
 
 static THREADS: Lock<Option<Threads>> = Lock::new(None);
+/// Ticks of the clock that the CPUs have waited for it.
+static WAITED: AtomicU64 = AtomicU64::new(0);
 
 struct Threads {
     scheduler: Scheduler<Thread>,
@@ -93,7 +95,7 @@ impl Handle {
 
 /// Ticks of the clock that the CPUs have waited to change something here.
 pub fn waited() -> u64 {
-    THREADS.waited()
+    WAITED.load(Ordering::Relaxed)
 }
 
 /// Before any CPU runs threads, but after `time::start`.
@@ -281,7 +283,7 @@ unsafe fn use_tables_of(program: Option<ProgramThread>) {
 /// Something may have changed for this CPU: its timer went off, or another CPU says so.
 /// Only from the handler of that interrupt.
 pub fn on_interrupt(is_timer: bool) {
-    let mut threads = THREADS.lock();
+    let mut threads = THREADS.lock_and_count(&WAITED);
     let number = cpus::current().number;
     let Some(state) = &mut *threads else { return };
     let Some(Some(activity)) = state.cpus.get_mut(number) else { return };
@@ -298,7 +300,7 @@ pub fn on_interrupt(is_timer: bool) {
 struct Started<'a>(Guard<'a, Option<Threads>>);
 
 fn lock() -> Started<'static> {
-    let threads = THREADS.lock();
+    let threads = THREADS.lock_and_count(&WAITED);
     assert!(threads.is_some(), "threads have not started");
     Started(threads)
 }
