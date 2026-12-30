@@ -38,7 +38,7 @@ medio milisegundo, y de 20 grupos, el más rápido: a los otros los ha molestado
 | `message` | Preguntar a otro programa y recibir la respuesta, con 8 bytes en cada mensaje: ida y vuelta. Las demás CPU están ocupadas. |
 | `idle switch`, `idle message` | Lo mismo con las demás CPU libres. Si el kernel usa otra, hay que despertarla. |
 | `full switch` | Como `switch`, con todas las CPU haciéndolo a la vez. Si es mucho mayor que `switch`, es que esperan unas por otras. |
-| `thread lock`, `wait lock` | Cuánto han esperado en total las CPU durante el arranque por el candado de la cola de hilos, y por todos los de las esperas. |
+| `thread lock`, `wait lock` | Cuánto han esperado en total las CPU durante el arranque por los candados de las colas de hilos, y por los de las esperas. |
 
 Las unidades son microsegundos (`us`) y nanosegundos (`ns`). Una casilla vacía es algo que esa versión no medía.
 
@@ -50,10 +50,10 @@ Las unidades son microsegundos (`us`) y nanosegundos (`ns`). Una casilla vacía 
   firmware incluyen elegir el USB a mano: no dicen nada.
 - **El candado único de las esperas no sirve con 16 CPU.** Un cambio de hilo tarda 1,4 µs, y 30,8 µs si todas las CPU lo hacen a la vez.
   Entre todas hacen 0,52 millones por segundo, menos que una sola (0,71), y pasan casi todo ese tiempo esperando (456 ms entre todas).
-  Es el peor caso a propósito, pero algo parecido hacen los juegos y las compilaciones con muchos hilos. Ya está repartido
-  ([0009](../adr/0009-candados-de-las-esperas.md)), pero el Lenovo aún no lo ha medido.
-- El otro candado, el de la cola de hilos, casi no se espera (9 ms). Pero el primero no deja que se use mucho: habrá que medirlo otra vez
-  con el reparto, y entonces decidir sobre la [0006](../adr/0006-planificador.md).
+  Es el peor caso a propósito, pero algo parecido hacen los juegos y las compilaciones con muchos hilos.
+- El otro candado, el de la cola de hilos, casi no se esperaba (9 ms), pero solo porque el primero lo tapaba. Los dos están ya repartidos
+  ([0009](../adr/0009-candados-de-las-esperas.md) y [0010](../adr/0010-cola-por-cpu.md)). Falta medirlo en el Lenovo, en la segunda
+  prueba.
 - Una llamada de un programa ajeno cuesta 0,6 µs, 6 veces una nuestra (0,1 µs). Lo decidirá el HP, donde cada llamada cuesta más: ver la
   [0008](../adr/0008-modo-restringido-y-copia.md).
 - Un mensaje tarda más con las demás CPU ocupadas (7,1 µs) que libres (4,7 µs). Puede ser la barrera contra Spectre al cambiar de
@@ -61,3 +61,10 @@ Las unidades son microsegundos (`us`) y nanosegundos (`ns`). Una casilla vacía 
 
 **QEMU con KVM y 2 CPU:** el candado de las esperas no se notaba. Con todas las CPU cambiando de hilo a la vez, cada cambio tardaba solo un
 16 % más.
+
+**QEMU sin aceleración:** desde `dd82eec26`, `switch` sale un 64 % peor y `full switch` un 53 %, pero **no es del kernel**. Los datos de las
+colas de hilos están ahora en el montón, y a veces caen en una página donde antes se ejecutó el firmware. QEMU conserva la traducción
+de ese código, y mientras la conserva cada escritura en esa página es lenta. Con 2 GiB de memoria en vez de 512 MiB, o si se borran las
+páginas antes de darlas al montón, desaparece, y `full switch` queda en menos de la mitad que antes: 47 µs en lugar de 104. Un procesador
+de verdad no traduce nada, así que no se ha cambiado el kernel por esto. Ante una subida así sin motivo, repetir la medida con otra
+cantidad de memoria antes de buscar el fallo.

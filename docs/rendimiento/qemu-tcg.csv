@@ -1,3 +1,4 @@
 date,commit,cpu,cpus,firmware (us),loader (us),kernel (us),call (ns),idle switch (ns),idle message (ns),switch (ns),message (ns),full switch (ns),thread lock (us),wait lock (us),guest call (ns),clone (ns),first write (ns)
 2026-12-30,bc730eaa8,QEMU TCG CPU version 2.5+,4,2256619,27527,146705,6689,82883,257356,68028,262816,189263,17507,71044,,,
 2026-12-30,e86971935,QEMU TCG CPU version 2.5+,4,2330424,27437,175620,6812,60213,166949,60696,133411,170710,19616,66260,26901,171194,21628
+2026-12-30,dd82eec26,QEMU TCG CPU version 2.5+,4,2193062,27445,182226,6225,105566,208975,99373,180394,260595,10068,309,24266,161411,19391

@@ -35,7 +35,7 @@ Para esperar varias cosas a la vez (`ALL`) se cogen todos los candados juntos, y
 Los del mismo tipo, por su dirección. Después van los de la cola de hilos, el montón y las páginas.
 
 **Filas sin `unsafe` repartido.** Cada elemento de una fila comprueba, en cada uso, que quien lo toca tiene el candado de esa fila
-(`waits/shared.rs`). Un error detiene el sistema en vez de estropear memoria.
+(`locks.rs`). Un error detiene el sistema en vez de estropear memoria.
 
 **Cómo se prueba.** Con `kernel/core/src/interleavings.rs`: ejecuta la lógica con varios hilos y prueba todos los órdenes posibles con hasta
 tres interrupciones en mal momento. Todo lo que pueda pasar tiene que poder pasar también con las operaciones enteras, una detrás de otra.
@@ -66,7 +66,7 @@ Con una sola CPU, cada cambio cuesta unos 30 ns más, porque coge más candados.
 
 ## Qué nos haría cambiar de idea
 
-- Que en el Lenovo `full switch` siga lejos de `switch` por culpa de estos candados. La cola de hilos
-  ([0006](0006-planificador.md)) sigue siendo una sola, y es la siguiente candidata.
+- Que en el Lenovo `full switch` siga lejos de `switch` por culpa de estos candados. El de la cola de hilos se ha repartido después
+  ([0010](0010-cola-por-cpu.md)).
 - Que los préstamos se noten en trabajos de segundo plano: entonces, un candado por cadena de préstamos.
 - Que 256 grupos de palabras sean pocos para un juego o un servidor.

@@ -80,9 +80,10 @@ En el HP y el MSI no se ha probado nada.
 - **Hilos:** el kernel puede lanzar hilos, esperarlos, dormirlos y despertarlos, y cambian de CPU cuando conviene. Cada uno
   tiene su pila, con un hueco de guarda. Sin memoria para otro hilo, devuelve un error y todo sigue. Las CPU sin trabajo
   duermen sin interrupciones.
-- **Planificador:** reparte las CPU según lo que cada hilo ha usado ([decisión 0006](adr/0006-planificador.md)). Probado
-  durante un minuto en QEMU, con más hilos que CPU, y con simulaciones de los tres portátiles. Los hilos normales prefieren
-  los núcleos P; los de segundo plano, los E.
+- **Planificador:** reparte las CPU según lo que cada hilo ha usado ([decisión 0006](adr/0006-planificador.md)), con una cola en
+  cada CPU ([decisión 0010](adr/0010-cola-por-cpu.md)): las que ejecutan hilos distintos no se frenan entre sí. Probado durante
+  un minuto en QEMU, con más hilos que CPU, y con simulaciones de los tres portátiles. Los hilos normales prefieren los núcleos P;
+  los de segundo plano, los E.
 - **Programas:** el kernel ejecuta el primero, `\ALISIO\INIT.ELF`. Los demás los arranca un programa con llamadas, desde
   `\ALISIO\PROGRAMS.BIN`, que trae el cargador. Cada uno tiene su memoria y uno o varios hilos, que pueden cambiar de CPU. Sus registros, también los SSE y AVX, se conservan. Probado con 12 programas a la vez en 4 CPU, y sin memoria
   suficiente para otro.
@@ -176,9 +177,9 @@ En el HP y el MSI no se ha probado nada.
   programa no pueda saber, porque la CPU podría filtrarlos (Spectre).
   - Las tablas de páginas de un espacio no se liberan hasta que se libera el espacio.
 - **Esperas y mensajes:**
-  - En el Lenovo, con las 16 CPU cambiando de hilo a la vez, cada cambio tardaba 22 veces más ([medidas](rendimiento/README.md)). El
-    candado de las esperas ya está repartido ([decisión 0009](adr/0009-candados-de-las-esperas.md)), **sin probar en hardware real**. La
-    cola de hilos sigue teniendo uno solo: [#37](https://github.com/V01D-RST/Alisio/issues/37).
+  - En el Lenovo, con las 16 CPU cambiando de hilo a la vez, cada cambio tardaba 22 veces más ([medidas](rendimiento/README.md)). Los
+    candados de las esperas y de los hilos ya están repartidos ([0009](adr/0009-candados-de-las-esperas.md) y
+    [0010](adr/0010-cola-por-cpu.md)), **sin probar en hardware real**: la cifra saldrá en la segunda prueba.
   - Despertar a miles de hilos a la vez se hace con las interrupciones cortadas.
   - Dos canales metidos cada uno en un mensaje del otro no se liberan nunca, ni al terminar el programa. Se resolverá con `Group`.
   - Mientras nadie recibe un mensaje, no se sabe quién hará el trabajo, así que quien pregunta aún no presta su importancia.
@@ -191,9 +192,9 @@ En el HP y el MSI no se ha probado nada.
 - Los datos de CPU de las pruebas salen del inventario del HP, de las tablas de Intel y de registros públicos de equipos
   iguales o parecidos. Los inventarios del HP y el Lenovo confirman el modelo de CPU; falta el del MSI. En QEMU no hay núcleos
   P y E: distinguirlos solo está probado con datos simulados, y repartir hilos entre ellos, con CPU que fingen ser de cada tipo.
-- **Planificador:** todavía no usa Intel Thread Director, que QEMU no imita. Una CPU ocupada recibe una interrupción cada
-  3 ms aunque nadie más la quiera. La espera es con `hlt`; los estados que más batería ahorran llegarán con la gestión de
-  energía.
+- **Planificador:** usa como mucho 64 CPU, y avisa si hay más. Todavía no usa Intel Thread Director, que QEMU no imita. Una CPU
+  ocupada recibe una interrupción cada 3 ms aunque nadie más la quiera. La espera es con `hlt`; los estados que más batería
+  ahorran llegarán con la gestión de energía.
 - Las pilas de los hilos, de 32 KiB, se reutilizan, pero no se devuelven a la memoria libre.
 - Los hilos del kernel no pueden usar registros SSE ni AVX: son de los programas.
 - Corregir el reloj de un núcleo solo se puede probar en GitHub Actions. Que a un núcleo le falte una función que otro tiene
@@ -222,8 +223,9 @@ En el HP y el MSI no se ha probado nada.
 
 ## Siguiente paso
 
-Terminar la primera de las [tareas de la fase 2](fase-2-tareas.md), [#37](https://github.com/V01D-RST/Alisio/issues/37): repartir
-también el candado de la cola de hilos.
+La segunda de las [tareas de la fase 2](fase-2-tareas.md), [#38](https://github.com/V01D-RST/Alisio/issues/38): que el registro del
+Lenovo vuelva aunque el equipo se reinicie. La primera, [#37](https://github.com/V01D-RST/Alisio/issues/37), está hecha a falta de su cifra
+en el Lenovo.
 
 Las siguientes versiones las publica el usuario con un [flujo de GitHub Actions](pruebas/README.md). Su último paso, crear la versión,
 está sin probar hasta que lo lance por primera vez.

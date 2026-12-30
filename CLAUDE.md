@@ -77,9 +77,11 @@ pwsh -NoProfile -File tools/hwinfo/tests/Test-HardwareInventory.ps1
   interrupciones: no esperar a nada con uno en la mano, y menos a otra CPU.
 - `kernel/src/cpus.rs`: datos propios de cada CPU. `kernel/src/startup.rs` las arranca, con el código de 16 bits de
   `kernel/arch/x86_64/src/startup.rs`.
-- `kernel/src/threads.rs`: hilos. Quién usa cada CPU lo decide `kernel/core/src/scheduler.rs`, que se prueba con una
-  simulación: reproducir allí cualquier fallo del reparto. Un hilo puede cambiar de CPU en cualquier momento, salvo con las
-  interrupciones cortadas: no guardar `cpus::current()`.
+- `kernel/src/threads.rs`: hilos. Quién usa cada CPU lo decide `kernel/core/src/scheduler.rs`, con una cola y un candado en cada una
+  (ADR 0010). Se prueba con una simulación y con `scheduler/tests/concurrent.rs`: reproducir allí cualquier fallo del reparto. Lo que
+  las CPU ven sin candado está en `scheduler/board.rs`. Si hacen falta dos candados, antes el de la CPU con el número más bajo. Un hilo
+  puede cambiar de CPU en cualquier momento, salvo con las interrupciones cortadas: no guardar `cpus::current()`.
+- `kernel/core/src/locks.rs`: datos que solo se pueden tocar con el candado de otra cosa. Lo comprueba en cada uso.
 - `kernel/core/src/cpu.rs`: funciones y vulnerabilidades de la CPU. Antes de usar una función nueva, añadirla ahí. Qué se activa
   contra cada vulnerabilidad lo decide `protection.rs`.
 - `kernel/core/`: lógica sin hardware, con pruebas. `kernel/arch/x86_64/`: instrucciones y puertos.
