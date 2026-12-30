@@ -2,7 +2,7 @@
 
 use core::fmt;
 use core::panic::PanicInfo;
-use core::sync::atomic::{AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use alisio_abi::crash_log::Reason;
 use alisio_abi::qemu::EXIT_FAILURE;
@@ -19,10 +19,13 @@ use crate::interrupts;
 use crate::once::Once;
 use crate::restart::{self, Restart};
 use crate::stack::Stacks;
+use crate::{COMMIT, NAME, VERSION};
 
 /// The CPU that is reporting a crash, or [`NOBODY`].
 static REPORTER: AtomicUsize = AtomicUsize::new(NOBODY);
 const NOBODY: usize = usize::MAX;
+/// All that is left to do is for the user: the loader can already save the log.
+static LOG_IS_SAFE: AtomicBool = AtomicBool::new(false);
 
 /// From here on, a CPU exception ends in a report instead of a silent reset.
 ///
@@ -104,22 +107,33 @@ fn crash(report: fmt::Arguments) -> ! {
         // SAFETY: neither this function nor the others that were running continue.
         unsafe { console::begin_report(Style::Alert) };
         println!("KERNEL PANIC: {report}");
-        println!("on CPU {}", cpus::current().number);
+        // A photo may only have this.
+        println!("on CPU {}, in {NAME} {VERSION} ({COMMIT})", cpus::current().number);
         // What follows is for the user, not for the report.
-        let sealed = console::seal_log(Reason::Crash);
+        let restart = finish_log(Reason::Crash, 20);
         println!("Take a photo of this screen to report the problem.");
-        restart::prepared().filter(|_| sealed)
+        restart
     })
 }
 
-/// Restarts as after a crash, so that the loader saves the log.
-pub fn restart_to_save_log(reason: Reason) -> ! {
+/// Ends as after a crash, so that the user gets the log.
+pub fn end_with_log(reason: Reason) -> ! {
     stop(|| {
         // SAFETY: as above.
         unsafe { console::begin_report(Style::Normal) };
-        let sealed = console::seal_log(reason);
-        restart::prepared().filter(|_| sealed)
+        finish_log(reason, 10)
     })
+}
+
+/// Shows the log as QR codes, below the last `rows` that it had, and leaves it for the loader. Returns
+/// how to restart, if the loader can save it.
+fn finish_log(reason: Reason, rows: usize) -> Option<&'static Restart> {
+    let saved = console::seal_log(reason);
+    LOG_IS_SAFE.store(saved, Ordering::Relaxed);
+    if console::show_codes(rows) {
+        println!("The codes below have the whole log: scan each one with a phone.");
+    }
+    restart::prepared().filter(|_| saved)
 }
 
 /// Whether the other CPUs have been told to stop. What they were doing stays half done.
@@ -138,7 +152,13 @@ fn stop(tell: impl FnOnce() -> Option<&'static Restart>) -> ! {
         }
         // This is also how the others obey: they receive an NMI.
         Err(reporter) if reporter != this => cpus::stand_aside(),
-        // A second failure while reporting the first one must not recurse.
+        // A second failure, and it would happen again if this did the same again.
+        Err(_) if LOG_IS_SAFE.swap(false, Ordering::Relaxed) => {
+            // SAFETY: what was running on this CPU does not continue, and the others have stopped.
+            unsafe { console::begin_report(Style::Alert) };
+            println!("The rest of the report failed too.");
+            end(restart::prepared());
+        }
         Err(_) => (),
     }
     qemu::exit(EXIT_FAILURE);

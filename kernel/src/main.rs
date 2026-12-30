@@ -36,6 +36,7 @@ use alisio_abi::boot::{BootInfo, DIRECT_MAP_BASE, MemoryRegion, PhysSlice};
 use alisio_abi::crash_log::Reason;
 use alisio_abi::qemu::{EXIT_FAILURE, EXIT_SUCCESS};
 use alisio_arch::{cpu, machine_check, qemu};
+use alisio_kcore::acpi::ResetRegister;
 use alisio_kcore::memory::{is_ram, usable_bytes};
 use alisio_kcore::scheduler::Importance;
 use alisio_kcore::{acpi, cmdline};
@@ -46,9 +47,9 @@ use program::Program;
 use restart::Restart;
 use time::AcpiClock;
 
-/// Time to take a photo of a crash, in case the report cannot be saved. `crash-delay=` on
-/// the command line changes it.
-const CRASH_DELAY_S: u32 = 60;
+/// Time to scan the codes with the log, or to take a photo, in case it cannot be saved.
+/// `crash-delay=` on the command line changes it.
+const CRASH_DELAY_S: u32 = 180;
 
 /// Called by [`stack::_start`] on the kernel's own stack.
 extern "sysv64" fn kernel_main(boot_info: *const BootInfo) -> ! {
@@ -65,14 +66,18 @@ extern "sysv64" fn kernel_main(boot_info: *const BootInfo) -> ! {
     let screen = info.framebuffer;
     // SAFETY: this only happens once, and `info` comes from the loader and is valid.
     unsafe {
-        console::save_log_in(info.crash_log);
+        console::keep_log(info.crash_logs);
         console::attach_screen(screen);
     }
     println!("{NAME} {VERSION} ({COMMIT})");
     println!("screen: {}x{}", screen.width, screen.height);
     // SAFETY: `info` is valid, so it describes arrays the loader placed in RAM.
-    let (regions, cmdline) =
-        unsafe { (from_loader::<MemoryRegion>(info.memory_map), from_loader::<u8>(info.cmdline)) };
+    let (regions, [cmdline, notes]) = unsafe {
+        let texts = [info.cmdline, info.loader_notes];
+        (from_loader::<MemoryRegion>(info.memory_map), texts.map(|text| from_loader::<u8>(text)))
+    };
+    let notes = core::str::from_utf8(notes).unwrap_or_default().trim_end();
+    println!("{notes}");
     let usable = usable_bytes(regions).expect("the loader must provide a sane memory map");
     println!("memory: {} MiB usable in {} regions", usable >> 20, regions.len());
     println!("kernel: {} KiB at physical {:#x}", info.kernel_image.len >> 10, info.kernel_image.addr);
@@ -104,18 +109,21 @@ extern "sysv64" fn kernel_main(boot_info: *const BootInfo) -> ! {
     let restart =
         computer.and_then(|c| Some(Restart { reset: c.reset?, clock: acpi_clock?, delay_s: delay }));
     let can_restart = restart.map(restart::prepare).is_some();
+    if let Some(ResetRegister { port, value }) = computer.and_then(|c| c.reset) {
+        println!("restart, as the firmware says: write {value:#04x} to port {port:#06x}");
+    }
+    let has_places = info.crash_logs.iter().any(|place| place.len > 0);
     println!(
         "crash reports: {}",
-        match (can_restart, info.crash_log.len) {
-            (true, 1..) => "saved on the USB drive",
-            (false, 1..) => "only on screen, this computer cannot restart itself",
+        match (can_restart, has_places) {
+            (true, true) => "saved on the USB drive",
+            (false, true) => "only on screen, this computer cannot restart itself",
             _ => "only on screen, there is nowhere to save them",
         }
     );
     let wants_log = cmdline::value(cmdline, "report") == Some("always");
-    let saves_log = wants_log && can_restart && info.crash_log.len > 0;
-    if wants_log && !saves_log {
-        println!("report=always: the log cannot be saved either");
+    if wants_log && !(can_restart && has_places) {
+        println!("report=always: the log cannot be saved either, it will be on screen");
     }
     // SAFETY: this only happens once, and `usable_bytes` has checked the map. From here on,
     // the kernel uses free memory only through this allocator.
@@ -138,10 +146,10 @@ extern "sysv64" fn kernel_main(boot_info: *const BootInfo) -> ! {
     let programs = unsafe { [info.first_program, info.other_programs].map(|file| from_loader::<u8>(file)) };
     let times = [info.loader_start, kernel_start];
     let first = threads::spawn(Importance::Normal, move || {
-        let went_well = first_thread(programs, times);
+        let went_well = first_thread(programs, times, notes);
         qemu::exit(if went_well { EXIT_SUCCESS } else { EXIT_FAILURE });
-        if saves_log {
-            crash::restart_to_save_log(if went_well { Reason::Requested } else { Reason::Crash });
+        if wants_log {
+            crash::end_with_log(if went_well { Reason::Requested } else { Reason::Crash });
         }
         println!("Hold the power button for 10 seconds to turn the computer off.");
     });
@@ -157,9 +165,14 @@ const COMMIT: &str = match option_env!("ALISIO_COMMIT") {
     None => "dev",
 };
 
-/// `first` is the file with the first program, and `others` the archive that it gets. The last two
-/// are what the clock said when the loader and the kernel started. Returns whether all went well.
-fn first_thread([first, others]: [&'static [u8]; 2], [loader_start, kernel_start]: [u64; 2]) -> bool {
+/// `first` is the file with the first program, and `others` the archive that it gets. After them
+/// are what the clock said when the loader and the kernel started, and what the loader had to tell.
+/// Returns whether all went well.
+fn first_thread(
+    [first, others]: [&'static [u8]; 2],
+    [loader_start, kernel_start]: [u64; 2],
+    loader_notes: &str,
+) -> bool {
     #[cfg(feature = "qemu")]
     selftest::run_with_threads(first, others);
 
@@ -186,6 +199,7 @@ fn first_thread([first, others]: [&'static [u8]; 2], [loader_start, kernel_start
     let [threads, waits] = [threads::waited(), waits::waited()].map(time::microseconds);
     println!("measured: thread lock {threads} us, wait lock {waits} us");
     // Again: a photo of the screen only has the end.
+    println!("{loader_notes}");
     println!("{NAME} {VERSION} ({COMMIT}): boot complete, nothing else to do yet");
     true
 }

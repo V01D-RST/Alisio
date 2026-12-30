@@ -29,8 +29,10 @@ impl Restart {
     /// Waits and restarts. Only returns if the computer did not obey.
     pub fn after_delay(&self) {
         self.clock.wait(self.delay_s);
-        // SAFETY: ring 0, and the firmware says that this is what this port is for.
-        unsafe { CpuPorts::new() }.write_u8(self.reset.port, self.reset.value);
-        self.clock.wait(2);
+        for value in self.reset.values() {
+            // SAFETY: ring 0, and the firmware says that this is what this port is for.
+            unsafe { CpuPorts::new() }.write_u8(self.reset.port, value);
+            self.clock.wait(2);
+        }
     }
 }

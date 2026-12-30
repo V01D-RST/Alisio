@@ -1,11 +1,17 @@
 //! The kernel's log in a piece of RAM that survives a warm restart, so that the loader
 //! can save it after a crash, or after a start without problems if somebody wants to see its
-//! log. RAM keeps garbage as happily as text, hence the checksum.
+//! log. RAM keeps garbage as happily as text, hence the checksum. The firmware may use any
+//! place meanwhile, hence the copies.
 //!
 //! A header and then the text, which wraps around over its oldest part when it is full.
 //! Header, in little-endian 64-bit numbers: the mark of a [`Reason`], bytes ever written, checksum.
 
 const HEADER: usize = 24;
+
+/// Bytes of each of the places for the log, and of the log while the kernel writes it.
+pub const SIZE: usize = 64 * 1024;
+/// How many copies there can be.
+pub const COPIES: usize = 5;
 
 /// Why there is a log for the loader.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -33,6 +39,17 @@ pub struct Sealed<'a> {
     pub text: [&'a [u8]; 2],
 }
 
+/// What there is where a log could be, after a restart.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Found<'a> {
+    Log(Sealed<'a>),
+    /// There was one, but something has changed since then.
+    DamagedLog,
+    /// Somebody has erased it, if there was one.
+    Zeros,
+    Other,
+}
+
 /// The log while the kernel writes it.
 pub struct CrashLog<'a> {
     memory: &'a mut [u8],
@@ -57,23 +74,45 @@ impl<'a> CrashLog<'a> {
         }
     }
 
-    /// Marks the log as finished. Without this the loader ignores it.
-    pub fn seal(self, reason: Reason) {
-        let (header, text) = self.memory.split_at_mut(HEADER);
+    /// Marks the log as finished. Without this the loader ignores it. Returns the part of the
+    /// memory in use, to copy it: the copies must have as much room.
+    pub fn seal(self, reason: Reason) -> &'a [u8] {
+        let memory = self.memory;
+        let (header, text) = memory.split_at_mut(HEADER);
         let checksum = checksum(self.written, in_use(text, self.written));
         for (field, value) in
             header.as_chunks_mut::<8>().0.iter_mut().zip([reason.mark(), self.written, checksum])
         {
             *field = value.to_le_bytes();
         }
+        let used = in_use(text, self.written).len();
+        &memory[..HEADER + used]
     }
+}
+
+/// What the last start left in `memory`.
+pub fn look(memory: &[u8]) -> Found<'_> {
+    if let Some(log) = sealed(memory) {
+        Found::Log(log)
+    } else if mark_in(memory).is_some() {
+        Found::DamagedLog
+    } else if memory.iter().all(|byte| *byte == 0) {
+        Found::Zeros
+    } else {
+        Found::Other
+    }
+}
+
+fn mark_in(memory: &[u8]) -> Option<Reason> {
+    let mark = u64::from_le_bytes(*memory.first_chunk()?);
+    [Reason::Crash, Reason::Requested].into_iter().find(|r| r.mark() == mark)
 }
 
 /// The log in `memory`, if the kernel finished it and it is intact.
 pub fn sealed(memory: &[u8]) -> Option<Sealed<'_>> {
     let (header, text) = memory.split_at_checked(HEADER)?;
     let field = |i: usize| u64::from_le_bytes(header[i * 8..][..8].try_into().expect("8 bytes"));
-    let reason = [Reason::Crash, Reason::Requested].into_iter().find(|r| r.mark() == field(0))?;
+    let reason = mark_in(memory)?;
     let written = field(1);
     let used = in_use(text, written);
     if text.is_empty() || field(2) != checksum(written, used) {
@@ -155,6 +194,35 @@ mod tests {
         let mut log = CrashLog::new(&mut memory).unwrap();
         log.append(b"all well");
         assert_eq!(read(&memory), None);
+    }
+
+    #[test]
+    fn it_says_what_a_restart_did_to_the_memory() {
+        let mut memory = [0; HEADER + 16];
+        write(&mut memory, &[b"some text"]);
+        assert!(matches!(look(&memory), Found::Log(_)));
+        memory[HEADER] ^= 1;
+        assert_eq!(look(&memory), Found::DamagedLog);
+        memory[0] ^= 1;
+        assert_eq!(look(&memory), Found::Other);
+        assert_eq!(look(&[0; HEADER + 16]), Found::Zeros);
+        let mut almost = [0; HEADER + 16];
+        almost[HEADER + 15] = 1;
+        assert_eq!(look(&almost), Found::Other);
+    }
+
+    #[test]
+    fn a_copy_is_as_good_as_the_log() {
+        let (mut memory, mut copy) = ([0; HEADER + 16], [0xaa; HEADER + 16]);
+        for texts in [&[&b"short"[..]][..], &[], &[b"more than the 16 bytes that there are"]] {
+            let mut log = CrashLog::new(&mut memory).unwrap();
+            texts.iter().for_each(|t| log.append(t));
+            let all = log.seal(Reason::Crash);
+            assert_eq!(all.len(), HEADER + texts.concat().len().min(16), "it copies no more than it needs");
+            copy[..all.len()].copy_from_slice(all);
+            assert_eq!(sealed(&copy), sealed(&memory));
+            assert!(sealed(&copy).is_some());
+        }
     }
 
     #[test]

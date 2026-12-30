@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use alisio_abi::qemu::{EXIT_FAILURE, EXIT_PORT, EXIT_SUCCESS, process_status};
 
-use crate::screen;
+use crate::screen::{self, Picture};
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum End {
@@ -168,8 +168,9 @@ pub fn watch_screen(
         }
         let taken =
             monitor.as_mut().is_some_and(|m| m.run(&format!("screendump {}", picture.display())).is_ok());
-        if let Some(seen) = std::fs::read(picture).ok().filter(|_| taken).and_then(|p| screen::read(&p)) {
-            text = seen;
+        let file = std::fs::read(picture).ok().filter(|_| taken);
+        if let Some(seen) = file.as_deref().and_then(Picture::parse) {
+            text = screen::read(&seen);
             if expected.iter().all(|e| text.contains(e)) {
                 break End::TextSeen;
             }

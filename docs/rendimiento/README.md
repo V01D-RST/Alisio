@@ -59,8 +59,9 @@ Las unidades son microsegundos (`us`) y nanosegundos (`ns`). Una casilla vacía 
 - Un mensaje tarda más con las demás CPU ocupadas (7,1 µs) que libres (4,7 µs). Puede ser la barrera contra Spectre al cambiar de
   programa en la misma CPU: está sin medir por separado.
 
-**QEMU con KVM y 2 CPU:** el candado de las esperas no se notaba. Con todas las CPU cambiando de hilo a la vez, cada cambio tardaba solo un
-16 % más.
+**QEMU con KVM:** con 2 CPU, el candado de las esperas no se notaba: con todas cambiando de hilo a la vez, cada cambio tardaba solo un 16 %
+más. Con los dos candados repartidos (`6995aaec7`) y 4 CPU, tarda lo mismo que con una sola, 6,5 µs, y las esperas por los candados en todo el
+arranque suman 0,14 ms. Esa fila **no se puede comparar** con la anterior del mismo procesador: aquella máquina de CI tenía 2 CPU.
 
 **QEMU sin aceleración:** desde `dd82eec26`, `switch` sale un 64 % peor y `full switch` un 53 %, pero **no es del kernel**. Los datos de las
 colas de hilos están ahora en el montón, y a veces caen en una página donde antes se ejecutó el firmware. QEMU conserva la traducción

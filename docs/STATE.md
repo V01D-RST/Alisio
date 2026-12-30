@@ -29,7 +29,8 @@ aprobadas.
 hilos de CPU con los P y los E distinguidos, las protecciones de esa CPU, los programas que se comunican, el que falla sin afectar a los
 demás, el modo restringido y la copia de espacios en las medidas, y el reinicio.
 
-Solo en QEMU, y **sin probar en hardware real**: el panel rojo de fallo, escribir en el USB, los errores de hardware y las pruebas de carga.
+Solo en QEMU, y **sin probar en hardware real**: el panel rojo de fallo, los códigos QR, escribir en el USB, los errores de hardware y las
+pruebas de carga.
 En el HP y el MSI no se ha probado nada.
 
 - `cargo xtask test` compila, crea la imagen y la arranca desde un USB emulado. Sale con error si algo falla.
@@ -41,9 +42,14 @@ En el HP y el MSI no se ha probado nada.
   panel rojo. Las pruebas leen el texto de una captura de QEMU, a 1280x800 y a 1920x1080, sin puerto serie.
 - **Informe de fallos:** cualquier excepción de CPU termina con la causa, la dirección y los registros, en vez de reiniciar.
   Funciona también con la pila agotada o inservible, porque los fallos más graves usan pilas de emergencia propias.
-- **Informe guardado en el USB:** tras un fallo, el kernel espera 60 segundos y reinicia en caliente. El cargador guarda el
+- **El registro entero en la pantalla:** tras un fallo, y al terminar un arranque con `report=always`, salen códigos QR con todo el
+  registro como texto ([decisión 0011](adr/0011-registro-en-pantalla.md)). El de un arranque en QEMU, unos 3 KB, cabe en tres. Las
+  pruebas los recuperan de una captura y comprueban que son idénticos al puerto serie. Tres lectores ajenos los leen en la captura, y uno
+  de ellos, también en todas las fotos simuladas. Falta un móvil de verdad.
+- **Informe guardado en el USB:** tras un fallo, el kernel espera 3 minutos y reinicia en caliente. El cargador guarda el
   registro en `\ALISIO\CRASH01.TXT` (hasta 99, sin sobrescribir) y espera una tecla antes de volver a arrancar.
-  `crash-delay=` en `CMDLINE.TXT` cambia la espera.
+  `crash-delay=` en `CMDLINE.TXT` cambia la espera. El kernel deja cinco copias en la RAM, basta con que una llegue intacta, y el
+  cargador dice cómo ha encontrado cada una.
 - **Registro de un arranque correcto:** con `report=always` en `CMDLINE.TXT`, como lleva la imagen publicada, el equipo se reinicia al
   terminar y el cargador guarda el registro en `\ALISIO\LOG01.TXT`, por el mismo camino que un fallo. Así vuelve el resultado de cada
   prueba en un portátil. Probado con un USB cuatro veces mayor que la imagen. **En el Lenovo no se guarda:** ver más abajo.
@@ -209,9 +215,12 @@ En el HP y el MSI no se ha probado nada.
   lo avisa.
 - El modo de escritura rápida en pantalla (*write-combining*) no se nota en QEMU: su efecto solo se verá en los portátiles.
 - Windows no da letra a la partición del USB, porque es de sistema EFI: las instrucciones de la prueba traen la orden que la muestra.
-- **Informe en el USB:** en el Lenovo no llega al arranque siguiente: [#38](https://github.com/V01D-RST/Alisio/issues/38).
-  O el reinicio borra la RAM, o el firmware usa esa zona, y el cargador no dice cuál. Mientras tanto, los resultados y los fallos
-  vuelven en una foto. Falta comprobarlo en el HP y el MSI.
+- **Informe en el USB:** en el Lenovo no llegó al arranque siguiente: [#38](https://github.com/V01D-RST/Alisio/issues/38). Las causas
+  posibles son que el firmware reinicie cortando la corriente, que Windows le haya pedido borrar la RAM, que la borre siempre o que use esas
+  zonas. Las dos primeras ya se tratan o se detectan, **sin probar en hardware real**; la prueba 2 dirá cuál es. Falta comprobarlo en el HP
+  y el MSI.
+- **Códigos QR:** a 1920x1080, los puntos son muy pequeños si el registro pasa de unos 8,5 KB, y falta lo más antiguo si pasa de unos
+  14 KB. En pantallas menores, antes.
 - Tras un fallo hay que volver a elegir el USB en el menú de arranque si el equipo no lo hace solo. No se puede fijar sin
   escribir variables UEFI, que está prohibido.
 - El reinicio usa el registro que indican las tablas ACPI, solo si es un puerto de E/S. Si no, el informe queda en pantalla.
@@ -223,9 +232,9 @@ En el HP y el MSI no se ha probado nada.
 
 ## Siguiente paso
 
-La segunda de las [tareas de la fase 2](fase-2-tareas.md), [#38](https://github.com/V01D-RST/Alisio/issues/38): que el registro del
-Lenovo vuelva aunque el equipo se reinicie. La primera, [#37](https://github.com/V01D-RST/Alisio/issues/37), está hecha a falta de su cifra
-en el Lenovo.
+La tercera de las [tareas de la fase 2](fase-2-tareas.md), [#41](https://github.com/V01D-RST/Alisio/issues/41): grupos, con límites y
+cierre de varios programas juntos. Las dos primeras, [#37](https://github.com/V01D-RST/Alisio/issues/37) y
+[#38](https://github.com/V01D-RST/Alisio/issues/38), están hechas a falta de lo que diga el Lenovo en la prueba 2.
 
 Las siguientes versiones las publica el usuario con un [flujo de GitHub Actions](pruebas/README.md). Su último paso, crear la versión,
 está sin probar hasta que lo lance por primera vez.

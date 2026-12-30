@@ -1,6 +1,7 @@
 //! Builds, runs and tests Alisio: `cargo xtask <command>`. Standard library only.
 
 mod build;
+mod codes;
 mod image;
 mod measure;
 mod qemu;

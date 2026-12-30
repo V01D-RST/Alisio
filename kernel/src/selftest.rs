@@ -14,6 +14,7 @@ use core::hint::{black_box, spin_loop};
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use alisio_abi::boot::{BootInfo, DIRECT_MAP_BASE, PAGE_SIZE};
+use alisio_abi::crash_log::{CrashLog, Reason, SIZE};
 use alisio_arch::apic::LocalApic;
 use alisio_arch::port::{CpuPorts, PortIo};
 use alisio_arch::{cpu, machine_check};
@@ -29,7 +30,7 @@ use crate::memory::PAGES;
 use crate::once::Once;
 use crate::stack::Stacks;
 use crate::time::{self, AcpiClock};
-use crate::{cpus, interrupts};
+use crate::{cpus, interrupts, restart};
 
 mod programs;
 mod threads;
@@ -106,6 +107,32 @@ pub fn wrong_time(time: u64) -> u64 {
     if is_running("wrong-clock") && cpus::current().number == 2 { time + (1 << 32) } else { time }
 }
 
+/// A mistake while showing the codes with the log.
+pub fn break_codes() {
+    assert!(!is_running("broken-codes"), "requested while showing the codes");
+}
+
+/// Restarts leaving in the places for the log what firmware could leave, and two logs that are not
+/// the same.
+fn leave_damaged_logs(info: &BootInfo) {
+    let mut places = info.crash_logs.map(|place| {
+        assert_eq!(place.len, SIZE as u64);
+        // SAFETY: RAM in the direct map that nobody uses until the log is sealed.
+        unsafe { core::slice::from_raw_parts_mut((DIRECT_MAP_BASE + place.addr) as *mut u8, SIZE) }
+    });
+    for (i, place) in places.iter_mut().enumerate() {
+        let mut log = CrashLog::new(place).unwrap();
+        log.append(if i == 2 { b"Alisio kernel, second log\n" } else { b"Alisio kernel, first log\n" });
+        log.seal(Reason::Crash);
+    }
+    places[0][100] ^= 1; // after the text: it does not matter
+    places[1][30] ^= 1;
+    places[3].fill(0);
+    places[4].fill(0x5a);
+    cpu::write_back_caches();
+    restart::prepared().expect("QEMU can restart").after_delay();
+}
+
 /// Tests of the first CPU, before it runs threads.
 pub fn run(info: &BootInfo, acpi_clock: Option<AcpiClock>) {
     let Some(&Some(test)) = TEST.get() else { return };
@@ -133,6 +160,7 @@ pub fn run(info: &BootInfo, acpi_clock: Option<AcpiClock>) {
             println!("self-test: a late timer is not a broken one");
             return;
         }
+        "damaged-logs" => leave_damaged_logs(info),
         "interrupted-registers" => return keep_registers_through_interrupts(),
         "interrupted-heap" => return use_heap_from_interrupts(),
         "noisy-devices" => return silence_what_the_firmware_left(),
@@ -146,7 +174,7 @@ pub fn run(info: &BootInfo, acpi_clock: Option<AcpiClock>) {
             println!("self-test: waiting for the hardware");
             cpu::halt_forever();
         }
-        "panic" => panic!("requested on the command line"),
+        "panic" | "broken-codes" => panic!("requested on the command line"),
         "stack-guard" => write_to((first.main.start - 1) as *mut u8),
         "busy-screen" => {
             let _console = CONSOLE.lock();

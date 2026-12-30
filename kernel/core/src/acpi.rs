@@ -16,6 +16,23 @@ pub struct ResetRegister {
     pub value: u8,
 }
 
+impl ResetRegister {
+    /// What to write, one after another until the computer restarts. If the firmware asks for a
+    /// restart that turns the power off for a moment, first comes the one that does not: RAM only
+    /// keeps the log while it has power.
+    ///
+    /// That is only known for the reset control register of PCs, in port 0xCF9: 0x0E restarts with
+    /// a power cycle and 0x06 without it (Intel 600 Series Chipset Family PCH Datasheet, volume 1,
+    /// 648364 rev. 005, 23.1.11, table 63).
+    pub fn values(self) -> impl Iterator<Item = u8> {
+        const PORT: u16 = 0xcf9;
+        const WITH_POWER_CYCLE: u8 = 0x0e;
+        const WITHOUT_POWER_CYCLE: u8 = 0x06;
+        let turns_off = self.port == PORT && self.value & WITH_POWER_CYCLE == WITH_POWER_CYCLE;
+        turns_off.then_some(WITHOUT_POWER_CYCLE).into_iter().chain([self.value])
+    }
+}
+
 /// The power management timer: a 32-bit I/O port that counts at [`TIMER_HZ`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Timer {
@@ -159,6 +176,19 @@ mod tests {
     const FADT: usize = 0x300;
     const SIZE: usize = 0x500;
     const MADT_LEN: usize = 44 + 8 + 12 + 6;
+
+    #[test]
+    fn a_restart_keeps_the_memory_powered_if_there_is_a_way() {
+        let values = |port, value| ResetRegister { port, value }.values().collect::<Vec<_>>();
+        // What the firmware asks for would turn everything off for a moment.
+        assert_eq!(values(0xcf9, 0x0e), [0x06, 0x0e]);
+        assert_eq!(values(0xcf9, 0x0f), [0x06, 0x0f]);
+        // It already does what we need, or something else.
+        assert_eq!(values(0xcf9, 0x06), [0x06]);
+        assert_eq!(values(0xcf9, 0x01), [0x01]);
+        // Another register, with its own values.
+        assert_eq!(values(0xb2, 0x0e), [0x0e]);
+    }
 
     /// Sums to zero over `[start, start + len)` by changing the byte at `at`.
     fn fix_checksum(ram: &mut [u8], start: usize, len: usize, at: usize) {

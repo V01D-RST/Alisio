@@ -23,7 +23,8 @@ El registro pasa de un arranque al siguiente en la RAM, y el cargador no lo enco
 - Quedan dos causas posibles: que el reinicio borre la RAM, o que el firmware use justo esa zona. El cargador no dice cuál, porque calla
   en los dos casos.
 
-La próxima imagen lo dirá. Mientras tanto, en este equipo el resultado vuelve en una foto.
+La próxima imagen lo dirá: qué encuentra en cada sitio, cómo pide el firmware que se reinicie y si alguien le ha pedido que borre la RAM.
+También deja el registro entero en la pantalla, en códigos QR ([0011](../adr/0011-registro-en-pantalla.md)).
 
 ## Lo que salió en pantalla
 

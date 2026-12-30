@@ -22,7 +22,7 @@ Aceptada el 2026-12-28.
 - Pantalla de error legible y registro en una zona de RAM reservada. Tras un reinicio en caliente, el cargador la guarda
   en el USB antes de seguir.
 - Hay que comprobar en cada equipo que el firmware conserva esa memoria. Si la borra, queda la pantalla de error con un
-  código QR.
+  código QR. Cómo se hace: [0011](0011-registro-en-pantalla.md).
 
 **Protección de los equipos**
 - El driver NVMe (fase 2) solo admitirá una lista cerrada de comandos de lectura. Escribir exigirá a la vez una compilación

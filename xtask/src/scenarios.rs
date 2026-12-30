@@ -6,14 +6,17 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::build::{self, Artifacts};
-use crate::image;
 use crate::qemu::{self, Display, Drive, End, Hardware, MonitorSocket, Watch};
+use crate::screen::Picture;
+use crate::{codes, image};
 
 /// Generous: software emulation on a busy CI machine is slow.
 const TIME_LIMIT: Duration = Duration::from_secs(120);
 
 /// The loader asks for a key after saving a crash report.
 const KEY_REQUEST: &str = "Press any key";
+/// The kernel has written everything that it had to, also on the screen.
+const LAST_MESSAGE: &str = "and this will be saved there.";
 /// The kernel is ready for [`Scenario::monitor`].
 const MONITOR_REQUEST: &str = "self-test: waiting for the hardware";
 
@@ -29,6 +32,9 @@ struct Scenario {
     drive: Drive,
     /// Let the kernel restart the machine, instead of ending it with a verdict.
     restarts: bool,
+    /// The codes on the screen before the first restart must have the whole log. There must be time for
+    /// a picture.
+    codes: bool,
     /// Watch the screen, on a machine without serial port, instead of the serial port.
     on_screen: bool,
     kernel: Kernel,
@@ -82,6 +88,7 @@ const BOOT: Scenario = Scenario {
     display: Display::Default,
     drive: Drive::Usb,
     restarts: false,
+    codes: false,
     on_screen: false,
     kernel: Kernel::Intact,
     program: FirstProgram::Init,
@@ -242,8 +249,8 @@ const SCENARIOS: &[Scenario] = &[
         on_screen: true,
         end: End::TextSeen,
         output: &[
-            "Alisio kernel",
-            "screen: 1920x1080",
+            "The codes below have the whole log",
+            "on CPU 0, in Alisio kernel",
             "KERNEL PANIC: kernel stack overflow at 0xffffffff8",
             "vector 8",
             "Take a photo of this screen",
@@ -259,6 +266,26 @@ const SCENARIOS: &[Scenario] = &[
         ..BOOT
     },
     Scenario {
+        name: "the screen of a crash has the whole log as codes",
+        cmdline: "test=stack-overflow crash-delay=5",
+        display: Display::FullHd,
+        restarts: true,
+        codes: true,
+        end: End::TextSeen,
+        output: &["report is in \\ALISIO\\CRASH01.TXT"],
+        new_files: &[("/ALISIO/CRASH01.TXT", SAVED_REPORT)],
+        ..BOOT
+    },
+    Scenario {
+        name: "a failure while drawing the codes does not lose the log",
+        cmdline: "test=broken-codes crash-delay=1",
+        restarts: true,
+        end: End::TextSeen,
+        output: &["report is in \\ALISIO\\CRASH01.TXT", "The computer restarts in 1 s"],
+        new_files: &[("/ALISIO/CRASH01.TXT", &["Alisio kernel", "requested on the command line"])],
+        ..BOOT
+    },
+    Scenario {
         name: "crash reports are saved on the USB drive after a restart",
         cmdline: "test=stack-overflow crash-delay=1",
         restarts: true,
@@ -269,6 +296,25 @@ const SCENARIOS: &[Scenario] = &[
             "The computer restarts in 1 s",
         ],
         new_files: &[("/ALISIO/CRASH01.TXT", SAVED_REPORT), ("/ALISIO/CRASH02.TXT", SAVED_REPORT)],
+        ..BOOT
+    },
+    Scenario {
+        name: "one intact copy of the log is enough, and the loader says what happened to the others",
+        cmdline: "test=damaged-logs crash-delay=1",
+        memory_mib: 8 * 1024,
+        restarts: true,
+        end: End::TextSeen,
+        output: &[
+            "the log of the last start, in RAM: intact at 128 MiB, damaged at 256 MiB, \
+             intact at 512 MiB, zeros at 1024 MiB, something else at 6144 MiB",
+            "request to erase the RAM in the next start: none",
+            "report is in \\ALISIO\\CRASH01.TXT",
+            "report is in \\ALISIO\\CRASH02.TXT",
+        ],
+        new_files: &[
+            ("/ALISIO/CRASH01.TXT", &["Alisio kernel, first log"]),
+            ("/ALISIO/CRASH02.TXT", &["Alisio kernel, second log"]),
+        ],
         ..BOOT
     },
     Scenario {
@@ -289,13 +335,14 @@ const SCENARIOS: &[Scenario] = &[
     // As similar to the first test on a laptop as it gets here.
     Scenario {
         name: "what the laptops get works on a USB drive that is larger",
-        cmdline: "report=always crash-delay=1",
+        cmdline: "report=always crash-delay=5",
         kernel: Kernel::Release,
         cpus: "8,cores=4,threads=2",
         memory_mib: 24 * 1024,
         display: Display::FullHd,
         drive: Drive::LargerUsb,
         restarts: true,
+        codes: true,
         end: End::TextSeen,
         output: &["log is in \\ALISIO\\LOG01.TXT", "screen: 1920x1080", "ACPI tables: FACP", "8 working"],
         new_files: &[("/ALISIO/LOG01.TXT", SAVED_LOG)],
@@ -1116,23 +1163,30 @@ fn run(scenario: &Scenario, artifacts: &Artifacts, release: &Artifacts) -> Resul
         restarts: scenario.restarts,
     };
     let machine = qemu::machine(&disk, &variables, &hardware)?;
+    let picture = dir.join(format!("{id}.ppm"));
+    let _ = std::fs::remove_file(&picture); // from an earlier run
     let (end, output) = if scenario.on_screen {
-        qemu::watch_screen(machine, &dir.join(format!("{id}.ppm")), scenario.output, TIME_LIMIT)
+        qemu::watch_screen(machine, &picture, scenario.output, TIME_LIMIT)
     } else {
         let stop_at = if scenario.end == End::TextSeen { scenario.output.first().copied() } else { None };
         let monitor = MonitorSocket::new();
         let machine = qemu::with_serial(machine, &monitor);
         let machine = if scenario.restarts { machine } else { qemu::with_verdict(machine) };
-        // If this fails, the kernel waits for nothing and the scenario runs out of time.
+        let take_picture = format!("screendump {}", picture.display());
+        let (when, command) = match scenario.monitor {
+            Some(command) => (MONITOR_REQUEST, command),
+            None => (LAST_MESSAGE, &*take_picture),
+        };
+        // If this fails, the kernel waits for nothing or there is no picture: it will be noticed.
         let run_command = || {
             // The message comes before whoever asks has finished writing it, also on the screen.
             std::thread::sleep(Duration::from_millis(300));
-            let _ = monitor.connect().map(|mut m| m.run(scenario.monitor.unwrap_or_default()));
+            let _ = monitor.connect().map(|mut m| m.run(command));
         };
         let watch = Watch {
             stop_at,
             press_key_at: Some(KEY_REQUEST),
-            call_at: Some((MONITOR_REQUEST, &run_command)),
+            call_at: Some((when, &run_command)),
             echo: false,
         };
         qemu::supervise(machine, watch, TIME_LIMIT)
@@ -1155,15 +1209,36 @@ fn run(scenario: &Scenario, artifacts: &Artifacts, release: &Artifacts) -> Resul
     // Several CPUs may crash at once, but only one tells it.
     let too_many_reports = !scenario.restarts && output.matches("KERNEL PANIC").count() > 1;
     let mixed = output.lines().find(|line| is_mixed(line));
-    if end == scenario.end && missing.is_empty() && !too_many_reports && mixed.is_none() && disks.is_ok() {
+    let codes = if scenario.codes { check_codes(&picture, &output) } else { Ok(()) };
+    if end == scenario.end
+        && missing.is_empty()
+        && !too_many_reports
+        && mixed.is_none()
+        && disks.is_ok()
+        && codes.is_ok()
+    {
         return Ok(());
     }
     Err(format!(
         "ended with {end:?}, expected {:?}; missing output: {missing:?}; \
-         too many reports: {too_many_reports}; mixed messages: {mixed:?}; disks: {disks:?}\n{}",
+         too many reports: {too_many_reports}; mixed messages: {mixed:?}; disks: {disks:?}; \
+         codes: {codes:?}\n{}",
         scenario.end,
         shorten(output.trim())
     ))
+}
+
+/// The codes in a picture must have the same as the serial port, from the first message of the kernel to
+/// the one that says that they are there.
+fn check_codes(picture: &std::path::Path, output: &str) -> Result<(), String> {
+    let file = std::fs::read(picture).map_err(|e| format!("no picture: {e}"))?;
+    let log = codes::read(&Picture::parse(&file).ok_or("the picture is not whole")?)?;
+    let output = output.replace("\r\n", "\n");
+    let start = output.find("Alisio kernel").ok_or("the kernel did not start")?;
+    match output[start..].strip_prefix(&log) {
+        Some(rest) if rest.starts_with("The codes below have the whole log") => Ok(()),
+        _ => Err(format!("they have something else:\n{log}")),
+    }
 }
 
 /// Only the beginning and the end, if it is very long.

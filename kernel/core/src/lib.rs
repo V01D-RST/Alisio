@@ -15,10 +15,12 @@ pub mod handles;
 #[cfg(test)]
 mod interleavings;
 pub mod locks;
+pub mod log_codes;
 pub mod memory;
 pub mod page_allocator;
 pub mod page_users;
 pub mod protection;
+pub mod qr;
 #[cfg(test)]
 mod random;
 pub mod regions;

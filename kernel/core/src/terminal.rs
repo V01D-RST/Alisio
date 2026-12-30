@@ -136,6 +136,39 @@ impl<'a, C: Canvas> Terminal<'a, C> {
         self.style = style;
     }
 
+    /// How many of the last rows with text are in the current style.
+    pub fn rows_in_style(&self) -> usize {
+        let is_in_style = |row: &usize| self.cells[row * self.layout.columns].style == self.style;
+        (0..self.used_rows()).rev().take_while(is_in_style).count()
+    }
+
+    /// Leaves the lower part of the screen for something else: moves the last `kept` rows with text to
+    /// the top, and from now on uses only those and `more` of them. Returns the first free row of
+    /// pixels. There is nothing below it.
+    pub fn make_room(&mut self, kept: usize, more: usize) -> usize {
+        let used = self.used_rows();
+        let kept = kept.min(used);
+        for row in 0..self.layout.rows {
+            for column in 0..self.layout.columns {
+                let from = (row + used - kept) * self.layout.columns + column;
+                let cell = if row < kept { self.cells[from] } else { Cell::BLANK };
+                self.set(column, row, cell);
+            }
+        }
+        self.row -= used - kept;
+        self.layout.rows = self.layout.rows.min(kept + more);
+        self.layout.origin(0, self.layout.rows).1
+    }
+
+    /// To draw where there is no text.
+    pub fn canvas(&mut self) -> &mut C {
+        &mut self.canvas
+    }
+
+    fn used_rows(&self) -> usize {
+        self.row + usize::from(self.column > 0)
+    }
+
     fn put(&mut self, character: char) {
         // Wrapping waits for the next character, so that a full line followed by a newline
         // does not leave an empty one. So does scrolling, to waste no row on a cursor.
@@ -325,6 +358,54 @@ mod tests {
         let background = |row: usize| picture.pixels[(layout.top + row * 10) * 75 + layout.left + 59];
         assert_ne!(background(0), background(1));
         assert_eq!(background(0), background(2));
+    }
+
+    #[test]
+    fn it_makes_room_for_something_else_below() {
+        // 10 columns and 9 rows.
+        let mut picture = Picture::new(75, 102);
+        let mut cells = [Cell::BLANK; 90];
+        let mut terminal = Terminal::new(&mut picture, &mut cells).unwrap();
+        terminal.write_str("1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n11").unwrap();
+        // A line that has not ended is one more.
+        let free = terminal.make_room(3, 2);
+        assert_eq!(free, 6 + 5 * 10);
+        for y in free..102 {
+            terminal.canvas().write_row(0, y, &[Color(0xabc); 75]);
+        }
+        // One more than there is room for: it scrolls, but only above.
+        terminal.write_str("\nmore\nand more\nlast").unwrap();
+        assert!(picture.pixels[free * 75..].iter().all(|&p| p == Color(0xabc)));
+        assert_eq!([0, 1, 2, 3, 4].map(|row| picture.line(row)), ["10", "11", "more", "and more", "last"]);
+    }
+
+    #[test]
+    fn making_room_keeps_what_there_is_if_it_is_less() {
+        let mut picture = Picture::new(75, 102);
+        let mut cells = [Cell::BLANK; 90];
+        let mut terminal = Terminal::new(&mut picture, &mut cells).unwrap();
+        terminal.write_str("1\n2\n").unwrap();
+        assert_eq!(terminal.make_room(5, 1), 6 + 3 * 10);
+        terminal.write_str("3").unwrap();
+        // Never more than there are.
+        assert_eq!(terminal.make_room(50, 50), 6 + 3 * 10);
+        assert_eq!([0, 1, 2, 3].map(|row| picture.line(row)), ["1", "2", "3", ""]);
+    }
+
+    #[test]
+    fn it_knows_how_long_the_alert_is() {
+        let mut picture = small();
+        let mut cells = [Cell::BLANK; 30];
+        let mut terminal = Terminal::new(&mut picture, &mut cells).unwrap();
+        terminal.write_str("log\n").unwrap();
+        terminal.set_style(Style::Alert);
+        assert_eq!(terminal.rows_in_style(), 0);
+        terminal.write_str("bad\nworse").unwrap();
+        assert_eq!(terminal.rows_in_style(), 2);
+        terminal.write_str("\n").unwrap();
+        assert_eq!(terminal.rows_in_style(), 2);
+        terminal.write_str("much worse\n").unwrap();
+        assert_eq!(terminal.rows_in_style(), 3);
     }
 
     #[test]
