@@ -228,3 +228,10 @@ En esta primera sesión haz solo la fase 0:
 1. **Primera prueba en el Lenovo**, no en el HP, y con ella se cierra la fase 1. El resto del criterio no cambia: arrancar desde
    USB y mostrar texto en pantalla, sin acceder a los discos internos. Los objetivos de rendimiento se siguen midiendo en el HP,
    cuando esté disponible.
+
+**2026-12-30**, con las [tareas de la fase 2](fase-2-tareas.md):
+
+1. **Archivos en los portátiles:** hasta la fase 12, en una segunda partición del USB de arranque.
+2. **Red de los portátiles:** en la fase 4. En la 2, solo en QEMU.
+3. **Biblioteca de cifrado:** se pide permiso cuando algo la necesite, no en la fase 2.
+4. **Pruebas en el Lenovo durante la fase 2:** dos, a mitad y al final.

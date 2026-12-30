@@ -1,6 +1,7 @@
 # Fase 2: tareas propuestas
 
-Estado: **propuesta, pendiente de aprobación.** Al aprobarla, cada fila será una issue del milestone "Fase 2".
+Estado: **aprobada el 2026-12-30.** Cada fila es una issue del milestone ["Fase 2"](https://github.com/V01D-RST/Alisio/milestone/2): la tarea 1 es la
+[#37](https://github.com/V01D-RST/Alisio/issues/37); la 2, la [#38](https://github.com/V01D-RST/Alisio/issues/38), y desde la 3, la tarea N es la issue N+38.
 
 **Criterio de salida de la fase:** consola usable, y archivos que sobreviven a reinicios y a cortes de energía simulados. Los cortes se
 prueban en QEMU. La consola y los reinicios, también en el Lenovo, con los archivos en el USB.
@@ -65,13 +66,15 @@ Todas incluyen sus pruebas y se comprueban con `cargo xtask check`. El orden es 
 | 22 | Medidas | Disco, red, memoria usada y cuánto cuesta tener los drivers fuera, frente al límite del 10 % de la [0001](adr/0001-kernel-hibrido.md) | 17, 19 |
 | 23 | **Prueba 3 en el Lenovo** | **La haces tú.** Consola, y archivos en el USB que siguen ahí al reiniciar | 17, 22 |
 
-## Lo que decides tú
+## Lo que ha decidido el usuario
 
-| Punto | Mi propuesta | Por qué |
+Aprobado también el 2026-12-30.
+
+| Punto | Decisión | Por qué |
 |---|---|---|
-| Dónde se guardan los archivos en los portátiles | En una segunda partición del mismo USB | Los discos internos no se tocan hasta la fase 12. Grabar el USB lo borra entero, y antes te lo confirmaré, como siempre |
+| Dónde se guardan los archivos en los portátiles | En una segunda partición del mismo USB | Los discos internos no se tocan hasta la fase 12. Grabar el USB lo borra entero, y antes se confirma cuál es, como siempre |
 | Red de los portátiles | En la fase 4, donde ya estaba prevista | QEMU no imita la Realtek del Lenovo, y el HP no está disponible. En esta fase la red funciona solo en QEMU |
-| Biblioteca de cifrado (HTTPS) | Aplazar la pregunta hasta que algo la necesite, en la fase 7a o la 5 | Había quedado en pedírtela en esta fase, pero nada de aquí la usa. **Esta fase no añade ninguna dependencia al sistema** |
+| Biblioteca de cifrado (HTTPS) | Se pedirá permiso cuando algo la necesite, en la fase 7a o la 5 | Estaba previsto pedirlo en esta fase, pero nada de aquí la usa. **Esta fase no añade ninguna dependencia al sistema** |
 | Pruebas en el Lenovo | Dos: a mitad de fase y al final | La primera saca pronto los problemas del USB real, que es lo más arriesgado |
 
 ## Lo que queda fuera
