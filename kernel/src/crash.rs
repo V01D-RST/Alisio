@@ -1,21 +1,24 @@
-//! The end of the road: says what went wrong and stops.
+//! The end of the road: says what went wrong and stops, or restarts for the loader to save the log.
 
 use core::fmt;
 use core::panic::PanicInfo;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
+use alisio_abi::crash_log::Reason;
 use alisio_abi::qemu::EXIT_FAILURE;
 use alisio_arch::exceptions::{Frame, Handler, Idt};
 use alisio_arch::gateway::Gateway;
 use alisio_arch::machine_check;
 use alisio_arch::{cpu, qemu};
 use alisio_kcore::exception::Exception;
+use alisio_kcore::terminal::Style;
 
 use crate::console::{self, println};
 use crate::cpus::{self, PerCpu};
+use crate::interrupts;
 use crate::once::Once;
+use crate::restart::{self, Restart};
 use crate::stack::Stacks;
-use crate::{interrupts, restart};
 
 /// The CPU that is reporting a crash, or [`NOBODY`].
 static REPORTER: AtomicUsize = AtomicUsize::new(NOBODY);
@@ -66,7 +69,7 @@ impl Handler for Report {
         let stack_guard = cpus::current().stack_guard();
         let cause = Exception { vector, error_code, fault_address, stack_guard };
         let place = if frame.is_from_program() { ", while a program was running" } else { "" };
-        stop(format_args!("{cause}{place}\n{HardwareErrors}{frame}"))
+        crash(format_args!("{cause}{place}\n{HardwareErrors}{frame}"))
     }
 
     fn interrupt(vector: u8) {
@@ -93,7 +96,30 @@ impl fmt::Display for HardwareErrors {
 
 #[panic_handler]
 fn panic(info: &PanicInfo) -> ! {
-    stop(format_args!("{info}"))
+    crash(format_args!("{info}"))
+}
+
+fn crash(report: fmt::Arguments) -> ! {
+    stop(|| {
+        // SAFETY: neither this function nor the others that were running continue.
+        unsafe { console::begin_report(Style::Alert) };
+        println!("KERNEL PANIC: {report}");
+        println!("on CPU {}", cpus::current().number);
+        // What follows is for the user, not for the report.
+        let sealed = console::seal_log(Reason::Crash);
+        println!("Take a photo of this screen to report the problem.");
+        restart::prepared().filter(|_| sealed)
+    })
+}
+
+/// Restarts as after a crash, so that the loader saves the log.
+pub fn restart_to_save_log(reason: Reason) -> ! {
+    stop(|| {
+        // SAFETY: as above.
+        unsafe { console::begin_report(Style::Normal) };
+        let sealed = console::seal_log(reason);
+        restart::prepared().filter(|_| sealed)
+    })
 }
 
 /// Whether the other CPUs have been told to stop. What they were doing stays half done.
@@ -101,11 +127,15 @@ pub fn is_being_reported() -> bool {
     REPORTER.load(Ordering::Relaxed) != NOBODY
 }
 
-fn stop(report: fmt::Arguments) -> ! {
+/// Stops all the CPUs, lets `tell` say why, and restarts the computer if it returns how.
+fn stop(tell: impl FnOnce() -> Option<&'static Restart>) -> ! {
     cpu::disable_interrupts();
     let this = cpus::current().number;
     match REPORTER.compare_exchange(NOBODY, this, Ordering::SeqCst, Ordering::SeqCst) {
-        Ok(_) => tell(report),
+        Ok(_) => {
+            cpus::stop_others();
+            end(tell());
+        }
         // This is also how the others obey: they receive an NMI.
         Err(reporter) if reporter != this => cpus::stand_aside(),
         // A second failure while reporting the first one must not recurse.
@@ -115,19 +145,11 @@ fn stop(report: fmt::Arguments) -> ! {
     cpu::halt_forever()
 }
 
-fn tell(report: fmt::Arguments) {
-    cpus::stop_others();
-    // SAFETY: neither this function nor the others that were running continue.
-    unsafe { console::begin_report() };
-    println!("KERNEL PANIC: {report}");
-    println!("on CPU {}", cpus::current().number);
-    // What follows is for the user, not for the report.
-    let sealed = console::seal_log();
-    println!("Take a photo of this screen to report the problem.");
-    if let Some(restart) = restart::prepared().filter(|_| sealed) {
+fn end(restart: Option<&Restart>) {
+    if let Some(restart) = restart {
         // The firmware may prefer another disk, and we do not write its variables.
         println!("The computer restarts in {} s.", restart.delay_s);
-        println!("Start it from the USB drive again, and this report will be saved there.");
+        println!("Start it from the USB drive again, and this will be saved there.");
         qemu::exit(EXIT_FAILURE);
         restart.after_delay();
         println!("It did not restart.");

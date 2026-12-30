@@ -1,8 +1,9 @@
-//! Saving the report of a crash, left in RAM by the kernel before a warm restart.
+//! Saving the log that the kernel left in RAM before a warm restart: the report of a crash, or what
+//! a start without problems wrote.
 
 use core::fmt::{self, Write};
 
-use alisio_abi::crash_log;
+use alisio_abi::crash_log::{self, Reason, Sealed};
 
 use crate::firmware::{Firmware, Pages, UsbDrive};
 use crate::uefi::Status;
@@ -13,14 +14,14 @@ use crate::uefi::Status;
 const PLACES: [u64; 4] = [128 << 20, 256 << 20, 512 << 20, 1 << 30];
 const PAGES: usize = 16;
 
-/// Saves the report of the last crash, if there is one, and returns memory for the next log.
+/// Saves the log that the last start left, if there is one, and returns memory for the next log.
 pub fn recover(firmware: Firmware, drive: UsbDrive) -> Option<Pages> {
     let mut log = None;
     for pages in PLACES.into_iter().filter_map(|place| firmware.allocate_at(place, PAGES)) {
         // SAFETY: the pages are ours and identity-mapped, and there is no other reference.
         let memory = unsafe { core::slice::from_raw_parts_mut(pages.as_ptr::<u8>(), pages.size()) };
-        if let Some(text) = crash_log::sealed(memory) {
-            announce(firmware, save(drive, text));
+        if let Some(Sealed { reason, text }) = crash_log::sealed(memory) {
+            announce(firmware, reason, save(drive, reason, text));
         }
         crash_log::erase(memory);
         if log.is_none() {
@@ -47,9 +48,9 @@ impl fmt::Display for SaveError {
     }
 }
 
-/// File for the report with this number.
+/// File for the log with this number.
 #[derive(Clone, Copy)]
-struct Report(u8);
+struct Report(Reason, u8);
 
 impl Report {
     const LAST: u8 = 99;
@@ -57,13 +58,17 @@ impl Report {
 
 impl fmt::Display for Report {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "\\ALISIO\\CRASH{:02}.TXT", self.0)
+        let name = match self.0 {
+            Reason::Crash => "CRASH",
+            Reason::Requested => "LOG",
+        };
+        write!(f, "\\ALISIO\\{name}{:02}.TXT", self.1)
     }
 }
 
-/// Never replaces an earlier report.
-fn save(drive: UsbDrive, text: [&[u8]; 2]) -> Result<Report, SaveError> {
-    for report in (1..=Report::LAST).map(Report) {
+/// Never replaces an earlier one.
+fn save(drive: UsbDrive, reason: Reason, text: [&[u8]; 2]) -> Result<Report, SaveError> {
+    for report in (1..=Report::LAST).map(|number| Report(reason, number)) {
         if !drive.exists(report).map_err(SaveError::Firmware)? {
             return drive.create(report, &text).map(|()| report).map_err(SaveError::Firmware);
         }
@@ -72,11 +77,15 @@ fn save(drive: UsbDrive, text: [&[u8]; 2]) -> Result<Report, SaveError> {
 }
 
 /// Waits for the user, so that a crash on every start does not restart the computer forever.
-fn announce(mut firmware: Firmware, saved: Result<Report, SaveError>) {
-    let _ = writeln!(firmware, "\nAlisio crashed the last time it ran.");
+fn announce(mut firmware: Firmware, reason: Reason, saved: Result<Report, SaveError>) {
+    let (last_time, what) = match reason {
+        Reason::Crash => ("Alisio crashed the last time it ran.", "report"),
+        Reason::Requested => ("Alisio ran without problems the last time.", "log"),
+    };
+    let _ = writeln!(firmware, "\n{last_time}");
     let _ = match saved {
-        Ok(report) => writeln!(firmware, "The report is in {report}, on the USB drive."),
-        Err(e) => writeln!(firmware, "The report could not be saved on the USB drive: {e}."),
+        Ok(report) => writeln!(firmware, "The {what} is in {report}, on the USB drive."),
+        Err(e) => writeln!(firmware, "The {what} could not be saved on the USB drive: {e}."),
     };
     firmware.ask_for_key(
         "Press any key to start again.\n\

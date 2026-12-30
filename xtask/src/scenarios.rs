@@ -141,6 +141,16 @@ const SAVED_REPORT: &[&str] = &[
     "r15 ", // the end of the report
 ];
 
+/// What comes back from a test on a laptop.
+const SAVED_LOG: &[&str] = &[
+    "Alisio kernel",
+    "MiB usable",
+    "init: a new one says that 5 and 6 are 11",
+    "measured: full switch ",
+    "measured: thread lock ",
+    "boot complete",
+];
+
 const WAITS_DONE: &[&str] = &[
     "probe: self-test: whoever waits is told, and nobody else",
     "self-test: waiting left nothing behind",
@@ -259,6 +269,39 @@ const SCENARIOS: &[Scenario] = &[
             "The computer restarts in 1 s",
         ],
         new_files: &[("/ALISIO/CRASH01.TXT", SAVED_REPORT), ("/ALISIO/CRASH02.TXT", SAVED_REPORT)],
+        ..BOOT
+    },
+    Scenario {
+        name: "the log of a start without problems is saved too, if asked for",
+        cmdline: "report=always crash-delay=1",
+        kernel: Kernel::Release,
+        restarts: true,
+        end: End::TextSeen,
+        output: &[
+            "log is in \\ALISIO\\LOG02.TXT",
+            "log is in \\ALISIO\\LOG01.TXT",
+            "boot complete",
+            "The computer restarts in 1 s",
+        ],
+        new_files: &[("/ALISIO/LOG01.TXT", SAVED_LOG), ("/ALISIO/LOG02.TXT", SAVED_LOG)],
+        ..BOOT
+    },
+    Scenario {
+        name: "the log is saved, if asked for, when the first program cannot run",
+        cmdline: "report=always crash-delay=1",
+        program: FirstProgram::Truncated,
+        kernel: Kernel::Release,
+        restarts: true,
+        end: End::TextSeen,
+        output: &["report is in \\ALISIO\\CRASH01.TXT", "ALISIO CANNOT START"],
+        new_files: &[("/ALISIO/CRASH01.TXT", &["Alisio kernel", "INIT.ELF cannot run"])],
+        ..BOOT
+    },
+    Scenario {
+        name: "asking for the log changes nothing where it cannot be saved",
+        cmdline: "report=always crash-delay=1",
+        drive: Drive::Internal,
+        output: &["crash reports: only on screen", "the log cannot be saved", "boot complete"],
         ..BOOT
     },
     Scenario {
