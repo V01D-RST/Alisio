@@ -18,11 +18,11 @@ use alisio_kcore::waits::End;
 
 use crate::calls::{self, Caller};
 use crate::console::println;
-use crate::interrupts;
 use crate::lock::Lock;
 use crate::program::{Others, Presence};
 use crate::space::{Memory, Space};
 use crate::waits::{Channel, Event, Message, Parcel, Reply, Waiter};
+use crate::{cpus, interrupts};
 use crate::{threads, waits};
 
 /// What a handle can lead to.
@@ -334,7 +334,7 @@ impl Process {
                 Object::Memory(memory),
                 first_rights::MEMORY.without(Rights::WRITE.and(Rights::EXECUTE)),
             ));
-            bytes.extend(len.to_le_bytes());
+            bytes.extend([len, cpus::working().count() as u64].into_iter().flat_map(u64::to_le_bytes));
         }
         let mut parcel = Parcel::from([Message { bytes, objects, reply: None }]);
         waits::with(|waits| waits.send(&other.0, &mut parcel)).expect("there is room for one");

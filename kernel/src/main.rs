@@ -64,11 +64,7 @@ extern "sysv64" fn kernel_main(boot_info: *const BootInfo) -> ! {
         console::save_log_in(info.crash_log);
         console::attach_screen(screen);
     }
-    println!(
-        "Alisio kernel {} ({})",
-        env!("CARGO_PKG_VERSION"),
-        option_env!("ALISIO_COMMIT").unwrap_or("dev")
-    );
+    println!("{NAME} {VERSION} ({COMMIT})");
     println!("screen: {}x{}", screen.width, screen.height);
     // SAFETY: `info` is valid, so it describes arrays the loader placed in RAM.
     let (regions, cmdline) =
@@ -134,6 +130,13 @@ extern "sysv64" fn kernel_main(boot_info: *const BootInfo) -> ! {
     unsafe { threads::run(startup::place_of(cpus::current())) }
 }
 
+const NAME: &str = "Alisio kernel";
+const VERSION: &str = env!("CARGO_PKG_VERSION");
+const COMMIT: &str = match option_env!("ALISIO_COMMIT") {
+    Some(id) => id,
+    None => "dev",
+};
+
 /// `first` is the file with the first program, and `others` the archive that it gets. The last two
 /// are what the clock said when the loader and the kernel started.
 fn first_thread([first, others]: [&'static [u8]; 2], [loader_start, kernel_start]: [u64; 2]) {
@@ -162,7 +165,8 @@ fn first_thread([first, others]: [&'static [u8]; 2], [loader_start, kernel_start
     }
     let [threads, waits] = [threads::waited(), waits::waited()].map(time::microseconds);
     println!("measured: thread lock {threads} us, wait lock {waits} us");
-    println!("boot complete, nothing else to do yet");
+    // Again: a photo of the screen only has the end.
+    println!("{NAME} {VERSION} ({COMMIT}): boot complete, nothing else to do yet");
     qemu::exit(EXIT_SUCCESS);
     println!("Hold the power button for 10 seconds to turn the computer off.");
 }

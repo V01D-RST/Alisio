@@ -23,5 +23,9 @@ name = "adder"
 test = false
 
 [[bin]]
+name = "measure"
+test = false
+
+[[bin]]
 name = "probe"
 test = false

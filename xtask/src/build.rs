@@ -26,8 +26,9 @@ pub struct Artifacts {
     pub kernel: Vec<u8>,
     /// The first program.
     pub init: Vec<u8>,
-    /// The one that it starts.
+    /// Those that it starts.
     pub adder: Vec<u8>,
+    pub measure: Vec<u8>,
     /// What the tests of the kernel run instead.
     pub probe: Vec<u8>,
 }
@@ -35,7 +36,7 @@ pub struct Artifacts {
 impl Artifacts {
     /// The file with what the first program can start.
     pub fn others(&self) -> Vec<u8> {
-        pack(&[("adder", &self.adder)])
+        pack(&[("adder", &self.adder), ("measure", &self.measure)])
     }
 
     /// The same for [`Self::probe`], which also starts itself.
@@ -76,6 +77,7 @@ pub fn artifacts(for_qemu: bool) -> Result<Artifacts, String> {
         kernel: read("target/x86_64-unknown-none/release/kernel")?,
         init: read("target/x86_64-unknown-none/release/init")?,
         adder: read("target/x86_64-unknown-none/release/adder")?,
+        measure: read("target/x86_64-unknown-none/release/measure")?,
         probe: read("target/x86_64-unknown-none/release/probe")?,
     })
 }
@@ -117,8 +119,12 @@ fn cargo(command: &[&str], arguments: &[&str]) -> Result<(), String> {
     }
 }
 
-/// Short commit id shown by the kernel at boot, with `+` for uncommitted changes.
+/// Short commit id shown by the kernel at boot, with `+` for uncommitted changes. CI says which one
+/// it is, because it builds a merge that nobody will find later.
 fn commit() -> String {
+    if let Ok(id) = std::env::var("ALISIO_COMMIT") {
+        return id.chars().take(9).collect();
+    }
     let git = |args: &[&str]| {
         let out = Command::new("git").current_dir(root()).args(args).output().ok()?;
         out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim().to_owned())

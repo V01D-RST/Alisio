@@ -13,11 +13,12 @@ use system::waits::*;
 
 use crate::objects::{HERE, PAGE, RW, SHARES, THERE, start_child_in};
 use crate::random::Random;
-use crate::team::{MS, Mutex, Own, SECOND, Signal, Team, close_all, move_to_line, sleep, soon};
+use crate::team::{MS, Mutex, SECOND, Signal, close_all, move_to_line, sleep, soon};
+use system::threads::{Own, Team};
 
 pub fn share(seed: u64, process: Handle, space: Handle) {
     let start = now();
-    let mut team = Team::new(process, space);
+    let mut team = Team::new(process, space, 32);
     take_turns(&mut team);
     fill_and_empty(&mut team);
     dine(&mut team);
@@ -411,7 +412,7 @@ pub fn lend(cpus: u64, process: Handle, space: Handle) {
     const MUCH: RangeInclusive<u64> = 40..=u64::MAX;
     const THE_SAME: RangeInclusive<u64> = 3..=30;
     let measure = |name: &str, expected: RangeInclusive<u64>, start: &dyn Fn(&mut Team)| {
-        let mut team = Team::new(process, space);
+        let mut team = Team::new(process, space, 32);
         let sides = [create_channel().expect("there is memory"), create_channel().expect("there is memory")];
         set_handles(sides.as_flattened());
         IS_OVER.store(false, Ordering::Relaxed);
@@ -489,7 +490,7 @@ fn go_on_at_once(process: Handle, space: Handle) {
     const TIMES: usize = 101;
     let event = create_event(0).expect("there is memory");
     set_handles(&[event]);
-    let mut team = Team::new(process, space);
+    let mut team = Team::new(process, space, 32);
     team.start_in_background(
         |_| {
             for i in 0..TIMES as u64 {

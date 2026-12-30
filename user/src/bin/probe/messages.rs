@@ -9,7 +9,8 @@ use system::waits::{after, now, on, wait_any, wait_for};
 use system::{call, exit, log};
 
 use crate::objects::{self, HERE, PAGE, RW, THERE, start_child};
-use crate::team::{MS, Own, Team, close_all, soon};
+use crate::team::{MS, close_all, soon};
+use system::threads::{Own, Team};
 
 pub fn use_them(process: Handle, space: Handle) {
     check_letters();
@@ -253,7 +254,7 @@ fn ask_without_answer(limit: u64, error: Error) {
 }
 
 fn check_calls(process: Handle, space: Handle) {
-    let mut team = Team::new(process, space);
+    let mut team = Team::new(process, space, 32);
     let sides = [create_channel().expect("there is memory"), create_channel().expect("there is memory")];
     for (place, handle) in CHANNELS.iter().zip(sides.as_flattened()) {
         place.store(handle.0, Ordering::Relaxed);

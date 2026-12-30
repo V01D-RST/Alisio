@@ -42,8 +42,16 @@ pub fn answer(reply: Handle, letter: &Letter) -> Result<(), Error> {
 pub struct Own {
     pub process: Handle,
     pub space: Handle,
-    /// Only for the first one: the archive with the others, and its length.
-    pub others: Option<(Handle, u64)>,
+    pub first: Option<ForFirst>,
+}
+
+/// Only for the first program.
+#[derive(Clone, Copy, Debug)]
+pub struct ForFirst {
+    /// The others.
+    pub archive: Handle,
+    pub archive_len: u64,
+    pub cpus: u64,
 }
 
 pub fn receive_own(channel: Handle) -> Result<Own, Error> {
@@ -51,6 +59,7 @@ pub fn receive_own(channel: Handle) -> Result<Own, Error> {
     receive(channel, &mut letter, NOW)?;
     let (own, rest) = letter.handles().split_first_chunk().expect("it has at least two");
     let [process, space] = *own;
-    let len = letter.bytes().try_into().map(u64::from_le_bytes);
-    Ok(Own { process, space, others: rest.first().copied().zip(len.ok()) })
+    let number = |at: usize| letter.bytes().get(at..at + 8)?.try_into().ok().map(u64::from_le_bytes);
+    let first = || Some(ForFirst { archive: *rest.first()?, archive_len: number(0)?, cpus: number(8)? });
+    Ok(Own { process, space, first: first() })
 }

@@ -1,5 +1,6 @@
 //! What must happen when the system boots in different situations.
 
+use std::path::PathBuf;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
@@ -101,6 +102,12 @@ const BOOT: Scenario = Scenario {
         "init: that program failed, and this one goes on",
         "init: a new one says that 5 and 6 are 11",
         "init: it ended when nobody needed it",
+        "measured: call ",
+        "measured: idle switch ",
+        " ns, idle message ",
+        "measured: switch ",
+        " ns, message ",
+        "measured: full switch ",
         "init ended with code 0",
         "measured: thread lock ",
         "boot complete",
@@ -190,7 +197,15 @@ const SCENARIOS: &[Scenario] = &[
         kernel: Kernel::Release,
         on_screen: true,
         end: End::TextSeen,
-        output: &["Alisio kernel", "MiB usable", "boot complete"],
+        // Everything that is copied from a photo of a laptop to docs/rendimiento, at once.
+        output: &[
+            "measured: firmware ",
+            "measured: call ",
+            "measured: full switch ",
+            "measured: thread lock ",
+            "Alisio kernel",
+            "boot complete",
+        ],
         ..BOOT
     },
     Scenario {
@@ -978,7 +993,7 @@ fn run(scenario: &Scenario, artifacts: &Artifacts, release: &Artifacts) -> Resul
     };
     let others = match scenario.others {
         Others::Intact => Some(&others[..]),
-        Others::Truncated => Some(&others[..others.len() / 2]),
+        Others::Truncated => Some(&others[..100]),
         Others::Missing => None,
     };
     write_image(&disk, &artifacts.loader, kernel, [program, others], scenario.cmdline)?;
@@ -1125,11 +1140,45 @@ pub fn run_interactive(cmdline: &str) -> Result<(), String> {
 
 /// Image without test code. Not yet meant for the laptops: see docs/STATE.md.
 pub fn write_release_image() -> Result<(), String> {
+    println!("{}", release_image("alisio.img")?.display());
+    Ok(())
+}
+
+fn release_image(name: &str) -> Result<PathBuf, String> {
     let artifacts = build::artifacts(false)?;
     check_no_test_code(&artifacts)?;
-    let disk = build::output_dir()?.join("alisio.img");
+    let disk = build::output_dir()?.join(name);
     let programs = [Some(&artifacts.init[..]), Some(&artifacts.others())];
     write_image(&disk, &artifacts.loader, Some(&artifacts.kernel), programs, "")?;
-    println!("{}", disk.display());
-    Ok(())
+    Ok(disk)
+}
+
+/// Boots several times what the laptops get, with nothing else going on, and gives what each one
+/// wrote.
+pub fn boot_release(times: usize) -> Result<Vec<String>, String> {
+    let disk = release_image("measure.img")?;
+    let variables = disk.with_extension("vars");
+    // More than there are here would wait for each other.
+    let cpus = std::thread::available_parallelism().map_or(1, |n| n.get()).min(4).to_string();
+    let hardware = Hardware {
+        cpu: BOOT.cpu,
+        cpus: &cpus,
+        memory_mib: BOOT.memory_mib,
+        display: BOOT.display,
+        drive: BOOT.drive,
+        other_disk: None,
+        restarts: false,
+    };
+    let boot = |_| {
+        let monitor = MonitorSocket::new();
+        let machine = qemu::with_serial(qemu::machine(&disk, &variables, &hardware)?, &monitor);
+        let watch = Watch { stop_at: Some("boot complete"), ..Watch::default() };
+        match qemu::supervise(machine, watch, TIME_LIMIT) {
+            (End::TextSeen, output) => Ok(output),
+            (end, output) => Err(format!("ended with {end:?}\n{}", shorten(output.trim()))),
+        }
+    };
+    let outputs = (0..times).map(boot).collect();
+    [&disk, &variables].into_iter().for_each(|file| _ = std::fs::remove_file(file));
+    outputs
 }

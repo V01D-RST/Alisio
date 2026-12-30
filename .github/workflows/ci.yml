@@ -17,6 +17,9 @@ jobs:
     # One job on purpose: minutes are limited and every extra job rounds up.
     runs-on: ubuntu-24.04
     timeout-minutes: 15
+    env:
+      # What the kernel says that it is: a commit that is easy to find, and not the merge of a test.
+      ALISIO_COMMIT: ${{ github.event.pull_request.head.sha || github.sha }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
@@ -27,5 +30,7 @@ jobs:
         run: if [ -e /dev/kvm ]; then sudo chmod 666 /dev/kvm; else echo "no KVM, using emulation"; fi
       - name: Formatting, lints, unit tests and QEMU scenarios
         run: cargo xtask check
+      - name: How long things take
+        run: cargo xtask measure
       - name: Hardware inventory script
         run: pwsh -NoProfile -File tools/hwinfo/tests/Test-HardwareInventory.ps1
