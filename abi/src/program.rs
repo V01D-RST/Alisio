@@ -163,8 +163,48 @@ pub const SET_LIMIT: u64 = 30;
 /// Group [WAIT], or 0 for that of this process, [`MEMORY`] or [`THREADS`], and [`USED`] or [`LIMIT`].
 pub const LOOK_AT_GROUP: u64 = 31;
 
+// A program can drive a device (docs/adr/0014): use its registers, wait for its interrupts, and let it use
+// memory. When the process ends, however it does, the kernel stops the device before anything else: until
+// then nothing of what it had is closed, nor what it lent is free. It can take a second or more.
+
+/// Machine [CONTROL], position. Gives the `Device` that is there: the list is always the same, and after the
+/// last one there is [`Error::BAD_ARGUMENT`].
+pub const FIND_DEVICE: u64 = 32;
+/// Device [READ], offset. Gives 4 bytes of its configuration, which says what it is and what it can do. The
+/// offset is a multiple of 4 below 4096.
+pub const LOOK_AT_DEVICE: u64 = 33;
+/// Device [CONTROL]. Turns it on, and from here on only this process can use the calls below with it. There
+/// is no way back, except to end. It starts as if the computer had just been turned on, if it is one of
+/// those that can.
+///
+/// Otherwise, it still has whatever its last driver left there, even half done. The first [`LISTEN`] or
+/// [`LEND`] lets it use the RAM again, so before that this program has to be sure that it is doing nothing.
+/// If not, and without an IOMMU, it could write in a memory that now is of somebody else.
+pub const DRIVE: u64 = 34;
+/// Device [CONTROL], and which of its zones of registers, below 6. In the lower half of the value, gives a
+/// `Memory` that only can be in the space of this process, and as [`OMITTED`]. In the upper half, how many
+/// pages it has. The kernel does not use it, so nothing for other calls can be there.
+///
+/// The zone starts where its address in the configuration says, within the first page: it can be smaller
+/// than one. There is nothing in the pages with the table of its interrupts, and a zone that shares a page
+/// with another device cannot be used.
+pub const GET_REGISTERS: u64 = 35;
+/// Device [CONTROL], and which of its interrupts, below [`MAX_INTERRUPTS`]. Gives an `Interrupt`, and there
+/// cannot be another for the same one. To wait for it is as to wait for an event. It can end once without
+/// any reason, and it says nothing of how many times the device has interrupted: those that come before the
+/// program waits again are only one. When nobody has it, the device cannot send it.
+pub const LISTEN: u64 = 36;
+/// Device [CONTROL], memory [those of the access], offset in it, size, access, and address of a list with
+/// 8 bytes for each page. Lets the device use that memory. The access is READ, WRITE or both. In the list,
+/// leaves the address of each page for the device, which has nothing to do with any other. Gives a `Loan`:
+/// until it is closed, the memory exists even if nobody has it.
+pub const LEND: u64 = 37;
+
 /// The highest number.
-pub const LAST_CALL: u64 = LOOK_AT_GROUP;
+pub const LAST_CALL: u64 = LEND;
+
+/// How many interrupts of a device can be used.
+pub const MAX_INTERRUPTS: u64 = 64;
 
 /// How many groups can contain one, besides that of the first program.
 pub const MAX_DEPTH: usize = 8;
@@ -228,7 +268,7 @@ pub struct Condition {
 pub struct ConditionKind(pub u32);
 
 impl ConditionKind {
-    /// Of an event.
+    /// Of an event or an interrupt.
     pub const ACTIVE: Self = Self(1);
     /// Of a process, a thread or a group. A group has ended when nothing is left in it.
     pub const ENDED: Self = Self(2);
@@ -389,7 +429,12 @@ pub mod first_rights {
     pub const GROUP: Rights = ANY.and(Rights::CONTROL).and(Rights::WAIT);
     pub const EVENT: Rights = ANY.and(Rights::SIGNAL).and(Rights::WAIT);
     pub const CHANNEL: Rights = ANY.and(Rights::READ).and(Rights::WRITE).and(Rights::WAIT);
-    pub const MACHINE: Rights = ANY.and(Rights::WRITE);
+    pub const MACHINE: Rights = ANY.and(Rights::WRITE).and(Rights::CONTROL);
+    pub const DEVICE: Rights = ANY.and(Rights::READ).and(Rights::CONTROL);
+    // What comes from a device is only for its driver.
+    pub const REGISTERS: Rights = Rights::READ.and(Rights::WRITE);
+    pub const INTERRUPT: Rights = Rights::WAIT;
+    pub const LOAN: Rights = Rights::NONE;
     /// There can only be one.
     pub const REPLY: Rights = Rights::SEND.and(Rights::WRITE).and(Rights::WAIT);
 }
@@ -449,4 +494,8 @@ impl Error {
     pub const CLOSED: Self = Self(12);
     /// The value at the address is another one.
     pub const CHANGED: Self = Self(13);
+    /// Another process drives the device, or did a moment ago, or there already is one for that interrupt.
+    pub const IN_USE: Self = Self(14);
+    /// The device does not answer.
+    pub const GONE: Self = Self(15);
 }

@@ -15,6 +15,8 @@ use crate::objects::Owned;
 pub const LOG_SERVICE: Name = Name::new("log");
 /// The name of what is needed to write in the log of the kernel.
 pub const MACHINE: Name = Name::new("machine");
+/// The name of the [`devices`](crate::devices) that it has to drive.
+pub const DEVICE: Name = Name::new("device");
 
 /// The size of a number in a message.
 const NUMBER: usize = size_of::<u64>();

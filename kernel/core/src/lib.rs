@@ -20,6 +20,7 @@ pub mod log_codes;
 pub mod memory;
 pub mod page_allocator;
 pub mod page_users;
+pub mod pci;
 pub mod protection;
 pub mod qr;
 #[cfg(test)]

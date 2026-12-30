@@ -251,6 +251,12 @@ pub fn stacks() -> [usize; 3] {
     [all - stacks.free.len(), all, stacks.count]
 }
 
+/// The memory of the tables of the scheduler, which never get smaller.
+#[cfg(feature = "qemu")]
+pub fn size_of_tables() -> usize {
+    scheduler().size()
+}
+
 fn new_stack() -> Result<Range<u64>, SpawnError> {
     let mut stacks = STACKS.lock();
     if let Some(start) = stacks.free.pop() {

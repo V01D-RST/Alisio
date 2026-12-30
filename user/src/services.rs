@@ -17,6 +17,7 @@ pub const TABLE: &[Entry] = &[
         kind: Kind::Service,
         uses: &[],
         writes_log: true,
+        drives: None,
         limits: Limits { memory: 4 << 20, threads: 4 },
     },
     // STUB: the last two are there in each boot until there is a way to ask for them. Nothing depends on them.
@@ -27,6 +28,7 @@ pub const TABLE: &[Entry] = &[
         kind: Kind::Service,
         uses: &[LOG_SERVICE],
         writes_log: false,
+        drives: None,
         limits: Limits { memory: 4 << 20, threads: 4 },
     },
     Entry {
@@ -36,6 +38,7 @@ pub const TABLE: &[Entry] = &[
         kind: Kind::Once,
         uses: &[LOG_SERVICE, PARTNER],
         writes_log: false,
+        drives: None,
         limits: Limits { memory: 64 << 20, threads: 200 },
     },
 ];

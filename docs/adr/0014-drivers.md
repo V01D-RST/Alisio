@@ -1,6 +1,6 @@
 # 0014. Drivers: qué recibe cada uno y cómo se le frena
 
-Aceptada el 2026-12-30. Es un diseño: no hay nada programado ni medido, salvo donde se dice.
+Aceptada el 2026-12-30. Lo que ya está programado se dice en [Qué está hecho](#qué-está-hecho).
 
 Concreta la [0001](0001-kernel-hibrido.md), que saca los drivers del kernel. Un driver es un servicio más: se arranca, se vigila y se habla
 con él como dice la [0013](0013-servicios.md).
@@ -78,7 +78,8 @@ El orden importa: hasta que el dispositivo no para, puede seguir escribiendo en 
 2. Espera a que termine lo que tuviera a medias, y lo reinicia si el dispositivo lo admite.
 3. **Solo entonces cierra las conexiones del driver** y suelta la memoria prestada. Así, cuando el servicio de archivos recibe el error,
    sabe que el disco ya no va a escribir en la memoria que le dio.
-4. `init` arranca otro driver con el mismo `Device`, que empieza como si se acabara de encender el equipo.
+4. `init` arranca otro driver con el mismo `Device`, que empieza como si se acabara de encender el equipo, si admite el reinicio. Si no, ver
+   [Límites conocidos](#límites-conocidos).
 
 Si el dispositivo no para y no hay IOMMU que lo bloquee, el sistema se detiene con su pantalla de fallo: seguir sería arriesgar los datos.
 
@@ -116,8 +117,36 @@ Cada proceso que hay en medio añade dos cambios de hilo a una operación suelta
 libres, así que serían unos 4 µs por proceso. Es un cálculo, no una medida. Con muchas operaciones a la vez debería ser mucho menos, porque
 un aviso sirve para varias. Lo dirá la tarea 22.
 
+## Qué está hecho
+
+En la tarea 6: el recorrido del bus, los objetos `Device`, `Interrupt` y el préstamo de memoria, la parada del dispositivo cuando su driver
+termina, y el reparto de `init`. Probado en QEMU con dos dispositivos muy distintos: `edu`, hecho para aprender a escribir drivers, y una
+tarjeta de red de Intel, detrás de un puente y con diez interrupciones. Los drivers de las pruebas fallan a mitad de una copia, terminan sin
+avisar, se cierran a la fuerza, piden lo que no deben y usan su dispositivo desde seis hilos a la vez, sin orden. **Sin probar en hardware
+real.** La imagen publicada no lleva ningún driver todavía.
+
+| Qué falta | Cuándo |
+|---|---|
+| La IOMMU, y con ella elegir el modo de las interrupciones | Tarea 7 |
+| Las páginas que comparten la tabla de interrupciones y otros registros | Tarea 7 |
+| El teclado PS/2 y la pantalla como `Device`, y los puertos | Tarea 8 |
+| Que un cliente use el segundo dispositivo de un mismo tipo | Tarea 12 |
+
+Se ha concretado así:
+
+- En la tabla de `init`, un servicio dice qué dispositivo maneja, por modelo o por tipo. Cada dispositivo tiene su propio programa: el
+  primero se llama como dice la tabla, y los siguientes, `nombre-2`, `nombre-3`… Si dos entradas valen para el mismo, lo lleva la primera.
+  Un driver sin dispositivo no arranca, y sus clientes lo saben.
+- `init` solo busca dispositivos si alguien de su tabla los maneja.
+- El aviso de que no hay IOMMU sale una vez por arranque, cuando se enciende el primer dispositivo.
+
 ## Límites conocidos
 
+- **Un dispositivo que no se puede reiniciar guarda lo que su driver dejó a medias.** Mientras nadie lo use, no puede tocar la RAM. Pero si
+  el siguiente driver le devuelve el permiso sin esperar a que acabe, termina de escribir donde le dijo el anterior, que ya es memoria de
+  otro. Lo vimos en una prueba mal escrita: escribió en las tablas de páginas de un programa, y el equipo se reinició sin informe. Sin IOMMU
+  solo lo evita el orden que explica `user/src/devices.rs`. Con ella, esa dirección ya no lleva a ningún sitio.
+- Sin IOMMU, un driver que cierra un préstamo mientras su dispositivo aún lo usa causa el mismo daño.
 - La IOMMU separa funciones PCIe. Dos del mismo chip podrían hablarse entre sí sin pasar por ella.
 - Lo que un dispositivo puede hacerse a sí mismo depende de su driver: la IOMMU no impide escribir en un disco. Por eso las reglas de los
   discos van aparte.

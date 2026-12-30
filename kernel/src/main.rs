@@ -11,6 +11,7 @@ mod calls;
 mod console;
 mod cpus;
 mod crash;
+mod devices;
 mod groups;
 mod heap;
 mod interrupts;
@@ -137,6 +138,7 @@ extern "sysv64" fn kernel_main(boot_info: *const BootInfo) -> ! {
     unsafe {
         let apic = interrupts::start(&controllers, processor);
         time::start(processor, acpi_clock, apic);
+        devices::find(acpi::configuration_spaces(info.acpi_root, tables));
         startup::start_all(&controllers, regions, apic);
         program::prepare_this_cpu();
     }

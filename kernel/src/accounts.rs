@@ -93,3 +93,9 @@ pub fn look(account: AccountId, resource: Resource) -> (u64, u64) {
 pub fn count() -> usize {
     ACCOUNTS.count()
 }
+
+/// The memory of the table where they are, which never gets smaller.
+#[cfg(feature = "qemu")]
+pub fn size_of_table() -> usize {
+    ACCOUNTS.size()
+}

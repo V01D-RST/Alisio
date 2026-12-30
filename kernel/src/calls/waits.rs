@@ -108,9 +108,14 @@ impl Caller<'_> {
         }
         // Otherwise the CPU could go on for a moment with a kind that does not exist.
         cpu::wait_for_checks();
+        let mut interrupt = None;
         let pick = |object: &Object| {
             Some(match (kind, object) {
                 (ConditionKind::ACTIVE, Object::Event(event)) => Element::Notice(event.clone()),
+                (ConditionKind::ACTIVE, Object::Interrupt(line)) => {
+                    interrupt = Some(line.clone());
+                    Element::Notice(line.event.clone())
+                }
                 (ConditionKind::ENDED, Object::Process(process)) => Element::Notice(process.over.clone()),
                 (ConditionKind::ENDED, Object::Thread(thread)) => Element::Notice(thread.over.clone()),
                 (ConditionKind::ENDED, Object::Group(group)) => Element::Notice(group.0.over.clone()),
@@ -134,6 +139,9 @@ impl Caller<'_> {
         kept.extend(handles.get(handle, Rights::NONE, keep)?);
         drop(handles);
         cpu::wait_for_checks();
+        if let Some(interrupt) = interrupt {
+            interrupt.prepare_to_wait();
+        }
         Ok(element)
     }
 

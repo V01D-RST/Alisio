@@ -1,6 +1,7 @@
 //! Tests of what programs can do, and above all of what they cannot. The program is
 //! `user/src/bin/probe`, but some tests write their own code over it.
 
+use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::arch::asm;
@@ -18,9 +19,12 @@ use alisio_kcore::exception::Exception;
 use alisio_kcore::scheduler::Importance::Normal;
 use alisio_paging::{LARGE_PAGE_SIZE, Page, find, for_each_page};
 
+use super::FROM_DEVICES;
 use super::threads::pages_left;
 use crate::accounts;
 use crate::console::println;
+use crate::devices::Device;
+use crate::groups::OpenGroup;
 use crate::memory::{self, ONLY_FOR_KERNEL, PAGES, Room, direct_map};
 use crate::process::Ending;
 use crate::program::{LoadError, Program};
@@ -34,6 +38,12 @@ pub fn run(test: &str, file: &'static [u8], others: &'static [u8]) {
         "services" => return services(file, others, 0),
         "deaf-service" => return services(file, others, 1),
         "absent-services" => return services(file, others, 2),
+        "devices" => return devices(file, others),
+        "device-services" => {
+            without_leaks(1, || drive(file, others, 2));
+            return println!("self-test: drivers left nothing behind");
+        }
+        "device-that-does-not-stop" => return drive(file, others, 1),
         "calls" => calls,
         "registers" => registers,
         "faults" => faults,
@@ -586,6 +596,12 @@ fn clones(file: &'static [u8]) {
 }
 
 fn groups(file: &'static [u8]) {
+    // The kernel's tables stay as big as they have ever been, and that is not a leak.
+    let before = pages_left();
+    let groups: Vec<_> = (0..1500).map(|_| OpenGroup::new(None).expect("there is memory")).collect();
+    drop(groups);
+    let after = pages_left();
+    assert!(before <= after + 32 && accounts::count() == 0, "{before} pages before, {after} after");
     without_leaks(2, || expect_success(load(file, GROUPS, 0).run()));
     println!("self-test: groups left nothing behind");
 }
@@ -697,6 +713,38 @@ fn services(file: &'static [u8], others: &'static [u8], detail: u64) {
         expect_success(load(file, what, detail).with_others(others).expect("there is memory").run());
     });
     println!("self-test: services left nothing behind");
+}
+
+fn drive(file: &'static [u8], others: &'static [u8], detail: u64) {
+    expect_success(load(file, DEVICES, detail).with_others(others).expect("there is memory").run());
+}
+
+/// Nobody can see the memory of the others because a device says that its registers are there.
+fn believe_no_device() {
+    let registers_at = |address: u64| {
+        let mut configuration = Box::new([0u32; PAGE_SIZE as usize / 4]);
+        // Its identity, and where its first zone is. As that memory keeps anything, it says that it has 16
+        // bytes.
+        (configuration[0], configuration[4]) = (0x11e8_1234, address as u32);
+        // SAFETY: only the device uses it, and it goes before.
+        let device = unsafe { Device::pretend(configuration.as_mut_ptr()) };
+        device.start(1).expect("nobody else has it");
+        device.registers(1, 0).map(|memory| memory.size())
+    };
+    let own = Memory::new(PAGE_SIZE).unwrap();
+    let page = own.addresses(0, PAGE_SIZE).next().unwrap();
+    assert_eq!(registers_at(page), Err(Error::NO_PERMISSION));
+    assert_eq!(registers_at(0xd000_0000), Ok(PAGE_SIZE), "there is nothing there");
+}
+
+fn devices(file: &'static [u8], others: &'static [u8]) {
+    believe_no_device();
+    let before = FROM_DEVICES.load(Ordering::Relaxed);
+    without_leaks(1, || drive(file, others, 0));
+    let count = FROM_DEVICES.load(Ordering::Relaxed) - before;
+    assert!((20..1000).contains(&count), "there were {count} interrupts");
+    without_leaks(1, || drive(file, others, 3));
+    println!("self-test: drivers left nothing behind, after {count} interrupts");
 }
 
 /// Several threads change and copy a space at once. What the CPU would see must be what the kernel

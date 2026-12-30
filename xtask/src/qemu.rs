@@ -282,6 +282,8 @@ pub struct Hardware<'a> {
     pub memory_mib: u32,
     pub display: Display,
     pub drive: Drive,
+    /// Others, in QEMU's words.
+    pub devices: &'a [&'a str],
     /// An NVMe disk to leave alone.
     pub other_disk: Option<&'a Path>,
     /// Whether the machine may restart; otherwise that ends it.
@@ -318,6 +320,9 @@ pub fn machine(image: &Path, variables: &Path, hardware: &Hardware) -> Result<Co
         Drive::Internal => {
             qemu.args(["-device", "ide-hd,drive=system,bootindex=0"]);
         }
+    }
+    for device in hardware.devices {
+        qemu.args(["-device", device]);
     }
     if let Some(disk) = hardware.other_disk {
         qemu.arg("-drive")

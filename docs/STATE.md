@@ -1,6 +1,6 @@
 # Estado del proyecto
 
-Las fases 0 y **1, kernel**, están cerradas. La **2, sistema base**, va por la tarea 6 de [23](fase-2-tareas.md). Las de la fase 1:
+Las fases 0 y **1, kernel**, están cerradas. La **2, sistema base**, va por la tarea 7 de [23](fase-2-tareas.md). Las de la fase 1:
 
 | Tarea | Estado |
 |---|---|
@@ -29,8 +29,7 @@ hilos de CPU con los P y los E distinguidos, las protecciones de esa CPU, los pr
 demás, el modo restringido y la copia de espacios en las medidas, y el reinicio.
 
 Solo en QEMU, y **sin probar en hardware real**: el panel rojo de fallo, los códigos QR, escribir en el USB, los errores de hardware, los
-servicios y las pruebas de carga.
-En el HP y el MSI no se ha probado nada.
+servicios, los dispositivos PCIe con sus drivers y las pruebas de carga. En el HP y el MSI no se ha probado nada.
 
 - `cargo xtask test` compila, crea la imagen y la arranca desde un USB emulado. Sale con error si algo falla.
 - **Cargador UEFI:** lee el kernel, comprueba que es válido, lo mapea con los permisos de cada sección, mapea la RAM y
@@ -107,12 +106,23 @@ En el HP y el MSI no se ha probado nada.
   envía basura sin parar: los demás reciben sus respuestas y no queda nada sin devolver.
 - **Registro:** los programas escriben en él a través del servicio `log`, que pone el nombre de cada uno. En la imagen publicada, solo
   `init` y `log` tienen permiso para usar el del kernel. Si `log` falla, el siguiente recibe la línea que estaba a medias.
+- **Dispositivos:** el kernel recorre PCIe al arrancar y pone en el registro qué hay, sin números de serie y sin cambiar nada. En QEMU
+  encuentra también lo que está detrás de un puente.
+- **Drivers en su propio proceso** ([decisión 0014](adr/0014-drivers.md)): `init` da cada dispositivo al programa que su tabla dice, uno por
+  dispositivo. El driver usa sus registros, espera sus interrupciones (MSI y MSI-X) y le presta memoria. No puede ver ni pedir otro
+  dispositivo, cambiar su configuración, ver la tabla de interrupciones ni pasar lo suyo a otro programa.
+- **Si un driver falla, el dispositivo se para antes de soltar nada**, y después `init` arranca otro con el mismo. Probado con drivers que
+  fallan de cuatro formas mientras su dispositivo escribe en la memoria: nada se escribe después. Mientras, otro servicio sigue
+  respondiendo. Un dispositivo que no para detiene el sistema con su informe.
+- **Un dispositivo que interrumpe sin parar** no quita CPU a nadie: de 80 000 avisos, el kernel atiende menos de 1000. También probado con
+  seis hilos que usan un dispositivo a la vez, sin orden, mientras interrumpe.
 - **Si `init` falla**, el sistema se detiene como con un fallo del kernel: pantalla, códigos QR, registro guardado y reinicio.
-- **Llamadas al sistema:** con `SYSCALL`, como dice la decisión 0007. Hay 31. Un número desconocido, una dirección que no es del
-  programa o un argumento erróneo devuelven un error.
-- **Objetos con permisos:** proceso, hilo, memoria, espacio de memoria, evento, canal, respuesta y grupo. Un programa solo puede usar los
-  que le han dado, y cada identificador dice para qué. Los permisos se quitan, nunca se añaden. Usar uno ajeno, cerrado, sin permiso o de otro tipo da el
-  error que toca, también con decenas de miles de llamadas al azar que la prueba compara con lo que debería pasar.
+- **Llamadas al sistema:** con `SYSCALL`, como dice la decisión 0007. Hay 37. Un número desconocido, una dirección que no es del programa o
+  un argumento erróneo devuelven un error.
+- **Objetos con permisos:** proceso, hilo, memoria, espacio de memoria, evento, canal, respuesta, grupo, dispositivo, interrupción y
+  préstamo. Un programa solo puede usar los que le han dado, y cada identificador dice para qué. Los permisos se quitan, nunca se añaden.
+  Usar uno ajeno, cerrado, sin permiso o de otro tipo da el error que toca, también con decenas de miles de llamadas al azar que la prueba
+  compara con lo que debería pasar.
 - **Memoria compartida:** varios programas pueden ver la misma, cada uno con sus permisos. Nunca hay memoria en la que se pueda
   escribir y ejecutar a la vez desde el mismo sitio.
 - **Quitar memoria a un programa:** cuando la llamada termina, ningún hilo puede usarla ya, en ninguna CPU. Probado con un hilo
@@ -153,17 +163,22 @@ En el HP y el MSI no se ha probado nada.
 - **Protección de memoria comprobada**, con las tablas del kernel: no se puede escribir en código ni en constantes, tampoco
   por el mapa directo de la RAM, ni ejecutar datos, ni usar la dirección cero. Cada pila tiene su página de guarda.
 - **Imagen:** GPT y FAT32 generados por `xtask`, aceptados por `sgdisk`, `fsck.fat` y `mtools`.
-- **Script de inventario:** 41 pruebas con datos simulados, y una ejecución real en Windows (máquina virtual, PowerShell
-  5.1) en cada cambio. Batería, panel táctil y NVIDIA, solo con datos simulados.
+- **Script de inventario:** 41 pruebas con datos simulados, y una ejecución real en Windows (máquina virtual, PowerShell 5.1) en cada
+  cambio. Batería, panel táctil y NVIDIA, solo con datos simulados.
 
 ## Límites conocidos
 
 - Toda excepción del kernel detiene el sistema, y también una NMI o un error de hardware mientras corre un programa.
-- Las únicas interrupciones en uso son la del temporizador y los avisos entre CPU: las de los dispositivos están silenciadas
-  hasta que tengan driver.
+- **Drivers:**
+  - Aún no se usa la IOMMU, así que un driver con un fallo puede hacer que su dispositivo estropee cualquier memoria. El registro lo dice en
+    cada arranque con drivers. Llega con la tarea 7.
+  - Un dispositivo que no se puede reiniciar guarda lo que su driver dejó a medias. El siguiente driver debe esperar a que acabe antes de
+    dejarle usar la memoria; si no, y sin IOMMU, escribe donde ya hay otra cosa. La [0014](adr/0014-drivers.md) lo explica.
+  - La imagen publicada no lleva ninguno todavía: solo muestra la lista de dispositivos.
+  - No se usan las líneas de interrupción antiguas ni se detecta lo que se conecta en marcha.
 - x2APIC y TSC-deadline solo se pueden probar en GitHub Actions, que tiene KVM. Los escenarios exigen allí que se usen.
-- Según Intel, para recibir interrupciones de dispositivos en modo x2APIC hay que activar antes su traducción en el IOMMU
-  (VT-d). Hay que hacerlo antes del primer driver con interrupciones.
+- Según Intel, para recibir interrupciones de dispositivos en modo x2APIC hay que activar antes su traducción en el IOMMU (VT-d). Hay que
+  hacerlo, o elegir el modo anterior, antes del primer driver en un equipo real: tarea 7.
 - QEMU no imita la caché, así que no se nota si los registros de un dispositivo se mapean mal. Solo se comprueba que las
   tablas de páginas son correctas.
 - La frecuencia medida del reloj puede desviarse unas pocas partes por cien mil, varios segundos al día. Se corregirá con la
@@ -242,13 +257,15 @@ En el HP y el MSI no se ha probado nada.
 - No hay bloques contiguos de más de 2 MiB, así que una lista del kernel no puede pasar de ese tamaño.
 - **Sustitutos temporales (`STUB`):** el programa `measure`, con el servicio `partner` que le responde, se ejecuta en cada arranque, y lo
   retrasa menos de un segundo. En cuanto termina, los servicios se cierran, porque nadie puede pedir otra cosa. Con la consola (tareas 8 y
-  9), `measure` será una orden y los servicios seguirán en marcha.
+  9), `measure` será una orden y los servicios seguirán en marcha. El aviso de que no hay IOMMU sale con el primer driver, la tenga el equipo o
+  no, hasta la tarea 7.
 
 ## Siguiente paso
 
-La sexta de las [tareas de la fase 2](fase-2-tareas.md), [#44](https://github.com/V01D-RST/Alisio/issues/44): PCIe, dispositivos e
-interrupciones para programas, como dice la decisión [0014](adr/0014-drivers.md). Las cinco primeras están hechas, a falta de lo que diga el
-Lenovo en la prueba 2 (tarea 13) sobre los candados y el registro ([#38](https://github.com/V01D-RST/Alisio/issues/38)).
+La séptima de las [tareas de la fase 2](fase-2-tareas.md), [#45](https://github.com/V01D-RST/Alisio/issues/45): la IOMMU, como dice la
+decisión [0014](adr/0014-drivers.md), y con ella el modo de las interrupciones en los equipos reales. Las seis primeras están hechas, a
+falta de lo que diga el Lenovo en la prueba 2 (tarea 13) sobre los candados y el registro
+([#38](https://github.com/V01D-RST/Alisio/issues/38)).
 
 Las siguientes versiones las publica el usuario con un [flujo de GitHub Actions](pruebas/README.md). Su último paso, crear la versión,
 está sin probar hasta que lo lance por primera vez.

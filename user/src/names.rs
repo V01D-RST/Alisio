@@ -33,6 +33,18 @@ impl Name {
         is_right.then_some(Self(bytes))
     }
 
+    /// The same with a number, below 100, to tell some that would be called the same. The end of a long one
+    /// is lost.
+    pub fn numbered(self, number: usize) -> Self {
+        let digits = [b'-', b'0' + (number / 10 % 10) as u8, b'0' + (number % 10) as u8];
+        let suffix = if number < 10 { &[digits[0], digits[2]][..] } else { &digits };
+        let mut bytes = self.0;
+        let len = self.as_str().len().min(Self::SIZE - suffix.len());
+        bytes[len..].fill(0);
+        bytes[len..len + suffix.len()].copy_from_slice(suffix);
+        Self(bytes)
+    }
+
     pub fn bytes(&self) -> &[u8; Self::SIZE] {
         &self.0
     }
@@ -62,6 +74,17 @@ impl fmt::Debug for Name {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn those_that_are_called_the_same_get_a_number() {
+        let numbered = |name, number| Name::new(name).numbered(number).as_str().to_owned();
+        assert_eq!(numbered("disk", 2), "disk-2");
+        assert_eq!(numbered("disk", 31), "disk-31");
+        assert_eq!(numbered("exactly-16-chars", 2), "exactly-16-cha-2");
+        assert_eq!(numbered("exactly-16-chars", 31), "exactly-16-ch-31");
+        assert_eq!(numbered("fourteen-chars", 7), "fourteen-chars-7");
+        assert_eq!(Name::new("disk").numbered(2), Name::new("disk-2"));
+    }
 
     #[test]
     fn a_name_is_the_same_after_going_to_another_program() {

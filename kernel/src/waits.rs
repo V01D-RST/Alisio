@@ -95,14 +95,25 @@ pub fn waited() -> u64 {
 
 /// Runs something that can start or end waits.
 pub fn with<R>(job: impl FnOnce(&mut Waits<Threads>) -> R) -> R {
+    let (result, must_look) = with_locks(job);
+    if must_look {
+        threads::look_again();
+    }
+    result
+}
+
+/// Makes an event active, for when something else is locked. Returns whether this CPU has to
+/// [`threads::look_again`] once nothing is.
+pub fn signal_soon(event: &Arc<Event>) -> bool {
+    with_locks(|waits| waits.signal(event)).1
+}
+
+fn with_locks<R>(job: impl FnOnce(&mut Waits<Threads>) -> R) -> (R, bool) {
     let mut waits = Waits::new(&TABLE, Threads { look_again: false });
     // The logic does not drop its locks in any particular order. And whoever waits for one of them
     // must not find that another thread has the CPU of whoever has it.
     let result = lock::without_interrupts(|| job(&mut waits));
-    if waits.world.look_again {
-        threads::look_again();
-    }
-    result
+    (result, waits.world.look_again)
 }
 
 /// Blocks this thread, which has started to wait, until that ends, until that time, or until the

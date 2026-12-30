@@ -53,6 +53,10 @@ pwsh -NoProfile -File tools/hwinfo/tests/Test-HardwareInventory.ps1
 - Servicios (ADR 0013): `user/src/services.rs` es la tabla de `init`, y `manager.rs`, quien los arranca, vigila y cierra. Un programa sabe
   qué puede usar por los nombres de `birth.rs`. Para pedir algo, `doors.rs`; para atender, `server.rs`, que no se fía de los clientes. Se
   escribe con `log!`, que en las pruebas también funciona sin permiso. Se prueban con `probe/services.rs`.
+- Drivers (ADR 0014): `kernel/src/devices.rs` da un dispositivo a un programa y lo para cuando termina; `devices/interrupts.rs`, sus avisos.
+  Lo que dice la especificación de PCIe está en `kernel/core/src/pci/`, y se prueba allí con dispositivos simulados. Desde un programa,
+  `user/src/devices.rs`, que explica **en qué orden arranca un driver**. Quién lleva cada dispositivo lo dice el campo `drives` de la tabla
+  de `init` (`manager/drivers.rs`). Ejemplo: `probe/edu.rs` y `probe/drivers.rs`. Escenarios: `cargo xtask boot driver`.
 - `abi/src/archive.rs`: `PROGRAMS.BIN`, con los programas que arranca `init`. Los arranca `user/src/programs.rs`: el kernel solo
   carga el primero. Un programa nuevo se añade en `user/Cargo.toml` y en `xtask/src/build.rs`.
 - `kernel/arch/x86_64/src/gateway.rs`: entrada y salida de los programas. Lo que haya en `Gateway`, en la sección `.entry` y en la

@@ -3,8 +3,10 @@
 //! The tables come from the firmware: every length and address in them is checked before use.
 
 mod madt;
+mod mcfg;
 
 pub use madt::{InterruptControllers, NmiInput, Processor};
+pub use mcfg::ConfigurationSpace;
 
 /// Clock of the power management timer, in Hz (4.8.3.3).
 pub const TIMER_HZ: u32 = 3_579_545;
@@ -71,6 +73,14 @@ pub fn interrupt_controllers<'a>(
     memory: impl Fn(u64, usize) -> Option<&'a [u8]>,
 ) -> Option<InterruptControllers<'a>> {
     find_table(root, b"APIC", memory).map(InterruptControllers::parse)
+}
+
+/// Where the configuration of the devices is, as [`fixed_description`].
+pub fn configuration_spaces<'a>(
+    root: u64,
+    memory: impl Fn(u64, usize) -> Option<&'a [u8]>,
+) -> impl Iterator<Item = ConfigurationSpace> {
+    find_table(root, b"MCFG", memory).into_iter().flat_map(mcfg::parse)
 }
 
 /// The signatures of all the intact tables in the list, as [`fixed_description`].
@@ -153,6 +163,10 @@ fn table_at<'a>(address: u64, memory: impl Fn(u64, usize) -> Option<&'a [u8]>) -
 
 fn sums_to_zero(bytes: &[u8]) -> bool {
     bytes.iter().fold(0u8, |sum, byte| sum.wrapping_add(*byte)) == 0
+}
+
+fn u16_at(bytes: &[u8], at: usize) -> u16 {
+    bytes.get(at..at + 2).map_or(0, |b| u16::from_le_bytes(b.try_into().expect("2 bytes")))
 }
 
 fn u32_at(bytes: &[u8], at: usize) -> u32 {
