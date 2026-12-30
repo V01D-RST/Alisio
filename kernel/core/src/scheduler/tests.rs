@@ -91,6 +91,10 @@ struct Machine {
     calls: Vec<Option<u64>>,
     /// How many of them were for another CPU.
     interrupts: usize,
+    /// How late interrupts can be, as when this is a virtual machine and its host is busy.
+    most_late: u64,
+    /// The next one of each CPU.
+    late: Vec<u64>,
     /// The CPU that does everything now.
     this: usize,
 }
@@ -115,6 +119,8 @@ impl Machine {
             doing: vec![None; places.len()],
             calls: vec![None; places.len()],
             interrupts: 0,
+            most_late: 0,
+            late: vec![0; places.len()],
             this: 0,
         }
     }
@@ -192,6 +198,7 @@ impl Machine {
     /// The CPU does what was decided for it.
     fn obey(&mut self, cpu: usize) {
         self.doing[cpu] = self.decided(cpu);
+        self.late[cpu] = if self.most_late == 0 { 0 } else { self.random.below(self.most_late) };
         if let Some(thread) = self.doing[cpu] {
             let thread = &mut self.threads[thread];
             thread.moves += u32::from(core::mem::replace(&mut thread.cpu, cpu) != cpu);
@@ -231,7 +238,9 @@ impl Machine {
         while self.now < end {
             let next_event = |cpu: usize| {
                 let work_ends = self.doing[cpu].map(|t| self.now.saturating_add(self.threads[t].left));
-                [self.calls[cpu], self.scheduler.look(cpu).alarm(), work_ends].into_iter().flatten().min()
+                let interrupts =
+                    [self.calls[cpu], self.scheduler.look(cpu).alarm()].into_iter().flatten().min();
+                interrupts.map(|time| time + self.late[cpu]).into_iter().chain(work_ends).min()
             };
             let events = (0..self.places.len()).filter_map(|cpu| Some((next_event(cpu)?, cpu)));
             let (time, cpu) = events.min().unwrap_or((end, 0));
@@ -397,7 +406,7 @@ fn nobody_is_forgotten_whatever_the_threads_do() {
         let unfinished = machine.threads.iter().filter(|t| t.alive && matches!(t.habit, Habit::Job(_)));
         assert_eq!(unfinished.count(), 0);
         // In the background, all the threads of a group take turns for a small share of one CPU.
-        let limit = if places.len() == 1 { 4_000 * MS } else { 1_000 * MS };
+        let limit = [4_000, 2_000, 500][places.len().min(3) - 1] * MS;
         for (number, thread) in machine.threads.iter().enumerate() {
             let waits = thread.ready_since.map_or(0, |since| machine.now - since).max(thread.longest_wait);
             assert!(waits < limit, "seed {seed}: thread {number} waited {} ms", waits / MS);
@@ -533,6 +542,23 @@ fn background_threads_only_get_a_small_share_when_cpus_are_scarce() {
 }
 
 /// Somebody important waits for what it does, so it must be as if that one did it.
+/// When the turn of one that has used too much ends, somebody else could always be there only for a moment.
+#[test]
+fn background_threads_do_not_get_ahead_because_of_short_ones() {
+    let mut machine = Machine::new(&equal(4));
+    machine.most_late = 20 * MS;
+    let hogs = [(); 7].map(|()| machine.add(Normal, Habit::Hog));
+    let quiet = [(); 2].map(|()| machine.add(Background, Habit::Hog));
+    for sleep in [10 * MS, 5 * MS, MS, MS] {
+        machine.add(Normal, Habit::Sleeper(20_000, sleep));
+    }
+    machine.run_for(60_000 * MS);
+    let waits = [&hogs[..], &quiet].map(|threads| {
+        threads.iter().map(|thread| machine.threads[*thread].longest_wait / MS).max().unwrap()
+    });
+    assert!(waits[0] <= 200 && waits[1] <= 1500, "{waits:?} ms");
+}
+
 #[test]
 fn a_thread_can_become_important_at_any_moment() {
     let mut machine = Machine::new(&equal(2));

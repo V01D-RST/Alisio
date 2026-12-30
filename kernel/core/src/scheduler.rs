@@ -720,6 +720,9 @@ impl<W: World> Scheduler<W> {
     /// has used the least, if there is nobody here or it is time to be fair with the others. `claim` is
     /// that of the thread that is running, if its turn is over but it wants to go on.
     ///
+    /// It is also time if the one that would come next has used too much. When it was time before, there
+    /// could have been another one that only needed the CPU for a moment.
+    ///
     /// The lock can be released meanwhile.
     fn compare<'a>(
         &'a self,
@@ -741,7 +744,7 @@ impl<W: World> Scheduler<W> {
         }
         let first = self.first_ready(&cpu, None, 0).map(|(claim, _)| claim);
         let own = first.into_iter().chain(claim).min_by_key(Claim::rank);
-        if own.is_some() && !is_time && claim.is_none() {
+        if !is_time && claim.is_none() && own.is_some_and(|own| !self.is_ahead(&own)) {
             return cpu;
         }
         let (mut cpu, found) = self.fetch(cpu, own, now);
@@ -880,6 +883,13 @@ impl<W: World> Scheduler<W> {
 
     fn patience(&self) -> u64 {
         PATIENCE_MS * self.millisecond
+    }
+
+    /// Whether a thread has used more than those that are given a CPU now, or than those of its share.
+    fn is_ahead(&self, claim: &Claim) -> bool {
+        let is_ahead = |used: u64, level: u64| used > level + self.turn() + self.patience();
+        is_ahead(claim.used, self.board.level())
+            || self.shares.level(claim.part).is_some_and(|level| is_ahead(claim.own, level))
     }
 
     /// Nobody is owed more than one turn, however long it has been sleeping.

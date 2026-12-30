@@ -82,9 +82,9 @@ verdad del entorno de desarrollo. Mediana de tres medidas:
 
 | CPU a la vez | Antes | Sin grupos | Con un grupo por pareja |
 |---:|---:|---:|---:|
-| 1 | 5,8 | 5,9 | 5,1 |
-| 2 | 9,8 | 11,5 | 10,3 |
-| 4 | 13,4 | 21,0 | 19,4 |
+| 1 | 5,5 | 5,4 | 5,0 |
+| 2 | 8,8 | 10,4 | 9,6 |
+| 4 | 12,8 | 19,9 | 16,9 |
 
 La primera versión era entre un 15 y un 45 % más lenta que la de antes. Contando instrucciones aparecieron dos búsquedas que el compilador resolvía mal, una
 de ellas anterior a los grupos. Sin probar en hardware real.
