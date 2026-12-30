@@ -9,9 +9,11 @@
 use core::hint::spin_loop;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
+use alisio_abi::boot::PAGE_SIZE;
 use alisio_abi::program::*;
+use system::guests::enter;
 use system::messages::{answer, ask, receive, receive_own};
-use system::objects::close;
+use system::objects::{close, create_memory, create_space, map, unmap};
 use system::threads::{self, Own, Team};
 use system::waits::{after, create_event, now, signal, wait_any, wait_for};
 use system::{call, log};
@@ -39,7 +41,8 @@ fn main(cpus: u64, channel: Handle) -> u32 {
 
     // SAFETY: it does nothing.
     let nothing = || unsafe { call(LAST_CALL + 1, []) };
-    log!("measured: call {} ns", fastest(|| _ = nothing()));
+    let one_call = fastest(|| _ = nothing());
+    log!("measured: call {one_call} ns, guest call {} ns", guest_call(own.space));
     let mut team = Team::new(own.process, own.space, 2 * cpus);
     let (one_switch, message) = with_partner(&mut team, peer);
     log!("measured: idle switch {one_switch} ns, idle message {message} ns");
@@ -81,6 +84,30 @@ fn fastest(mut job: impl FnMut()) -> u64 {
         count *= 2;
     }
     (0..ATTEMPTS).map(|_| measure(count)).min().expect("there are several") / count
+}
+
+/// How long a call of a program of another system takes, if its translator does nothing: the program
+/// calls, and its translator hears it and lets it go on.
+fn guest_call(own_space: Handle) -> u64 {
+    /// syscall; jmp -4
+    const CODE: [u8; 4] = [0x0f, 0x05, 0xeb, 0xfc];
+    const PLACE: u64 = 0x40_0000;
+    let (read, write) = (Rights::READ, Rights::WRITE);
+    let memory = create_memory(PAGE_SIZE).expect("there is memory");
+    map(own_space, PLACE, memory, 0, PAGE_SIZE, read.and(write)).expect("nothing is there");
+    // SAFETY: it is there, and nothing else uses it.
+    unsafe {
+        (PLACE as *mut [u8; CODE.len()]).write(CODE);
+        unmap(own_space, PLACE, PAGE_SIZE).expect("it is there");
+    }
+    let space = create_space().expect("there is memory");
+    map(space, PLACE, memory, 0, PAGE_SIZE, read.and(Rights::EXECUTE)).expect("it is empty");
+    let mut guest = Guest::default();
+    guest.registers.rip = PLACE;
+    // SAFETY: this program has nothing below its part of the addresses.
+    let result = fastest(|| assert_eq!(unsafe { enter(space, &mut guest) }, Ok(Reason::CALL)));
+    [space, memory].into_iter().for_each(|handle| close(handle).expect("it is open"));
+    result
 }
 
 /// Two threads that hand over to each other. Each one waits for its event.

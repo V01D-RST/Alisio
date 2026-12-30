@@ -103,6 +103,7 @@ const BOOT: Scenario = Scenario {
         "init: a new one says that 5 and 6 are 11",
         "init: it ended when nobody needed it",
         "measured: call ",
+        " ns, guest call ",
         "measured: idle switch ",
         " ns, idle message ",
         "measured: switch ",
