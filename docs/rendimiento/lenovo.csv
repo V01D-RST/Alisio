@@ -1,0 +1,2 @@
+date,commit,cpu,cpus,firmware (us),loader (us),kernel (us),call (ns),guest call (ns),clone (ns),first write (ns),idle switch (ns),idle message (ns),switch (ns),message (ns),full switch (ns),thread lock (us),wait lock (us)
+2026-12-30,a27407d37,12th Gen Intel(R) Core(TM) i5-12600HX,16,52979274,119726,28429,99,603,7426,893,1789,4733,1408,7075,30815,8658,456340

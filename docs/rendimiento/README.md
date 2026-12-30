@@ -7,7 +7,8 @@ objetivos de [SPEC.md](../SPEC.md) se comprueban solo con las de los portátiles
 |---|---|
 | `qemu-tcg.csv` | QEMU sin aceleración, en la nube. Cada instrucción se imita con otras: solo valen las diferencias grandes. |
 | `qemu-kvm.csv` | QEMU con KVM, en CI. Las instrucciones son de verdad, pero avisar a otra CPU o entrar en la máquina virtual cuesta más que en un portátil. |
-| `hp.csv`, `lenovo.csv`, `msi.csv` | Los portátiles. Todavía no hay ninguno. |
+| `lenovo.csv` | El Lenovo. La primera fila sale de una [foto](../pruebas/01-lenovo-resultado.md), y el nombre de la CPU, del inventario. |
+| `hp.csv`, `msi.csv` | Los otros portátiles. Todavía no hay cifras. |
 
 ## Añadir cifras
 
@@ -43,9 +44,19 @@ Las unidades son microsegundos (`us`) y nanosegundos (`ns`). Una casilla vacía 
 
 ## Qué dicen hasta ahora
 
-Solo hay cifras de QEMU, así que esto es provisional:
+**Lenovo**, un solo arranque:
 
-- Con KVM y 2 CPU, una llamada de un programa ajeno cuesta casi 5 veces una nuestra (1,5 µs frente a 0,3 µs). Decidirá el HP, donde
-  cada llamada cuesta más: ver la [0008](../adr/0008-modo-restringido-y-copia.md).
-- Con todas las CPU cambiando de hilo a la vez, cada cambio tarda un 16 % más. Con 2 CPU, el candado único no pesa mucho. Con las 16 del
-  Lenovo puede ser distinto: ver la [0006](../adr/0006-planificador.md).
+- Del final del firmware al primer programa pasan 0,15 s. El objetivo es menos de 5 s hasta el escritorio, así que hay margen. Los 53 s del
+  firmware incluyen elegir el USB a mano: no dicen nada.
+- **El candado único de las esperas no sirve con 16 CPU.** Un cambio de hilo tarda 1,4 µs, y 30,8 µs si todas las CPU lo hacen a la vez.
+  Entre todas hacen 0,52 millones por segundo, menos que una sola (0,71), y pasan casi todo ese tiempo esperando (456 ms entre todas).
+  Es el peor caso a propósito, pero algo parecido hacen los juegos y las compilaciones con muchos hilos. Hay que repartirlo.
+- El otro candado, el de la cola de hilos, casi no se espera (9 ms). Pero el primero no deja que se use mucho: habrá que medirlo otra vez
+  cuando se reparta, y entonces decidir sobre la [0006](../adr/0006-planificador.md).
+- Una llamada de un programa ajeno cuesta 0,6 µs, 6 veces una nuestra (0,1 µs). Lo decidirá el HP, donde cada llamada cuesta más: ver la
+  [0008](../adr/0008-modo-restringido-y-copia.md).
+- Un mensaje tarda más con las demás CPU ocupadas (7,1 µs) que libres (4,7 µs). Puede ser la barrera contra Spectre al cambiar de
+  programa en la misma CPU: está sin medir por separado.
+
+**QEMU con KVM y 2 CPU:** el candado de las esperas no se notaba. Con todas las CPU cambiando de hilo a la vez, cada cambio tardaba solo un
+16 % más.

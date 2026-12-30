@@ -1,6 +1,6 @@
 # Estado del proyecto
 
-Fase actual: **1, kernel**. La fase 0 está cerrada y fusionada.
+Las fases 0 y **1, kernel**, están cerradas. Lo siguiente es la **2, sistema base**: sus tareas están por proponer.
 
 | Tarea | Estado |
 |---|---|
@@ -20,11 +20,16 @@ Fase actual: **1, kernel**. La fase 0 está cerrada y fusionada.
 | 14. Canales, esperas y futex | Hecha |
 | 15. Dos procesos que se comunican | Hecha |
 | 16. Pruebas de rendimiento | Hecha |
-| 17. Primera prueba en el Lenovo | Preparada, falta hacerla: [instrucciones](pruebas/01-lenovo.md) |
+| 17. Primera prueba en el Lenovo | Hecha: [resultado](pruebas/01-lenovo-resultado.md) |
 
 ## Funciona
 
-Todo en QEMU y **sin probar en hardware real**.
+**Probado en el Lenovo** el 2026-12-30: el arranque desde USB, la pantalla, la memoria, el modo x2APIC, el reloj y el temporizador, los 16
+hilos de CPU con los P y los E distinguidos, las protecciones de esa CPU, los programas que se comunican, el que falla sin afectar a los
+demás, el modo restringido y la copia de espacios en las medidas, y el reinicio.
+
+Solo en QEMU, y **sin probar en hardware real**: el panel rojo de fallo, escribir en el USB, los errores de hardware y las pruebas de carga.
+En el HP y el MSI no se ha probado nada.
 
 - `cargo xtask test` compila, crea la imagen y la arranca desde un USB emulado. Sale con error si algo falla.
 - **Cargador UEFI:** lee el kernel, comprueba que es válido, lo mapea con los permisos de cada sección, mapea la RAM y
@@ -40,7 +45,7 @@ Todo en QEMU y **sin probar en hardware real**.
   `crash-delay=` en `CMDLINE.TXT` cambia la espera.
 - **Registro de un arranque correcto:** con `report=always` en `CMDLINE.TXT`, como lleva la imagen publicada, el equipo se reinicia al
   terminar y el cargador guarda el registro en `\ALISIO\LOG01.TXT`, por el mismo camino que un fallo. Así vuelve el resultado de cada
-  prueba en un portátil. Probado con un USB cuatro veces mayor que la imagen.
+  prueba en un portátil. Probado con un USB cuatro veces mayor que la imagen. **En el Lenovo no se guarda:** ver más abajo.
 - **Solo se escribe en el USB:** el cargador no puede escribir si el firmware no indica que arrancó desde un USB. En cada
   arranque de prueba se comprueba que el disco queda idéntico byte a byte, salvo por los informes esperados.
 - **Memoria física:** el kernel reparte bloques de 4 KiB a 2 MiB, los vuelve a unir al liberarlos y rechaza liberar algo que
@@ -170,8 +175,9 @@ Todo en QEMU y **sin probar en hardware real**.
   programa no pueda saber, porque la CPU podría filtrarlos (Spectre).
   - Las tablas de páginas de un espacio no se liberan hasta que se libera el espacio.
 - **Esperas y mensajes:**
-  - Todas las esperas pasan por un solo candado, y despertar a miles de hilos a la vez se hace con las interrupciones cortadas. Las
-    medidas ya dicen cuánto se espera por él; se decidirá con las de los portátiles.
+  - **Todas las esperas pasan por un solo candado, y en el Lenovo no basta**: con las 16 CPU cambiando de hilo a la vez, cada cambio
+    tarda 22 veces más ([medidas](rendimiento/README.md)). Hay que repartirlo: [#37](https://github.com/V01D-RST/Alisio/issues/37).
+  - Despertar a miles de hilos a la vez se hace con las interrupciones cortadas.
   - Dos canales metidos cada uno en un mensaje del otro no se liberan nunca, ni al terminar el programa. Se resolverá con `Group`.
   - Mientras nadie recibe un mensaje, no se sabe quién hará el trabajo, así que quien pregunta aún no presta su importancia.
   - Un programa sin sitio en su tabla para los objetos de una respuesta los pierde: su pregunta acaba con el error de falta de
@@ -200,8 +206,9 @@ Todo en QEMU y **sin probar en hardware real**.
   lo avisa.
 - El modo de escritura rápida en pantalla (*write-combining*) no se nota en QEMU: su efecto solo se verá en los portátiles.
 - Windows no da letra a la partición del USB, porque es de sistema EFI: las instrucciones de la prueba traen la orden que la muestra.
-- **Informe en el USB:** hay que comprobar en cada portátil que el firmware conserva la RAM al reiniciar. En QEMU tampoco se
-  puede comprobar que los datos salen de la caché de la CPU a la RAM antes de reiniciar.
+- **Informe en el USB:** en el Lenovo no llega al arranque siguiente: [#38](https://github.com/V01D-RST/Alisio/issues/38).
+  O el reinicio borra la RAM, o el firmware usa esa zona, y el cargador no dice cuál. Mientras tanto, los resultados y los fallos
+  vuelven en una foto. Falta comprobarlo en el HP y el MSI.
 - Tras un fallo hay que volver a elegir el USB en el menú de arranque si el equipo no lo hace solo. No se puede fijar sin
   escribir variables UEFI, que está prohibido.
 - El reinicio usa el registro que indican las tablas ACPI, solo si es un puerto de E/S. Si no, el informe queda en pantalla.
@@ -213,9 +220,10 @@ Todo en QEMU y **sin probar en hardware real**.
 
 ## Siguiente paso
 
-Tarea 17: el usuario tiene la imagen (compilada de `a27407d37`, enviada en la conversación) y ha confirmado el USB que se borra, uno
-de 4 GB. Falta que haga la [prueba](pruebas/01-lenovo.md). Con `LOG01.TXT`: guardar las medidas en `rendimiento/`, quitar
-`sin probar en hardware real` de lo que haya funcionado y cerrar la fase 1.
+Proponer las tareas de la fase 2 y esperar la aprobación del usuario. Dos salen de la prueba en el Lenovo:
+
+- Repartir el candado de las esperas: [#37](https://github.com/V01D-RST/Alisio/issues/37).
+- Que el registro vuelva en el USB: [#38](https://github.com/V01D-RST/Alisio/issues/38).
 
 Las siguientes versiones las publica el usuario con un [flujo de GitHub Actions](pruebas/README.md). Su último paso, crear la versión,
 está sin probar hasta que lo lance por primera vez.
@@ -227,7 +235,6 @@ está sin probar hasta que lo lance por primera vez.
   PCID.
 - Ejecutar el [script de inventario](../tools/hwinfo/README.md) en el MSI, cuando pueda. Los del HP y el Lenovo están en
   [`HARDWARE.md`](HARDWARE.md).
-- La prueba en el Lenovo. La copia de seguridad está hecha y BitLocker, desactivado.
 
 ## Datos del entorno en la nube
 

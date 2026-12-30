@@ -72,6 +72,9 @@ Qué cambia para el proyecto:
 - El teclado PS/2 y el panel táctil HID por I2C son del mismo tipo que los del HP: deberían servir los mismos drivers.
 - La red por cable es Realtek y la del HP, Intel: hacen falta dos drivers.
 - Tiene dos discos internos, y ninguno se toca hasta la fase 12.
+- **Arranca desde USB con F12**, pero el USB no sale en la lista hasta quitarlo y volver a ponerlo. Parece cosa del firmware: después
+  arranca bien.
+- El registro de Alisio no se conserva en la RAM al reiniciar. [Detalles](pruebas/01-lenovo-resultado.md).
 - **BitLocker, desactivado** en la unidad `C:`, según `manage-bde -status` del 2026-12-30: 0 % cifrado y sin claves. Ese programa no
   muestra ninguna unidad en el otro disco.
 
@@ -90,10 +93,12 @@ Las pruebas de detección usan las tres CPU. Los enlaces están en `kernel/core/
 | MSI | `B06A2`, por confirmar | Solo Intel | Las mismas que el Lenovo |
 
 El inventario no recoge lo que cada CPU declara corregido. En las pruebas se deduce de la lista de Intel, y el valor real se
-verá en `cpu capabilities` en la primera prueba de cada equipo.
+verá en `cpu capabilities` en la primera prueba de cada equipo. En la del Lenovo esa línea no cabía en la foto, pero sí las protecciones que
+elige el kernel, que incluyen las de BHI y RFDS.
 
-Reloj: el registro del LOQ 15IAX9 muestra que la CPU declara 2688 MHz. En el del 840 G5 la frecuencia sale de medirla, y eso
-hará también el kernel si la CPU no la declara. En los dos hay TSC-deadline, x2APIC y reloj ACPI.
+Reloj: el Lenovo declara 2803,2 MHz, y el reloj del chipset lo confirma. El LOQ 15IAX9 del registro público, con otra CPU, 2688 MHz.
+En el del 840 G5 la frecuencia sale de medirla, y eso hará también el kernel si la CPU no la declara. En los dos hay TSC-deadline,
+x2APIC y reloj ACPI, y el Lenovo ya los ha usado.
 
 ## Mapas de memoria públicos
 
