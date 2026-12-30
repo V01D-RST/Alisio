@@ -71,6 +71,16 @@ fn is_running(test: &str) -> bool {
     TEST.get() == Some(&Some(test))
 }
 
+/// How many times devices have interrupted.
+pub static FROM_DEVICES: AtomicUsize = AtomicUsize::new(0);
+
+/// What a device does with what is written in its configuration. One that is broken goes on using the RAM.
+pub fn disobeyed(offset: u16, value: u32) -> u32 {
+    const COMMAND: u16 = 4;
+    let is_broken = offset == COMMAND && is_running("program-device-that-does-not-stop");
+    if is_broken { value | alisio_kcore::pci::COMMAND_MASTER } else { value }
+}
+
 /// Mistakes of the firmware: a processor that does not exist, and another one repeated.
 pub fn wrong_processors() -> impl Iterator<Item = Processor> {
     let wrong = [Processor { uid: 200, apic_id: 200 }, Processor { uid: 201, apic_id: 1 }];

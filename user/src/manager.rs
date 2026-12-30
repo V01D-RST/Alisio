@@ -9,7 +9,8 @@ use core::{array, fmt, mem};
 
 use alisio_abi::program::*;
 
-use crate::birth::{Given, MACHINE};
+use crate::birth::{DEVICE, Given, MACHINE};
+use crate::devices::{self, Identity};
 use crate::log;
 use crate::messages::create_channel;
 use crate::objects::{Owned, copy, kill, status};
@@ -17,9 +18,11 @@ use crate::programs::{Child, Ending, StartError, Starter};
 use crate::server::{Order, give_door};
 use crate::waits::{now, on, wait_any};
 
+pub mod drivers;
 mod failures;
 pub mod table;
 
+use drivers::Drivers;
 use failures::Failures;
 use table::{Entry, Kind, MAX_ENTRIES, check, is_needed};
 
@@ -40,6 +43,8 @@ enum State {
 
 struct Manager<'a> {
     table: &'a [Entry],
+    /// What each one has to drive.
+    devices: &'a [Option<Owned>; MAX_ENTRIES],
     starter: Starter<'a>,
     /// See [`LOG`].
     machine: Handle,
@@ -54,11 +59,15 @@ struct Manager<'a> {
 /// services end in order, each one before those that it uses.
 pub fn run(table: &[Entry], starter: Starter, machine: Handle) {
     check(table).expect("the table must be right");
+    let drivers = find_devices(table, machine);
+    let table = drivers.table();
+    let can_start = |index: usize| index < table.len() && drivers.can_start(index);
     let mut manager = Manager {
         table,
+        devices: &drivers.devices,
         starter,
         machine,
-        states: array::from_fn(|index| if index < table.len() { State::Waiting(0) } else { State::Over }),
+        states: array::from_fn(|index| if can_start(index) { State::Waiting(0) } else { State::Over }),
         failures: [Failures::default(); MAX_ENTRIES],
         doors: array::from_fn(|_| [const { None }; _]),
         is_finishing: false,
@@ -67,6 +76,32 @@ pub fn run(table: &[Entry], starter: Starter, machine: Handle) {
     while manager.advance() {
         manager.wait();
     }
+}
+
+/// Gives each device to whoever knows how to drive it. The others stay as the firmware left them.
+fn find_devices(table: &[Entry], machine: Handle) -> Drivers<Owned> {
+    let mut drivers = Drivers::new(table);
+    if table.iter().all(|entry| entry.drives.is_none()) {
+        return drivers;
+    }
+    for position in 0.. {
+        let device = match devices::find(machine, position) {
+            Ok(Some(device)) => device,
+            Ok(None) => break,
+            Err(error) => {
+                log!("not all the devices are known: the kernel says {error:?}");
+                break;
+            }
+        };
+        let Ok(identity) = Identity::of(device.get()) else { continue };
+        if let Some(name) = drivers.add(identity, device) {
+            log!("{name} drives {identity}");
+        }
+    }
+    let table = drivers.table().iter().enumerate();
+    let idle = table.filter(|(index, _)| !drivers.can_start(*index));
+    idle.for_each(|(_, entry)| log!("{} has nothing to drive", entry.name));
+    drivers
 }
 
 impl Manager<'_> {
@@ -143,6 +178,10 @@ impl Manager<'_> {
         if entry.writes_log {
             let rights = Rights::WRITE.and(Rights::SEND);
             given.add(MACHINE, Owned::new(copy(self.machine, rights)?));
+        }
+        if let Some(device) = &self.devices[index] {
+            let rights = Rights::READ.and(Rights::CONTROL).and(Rights::SEND);
+            given.add(DEVICE, Owned::new(copy(device.get(), rights)?));
         }
         for (used, service) in entry.uses.iter().enumerate() {
             let [client, side] = create_channel()?.map(Owned::new);

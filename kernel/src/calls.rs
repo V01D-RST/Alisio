@@ -3,6 +3,7 @@
 //! First come the mistakes that can be seen in the arguments alone, then the handles, in order,
 //! and then the rest. Whatever uses memory has a [`Room`] for it, but not while it waits.
 
+mod devices;
 mod groups;
 mod guests;
 mod messages;
@@ -20,6 +21,7 @@ use alisio_kcore::scheduler::Importance;
 
 use crate::accounts::{self, AccountId};
 use crate::console::println;
+use crate::devices::{Device, Interrupt};
 use crate::groups::OpenGroup;
 use crate::memory::Room;
 use crate::process::{Ending, Object, Process, Thread};
@@ -79,6 +81,12 @@ pub fn answer(mut caller: Caller, registers: &mut Registers) -> ControlFlow<()> 
             CREATE_GROUP => caller.create_group(a),
             SET_LIMIT => caller.set_limit(a, b, c),
             LOOK_AT_GROUP => caller.look_at_group(a, b, c),
+            FIND_DEVICE => caller.find_device(a, b),
+            LOOK_AT_DEVICE => caller.look_at_device(a, b),
+            DRIVE => caller.drive(a),
+            GET_REGISTERS => caller.get_registers(a, b),
+            LISTEN => caller.listen(a, b),
+            LEND => caller.lend([a, b, c, d, e, f]),
             _ => Err(Error::UNKNOWN_CALL),
         }
     };
@@ -121,7 +129,7 @@ macro_rules! kinds {
         })*
     };
 }
-kinds!(Memory Space Process Thread Event Channel Reply);
+kinds!(Memory Space Process Thread Event Channel Reply Device Interrupt);
 
 impl Kind for OpenGroup {
     fn pick(object: &Object) -> Option<&Arc<Self>> {
@@ -168,8 +176,7 @@ impl Caller<'_> {
         // The programs of the tests have nobody else to tell.
         let is_test = cfg!(feature = "qemu") && machine == 0;
         if !is_test {
-            let pick = |object: &Object| matches!(object, Object::Machine).then_some(());
-            self.process.handles.lock().get(to_handle(machine)?, Rights::WRITE, pick)?;
+            self.check_machine(machine, Rights::WRITE)?;
         }
         let mut text = [0; LOG_LIMIT as usize];
         let text = &mut text[..len as usize];
@@ -180,6 +187,12 @@ impl Caller<'_> {
             false => println!("{}", OneLine(text)),
         }
         Ok(0)
+    }
+
+    /// Whether the program can do that, which almost nobody can.
+    fn check_machine(&self, machine: u64, needed: Rights) -> Result<(), Error> {
+        let pick = |object: &Object| matches!(object, Object::Machine).then_some(());
+        self.process.handles.lock().get(to_handle(machine)?, needed, pick)
     }
 
     fn close(&self, handle: u64) -> Answer {
@@ -223,6 +236,9 @@ impl Caller<'_> {
         let is_copied = when_cloned == WhenCloned::Copied;
         let needed = if is_copied { access.without(Rights::WRITE) } else { access };
         let memory = self.object::<Memory>(memory, needed.and(Rights::READ))?;
+        if memory.is_of_device() && !self.process.is_in(&space) {
+            return Err(Error::NO_PERMISSION);
+        }
         let _room = find_room()?;
         space.map(address..end, &memory, offset, access, when_cloned).map(|()| 0)
     }

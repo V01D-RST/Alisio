@@ -1,0 +1,135 @@
+//! Which program drives each device (docs/adr/0014).
+
+use super::table::{Entry, Kind, MAX_ENTRIES};
+use crate::devices::Identity;
+use crate::names::Name;
+use crate::programs::Limits;
+
+/// A table with as many entries as devices for each program that drives them. `D` is what the program needs.
+pub struct Drivers<D> {
+    entries: [Entry; MAX_ENTRIES],
+    count: usize,
+    /// For each entry.
+    pub devices: [Option<D>; MAX_ENTRIES],
+}
+
+const NOTHING: Entry = Entry {
+    name: Name::new("nothing"),
+    program: "",
+    number: 0,
+    kind: Kind::Once,
+    uses: &[],
+    writes_log: false,
+    drives: None,
+    limits: Limits { memory: 0, threads: 0 },
+};
+
+impl<D> Drivers<D> {
+    /// The table must be right.
+    pub fn new(table: &[Entry]) -> Self {
+        let mut entries = [NOTHING; MAX_ENTRIES];
+        entries[..table.len()].copy_from_slice(table);
+        Self { entries, count: table.len(), devices: [const { None }; _] }
+    }
+
+    /// Gives a device to a program that knows how to drive it. The first one of each kind has the name that is
+    /// in the table, so that is the one that others use. Returns the name, or `None` if there is no such
+    /// program or no room.
+    pub fn add(&mut self, identity: Identity, device: D) -> Option<Name> {
+        let knows_it = |entry: &Entry| entry.drives.is_some_and(|which| which.includes(identity));
+        let first = self.table().iter().position(knows_it)?;
+        let index = if self.devices[first].is_none() { first } else { self.repeat(first)? };
+        self.devices[index] = Some(device);
+        Some(self.entries[index].name)
+    }
+
+    /// Another entry like that one, if there is room.
+    fn repeat(&mut self, first: usize) -> Option<usize> {
+        let index = self.count;
+        let new = self.entries.get(index).map(|_| self.entries[first])?;
+        let is_free = |name: &Name| self.table().iter().all(|entry| entry.name != *name);
+        let name = (2..100).map(|number| new.name.numbered(number)).find(is_free)?;
+        self.entries[index] = Entry { name, ..new };
+        self.count += 1;
+        Some(index)
+    }
+
+    pub fn table(&self) -> &[Entry] {
+        &self.entries[..self.count]
+    }
+
+    /// Whether the one with that index has all that it needs.
+    pub fn can_start(&self, index: usize) -> bool {
+        self.entries[index].drives.is_none() || self.devices[index].is_some()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::devices::Which;
+
+    const DISK: Entry = Entry { name: Name::new("disk"), drives: Some(Which::Class(0x01_0802)), ..NOTHING };
+    const ODD: Which = Which::Model { vendor: 0x1234, model: 0x5678 };
+    const ODD_DISK: Entry = Entry { name: Name::new("odd-disk"), drives: Some(ODD), ..NOTHING };
+    const OTHER: Entry = Entry { name: Name::new("other"), ..NOTHING };
+
+    const fn disk(model: u16) -> Identity {
+        Identity { vendor: 0x1234, model, class: 0x01_0802 }
+    }
+
+    fn names(drivers: &Drivers<char>) -> Vec<(String, Option<char>, bool)> {
+        let one = |index: usize| {
+            let name = drivers.table()[index].name.as_str().to_owned();
+            (name, drivers.devices[index], drivers.can_start(index))
+        };
+        (0..drivers.table().len()).map(one).collect()
+    }
+
+    fn expect(drivers: &Drivers<char>, expected: &[(&str, Option<char>, bool)]) {
+        let expected: Vec<_> =
+            expected.iter().map(|(name, device, can)| (name.to_string(), *device, *can)).collect();
+        assert_eq!(names(drivers), expected);
+    }
+
+    #[test]
+    fn each_device_has_a_program_of_its_own() {
+        let mut drivers = Drivers::new(&[DISK, OTHER]);
+        expect(&drivers, &[("disk", None, false), ("other", None, true)]);
+        assert_eq!(drivers.add(disk(1), 'a'), Some(DISK.name));
+        expect(&drivers, &[("disk", Some('a'), true), ("other", None, true)]);
+        assert_eq!(drivers.add(disk(1), 'b'), Some(Name::new("disk-2")), "it is another one");
+        assert_eq!(drivers.add(disk(7), 'c'), Some(Name::new("disk-3")));
+        let all = [("disk", 'a'), ("other", ' '), ("disk-2", 'b'), ("disk-3", 'c')];
+        expect(&drivers, &all.map(|(name, device)| (name, Some(device).filter(|d| *d != ' '), true)));
+        assert_eq!(drivers.table()[3].drives, DISK.drives);
+    }
+
+    #[test]
+    fn nobody_drives_what_is_not_in_the_table() {
+        let mut drivers = Drivers::new(&[DISK, OTHER]);
+        let network = Identity { vendor: 0x1234, model: 0x5678, class: 0x02_0000 };
+        assert_eq!(drivers.add(network, 'a'), None);
+        expect(&drivers, &[("disk", None, false), ("other", None, true)]);
+    }
+
+    #[test]
+    fn a_device_is_for_the_first_one_that_knows_it() {
+        for (table, expected) in [([DISK, ODD_DISK], "disk"), ([ODD_DISK, DISK], "odd-disk")] {
+            assert_eq!(Drivers::new(&table).add(disk(0x5678), 'a'), Some(Name::new(expected)));
+            assert_eq!(Drivers::new(&table).add(disk(1), 'a'), Some(DISK.name));
+        }
+        let mut drivers = Drivers::new(&[ODD_DISK, DISK]);
+        assert_eq!(drivers.add(disk(0x5678), 'a'), Some(ODD_DISK.name));
+        assert_eq!(drivers.add(disk(0x5678), 'b'), Some(Name::new("odd-disk-2")));
+        assert_eq!(drivers.add(disk(2), 'c'), Some(DISK.name));
+    }
+
+    #[test]
+    fn those_for_which_there_is_no_room_are_left_out() {
+        let mut drivers = Drivers::new(&[OTHER, DISK]);
+        let added = (0..100).filter(|_| drivers.add(disk(1), 'a').is_some()).count();
+        assert_eq!((added, drivers.table().len()), (MAX_ENTRIES - 1, MAX_ENTRIES));
+        assert_eq!(drivers.table()[MAX_ENTRIES - 1].name, Name::new("disk-31"));
+    }
+}

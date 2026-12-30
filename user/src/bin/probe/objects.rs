@@ -13,7 +13,7 @@ use system::{call, exit, log};
 
 use crate::failures::{self, FAILS};
 use crate::team::{close_all, soon};
-use crate::{groups, load, messages, services, waits};
+use crate::{devices, drivers, groups, load, messages, services, waits};
 
 /// Exits at once, with the detail as its code.
 pub const EXITS: u64 = CHILDREN;
@@ -68,6 +68,8 @@ pub fn be_a_child(what: u64, detail: u64, given: Handle) {
         groups::GREEDY => groups::be_greedy(detail, given),
         groups::BUSY => groups::be_busy(detail, given),
         services::COUNTS..=services::WRITES_A_LITTLE => services::be_one(what, given),
+        devices::DRIVES => devices::drive(detail, given),
+        drivers::SERVES..=drivers::FAILS_AT_ONCE => drivers::be_one(what, given),
         _ => panic!("nobody knows how to be the child {what}"),
     }
 }
@@ -105,6 +107,12 @@ fn check_that_nothing_accepts(handle: Handle, expected: Error) {
         (CREATE_GROUP, [number, 0, 0, 0, 0, 0]),
         (SET_LIMIT, [number, 0, 0, 0, 0, 0]),
         (LOOK_AT_GROUP, [number, 0, 0, 0, 0, 0]),
+        (FIND_DEVICE, [number, 0, 0, 0, 0, 0]),
+        (LOOK_AT_DEVICE, [number, 0, 0, 0, 0, 0]),
+        (DRIVE, [number, 0, 0, 0, 0, 0]),
+        (GET_REGISTERS, [number, 0, 0, 0, 0, 0]),
+        (LISTEN, [number, 0, 0, 0, 0, 0]),
+        (LEND, [number, number, 0, PAGE, read, HERE]),
     ] {
         let can_be_nobody = [WAKE, REQUEUE, CREATE_MEMORY, CREATE_SPACE, CREATE_GROUP, LOOK_AT_GROUP];
         if can_be_nobody.contains(&call_number) && number == 0 {

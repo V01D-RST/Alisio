@@ -18,6 +18,7 @@ use alisio_kcore::scheduler::{Importance, ThreadId};
 use crate::accounts::{self, AccountId};
 use crate::calls::{self, Caller};
 use crate::console::println;
+use crate::devices::{self, Device, Interrupt, Loan};
 use crate::groups::{Group, OpenGroup};
 use crate::lock::Lock;
 use crate::program::{Others, Presence};
@@ -41,6 +42,10 @@ pub enum Object {
     Group(Arc<OpenGroup>),
     /// What only the first program has, and those to which it gives it: see `alisio_abi::program::LOG`.
     Machine,
+    Device(Arc<Device>),
+    Interrupt(Arc<Interrupt>),
+    /// It is only here to be dropped.
+    Loan(#[expect(dead_code, reason = "nobody can do anything with it")] Arc<Loan>),
 }
 
 /// How a program ended.
@@ -114,6 +119,8 @@ pub struct Process {
     /// It pays for all that the process needs.
     pub group: Arc<Group>,
     pub handles: Lock<HandleTable<Object>>,
+    /// Those that it drives. They stop when it ends.
+    pub devices: Lock<Vec<Arc<Device>>>,
     state: Lock<State>,
     /// So that its threads find out soon.
     is_ending: AtomicBool,
@@ -182,8 +189,8 @@ impl Process {
             waiter: None,
         };
         let (is_ending, over) = (AtomicBool::new(false), Arc::new(Event::new(false)));
-        let (handles, state) = (Lock::new(handles), Lock::new(state));
-        let process = Arc::new(Self { id, name, group, handles, state, is_ending, over });
+        let (handles, devices, state) = (Lock::new(handles), Lock::new(Vec::new()), Lock::new(state));
+        let process = Arc::new(Self { id, name, group, handles, devices, state, is_ending, over });
         process.group.add_process(&process)?;
         Ok(process)
     }
@@ -234,6 +241,11 @@ impl Process {
         }
     }
 
+    /// Whether its threads see that space.
+    pub fn is_in(&self, space: &Arc<Space>) -> bool {
+        self.state.lock().space.as_ref().is_some_and(|own| Arc::ptr_eq(own, space))
+    }
+
     /// Announces a thread. Until [`Self::leave`], the process is not over.
     pub fn join(&self) -> Result<Arc<Space>, Error> {
         let mut state = self.state.lock();
@@ -261,10 +273,14 @@ impl Process {
 
     /// Only once: no thread can start any more, and there are none.
     fn finish(&self) {
-        let space = self.state.lock().space.take();
+        let space = self.state.lock().space.take().expect("this is the first time");
         let handles = core::mem::replace(&mut *self.handles.lock(), HandleTable::new(0));
+        let devices = core::mem::take(&mut *self.devices.lock());
+        // Before anybody can know that it has ended, or have its memory.
+        devices::stop(&devices, &space);
         // This frees objects, which can take a while, and end up here for another process.
         drop((space, handles));
+        devices::leave(&devices);
         let mut state = self.state.lock();
         state.is_over = true;
         let waiter = state.waiter.take();

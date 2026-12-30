@@ -17,6 +17,9 @@ use system::waits::create_event;
 use system::{call, exit, log};
 
 mod clones;
+mod devices;
+mod drivers;
+mod edu;
 mod failures;
 mod groups;
 mod guests;
@@ -70,7 +73,7 @@ extern "sysv64" fn start(number: u64, given: u64) -> ! {
         RANDOM => random::call_anything(detail, first),
         HOARD => objects::hoard(space, detail),
         FULL => objects::fill_the_table(space),
-        STORM => random::call_at_once(detail, process, space),
+        STORM => random::call_at_once(detail, process, space, None),
         REMOVE if detail != 0 => guests::remove_while_in_use(process, space),
         REMOVE => objects::remove_while_in_use(process, space),
         WAITS => waits::use_them(process, space),
@@ -82,6 +85,8 @@ extern "sysv64" fn start(number: u64, given: u64) -> ! {
         CLONES => clones::make_them(process, space),
         GROUPS => groups::use_them(process, space),
         SERVICES => services::manage_them(detail, first),
+        DEVICES if detail == 2 => drivers::manage_them(first),
+        DEVICES => devices::drive_them(detail, first),
         WAIT_FOR_EVER if detail == 0 => objects::be_a_child(objects::WAITS_FOR_NOTHING, 0, given),
         WAIT_FOR_EVER => messages::wait_for_answer(to_handle(0)),
         _ => panic!("nobody knows how to do {what}"),

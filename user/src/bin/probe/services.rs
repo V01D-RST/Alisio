@@ -40,24 +40,25 @@ pub const WAITS_FOR_THE_END: u64 = CHILDREN + 23;
 /// Writes the log, and fails after a few lines.
 pub const WRITES_A_LITTLE: u64 = CHILDREN + 24;
 
-const LIMITS: Limits = Limits { memory: 4 << 20, threads: 40 };
+pub const LIMITS: Limits = Limits { memory: 4 << 20, threads: 40 };
 
-const COUNTER: Name = Name::new("counter");
+pub const COUNTER: Name = Name::new("counter");
 const MIDDLE: Name = Name::new("middle");
 const BROKEN: Name = Name::new("broken");
 const DEAF: Name = Name::new("deaf");
 const MISSING: Name = Name::new("missing");
 const VICTIM: Name = Name::new("victim");
 
-const fn service(name: Name, number: u64, uses: &'static [Name]) -> Entry {
-    Entry { name, program: "probe", number, kind: Kind::Service, uses, writes_log: false, limits: LIMITS }
+pub const fn service(name: Name, number: u64, uses: &'static [Name]) -> Entry {
+    let (program, kind) = ("probe", Kind::Service);
+    Entry { name, program, number, kind, uses, writes_log: false, drives: None, limits: LIMITS }
 }
 
-const fn once(name: Name, number: u64, uses: &'static [Name]) -> Entry {
+pub const fn once(name: Name, number: u64, uses: &'static [Name]) -> Entry {
     Entry { kind: Kind::Once, ..service(name, number, uses) }
 }
 
-const LOG: Entry = Entry { program: "log", writes_log: true, ..service(LOG_SERVICE, 0, &[]) };
+pub const LOG: Entry = Entry { program: "log", writes_log: true, ..service(LOG_SERVICE, 0, &[]) };
 
 /// The clients come first, so what they send has to wait.
 const ALL_KINDS: &[Entry] = &[
@@ -160,7 +161,7 @@ pub fn be_one(what: u64, channel: Handle) {
 }
 
 // What the service that counts understands: one of these bytes. Its answer is a number, and who asked.
-const ADD: u8 = 1;
+pub const ADD: u8 = 1;
 /// How many handles it has.
 const HANDLES: u8 = 2;
 /// It needs another byte, for how.
@@ -168,10 +169,10 @@ const FAIL: u8 = 3;
 /// Its answer to anything else.
 const REFUSED: &[u8] = b"what?";
 
-const BY_MISTAKE: u8 = 0;
-const BY_ITSELF: u8 = 1;
+pub const BY_MISTAKE: u8 = 0;
+pub const BY_ITSELF: u8 = 1;
 
-fn fail(how: u8) -> ! {
+pub fn fail(how: u8) -> ! {
     if how == BY_ITSELF {
         exit(0);
     }
@@ -236,7 +237,7 @@ fn write_a_little(own: Own, channel: Handle) {
 }
 
 /// Asks the service that counts for something. Gives its number, and who it believes that this is.
-fn request(service: &mut Service, what: &[u8]) -> Result<(u64, Name), Failure> {
+pub fn request(service: &mut Service, what: &[u8]) -> Result<(u64, Name), Failure> {
     let mut letter = Letter::EMPTY;
     letter.write(what, &[]);
     service.ask(&mut letter, soon())?;
@@ -244,7 +245,7 @@ fn request(service: &mut Service, what: &[u8]) -> Result<(u64, Name), Failure> {
     Ok((u64::from_le_bytes(*number), Name::read(name).expect("it is a name")))
 }
 
-fn service_of(own: &Own, name: Name) -> Service {
+pub fn service_of(own: &Own, name: Name) -> Service {
     Service::new(own.find(name).expect("it is in the table"))
 }
 
@@ -294,7 +295,7 @@ fn use_them(own: Own) {
     log!("self-test: those that never work were given up");
 }
 
-fn wait_until_it_is_gone(service: &mut Service) {
+pub fn wait_until_it_is_gone(service: &mut Service) {
     // What was sent before that is lost.
     let answers = [(); 2].map(|()| request(service, &[ADD]));
     assert!(answers == [Err(Failure::Lost), Err(Failure::Gone)] || answers == [Err(Failure::Gone); 2]);

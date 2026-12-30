@@ -236,6 +236,12 @@ pub fn map_device(address: u64, size: u64) -> Result<*mut u32, MapError> {
     Ok(direct_map(address).cast())
 }
 
+/// Whether the kernel has something at a physical address: RAM, or the registers of [`map_device`].
+pub fn is_mapped(address: u64) -> bool {
+    // SAFETY: nobody frees the kernel's tables, and this part of them only grows.
+    unsafe { find(kernel_root(), direct_map, DIRECT_MAP_BASE + address) }.is_some()
+}
+
 /// Puts memory where a stack goes. Its size must be a power of 2, and a single table
 /// must be enough for it.
 pub fn map_stack(stack: &Range<u64>) -> Result<(), MapError> {

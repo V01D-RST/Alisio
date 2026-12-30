@@ -66,5 +66,10 @@ pub const GROUPS: u64 = 19;
 /// are so many that another one has too much to look at. With 2, those that fail are not there at the end.
 pub const SERVICES: u64 = 20;
 
+/// Starts drivers that fail in every way, one after another, for the same devices. With 1 as detail, one
+/// of those devices does not stop when it has to. With 2, they are services, and others use them. With 3,
+/// those drivers do anything, from many threads at once.
+pub const DEVICES: u64 = 21;
+
 /// From here on, what the program does when it is a child of itself.
 pub const CHILDREN: u64 = 100;

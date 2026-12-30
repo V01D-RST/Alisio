@@ -1,6 +1,7 @@
 //! What runs in a system, and who uses whom.
 
 use crate::birth::Given;
+use crate::devices::Which;
 use crate::names::Name;
 use crate::programs::Limits;
 use crate::server::MAX_DOORS;
@@ -23,6 +24,9 @@ pub struct Entry {
     pub uses: &'static [Name],
     /// Whether it gets what is needed to write in the log of the kernel.
     pub writes_log: bool,
+    /// The devices that it drives: there is one program for each, and none if there are not any. If several
+    /// know the same device, it is for the first one in the table. See [`super::drivers`].
+    pub drives: Option<Which>,
     pub limits: Limits,
 }
 
@@ -56,7 +60,7 @@ pub fn check(table: &[Entry]) -> Result<(), TableError> {
         if table[..index].iter().any(|other| other.name == entry.name) {
             return Err(TableError::Repeated(entry.name));
         }
-        let given = entry.uses.len() + usize::from(entry.writes_log);
+        let given = entry.uses.len() + usize::from(entry.writes_log) + usize::from(entry.drives.is_some());
         let is_repeated = |index: usize| entry.uses[..index].contains(&entry.uses[index]);
         if given > Given::MAX || (0..entry.uses.len()).any(is_repeated) {
             return Err(TableError::TooManyUses(entry.name));
@@ -91,7 +95,8 @@ mod tests {
     const C: Name = Name::new("c");
 
     const fn service(name: Name, uses: &'static [Name]) -> Entry {
-        Entry { name, program: "x", number: 0, kind: Kind::Service, uses, writes_log: false, limits: LIMITS }
+        let (program, number, kind) = ("x", 0, Kind::Service);
+        Entry { name, program, number, kind, uses, writes_log: false, drives: None, limits: LIMITS }
     }
 
     const fn once(name: Name, uses: &'static [Name]) -> Entry {
@@ -142,6 +147,10 @@ mod tests {
         assert_eq!(with(once(X, ALL)), Err(TableError::TooManyUses(X)));
         assert_eq!(
             with(Entry { writes_log: true, ..once(X, THOSE_THAT_FIT) }),
+            Err(TableError::TooManyUses(X))
+        );
+        assert_eq!(
+            with(Entry { drives: Some(Which::Class(0)), ..once(X, THOSE_THAT_FIT) }),
             Err(TableError::TooManyUses(X))
         );
     }

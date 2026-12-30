@@ -182,7 +182,8 @@ pub fn call_anything(seed: u64, first: First) {
     }
     for number in CLOSE..=LAST_CALL {
         // Threads in other programs are few. Nobody waits for an answer: there are no more threads.
-        if ![EXIT_THREAD, START_THREAD, INTERRUPT, REPLY].contains(&number) {
+        // It has no device.
+        if ![EXIT_THREAD, START_THREAD, INTERRUPT, REPLY].contains(&number) && number < FIND_DEVICE {
             assert!(successes[number as usize] > 5, "call {number}: {successes:?}");
         }
     }
@@ -294,6 +295,19 @@ fn one_call(state: &mut State, number: u64, step: u32) -> bool {
         }
         SIGNAL | CLEAR => ([first, 0, 0, 0, 0, 0], state.check(first, &[Kind::Event], Rights::SIGNAL)),
         INTERRUPT => ([first, 0, 0, 0, 0, 0], state.check(first, &[Kind::Thread], Rights::CONTROL)),
+        LEND => {
+            let access = access & 7;
+            let is_right = access & !u64::from(RW.0) == 0
+                && access != 0
+                && size != 0
+                && (offset | size).is_multiple_of(PAGE);
+            // None of them is a device.
+            let expected = if is_right { state.check(first, &[], RW) } else { Err(Error::BAD_ARGUMENT) };
+            ([first, second, offset, size, access, address], expected)
+        }
+        FIND_DEVICE | LOOK_AT_DEVICE | DRIVE | GET_REGISTERS | LISTEN => {
+            ([first, offset, 0, 0, 0, 0], state.check(first, &[], Rights::CONTROL))
+        }
         _ => unreachable!("call {number}"),
     };
     // SAFETY: this program does not have its own space nor its own process.
@@ -634,6 +648,9 @@ impl State {
 /// Handles that all the threads use. Any of them can close one while another uses it.
 static SHARED: [AtomicU32; 32] = [const { AtomicU32::new(0) }; 32];
 
+/// One that all of them use too, if there is any.
+static DEVICE: AtomicU32 = AtomicU32::new(0);
+
 /// mov ecx, 5000000; dec ecx; jnz -2; mov eax, EXIT; xor edi, edi; syscall
 const CHILD: [u8; 18] =
     [0xb9, 0x40, 0x4b, 0x4c, 0, 0xff, 0xc9, 0x75, 0xfc, 0xb8, EXIT as u8, 0, 0, 0, 0x31, 0xff, 0x0f, 0x05];
@@ -641,7 +658,8 @@ const CHILD: [u8; 18] =
 /// Threads of this program, besides the first one.
 const OTHERS: u64 = 5;
 
-pub fn call_at_once(seed: u64, process: Handle, space: Handle) {
+pub fn call_at_once(seed: u64, process: Handle, space: Handle, device: Option<Handle>) {
+    DEVICE.store(device.map_or(0, |device| device.0), Ordering::Relaxed);
     // Programs that only exist for a few milliseconds, in a space where they can lose their code at
     // any moment. They do not last more because nobody could end them after this one.
     let code = create_memory(4 * PAGE).expect("there is memory");
@@ -706,7 +724,16 @@ extern "sysv64" fn call_without_end(seed: u64, _: u64) -> ! {
             on(ConditionKind(1 + random.below(5) as u32), Handle(second as u32)),
         ];
         let group = if random.below(4) == 0 { second } else { 0 };
+        let device: u64 = match DEVICE.load(Ordering::Relaxed) {
+            0 => first,
+            device => device.into(),
+        };
+        let mut addresses = [0u64; 4];
         let arguments = match number {
+            LOOK_AT_DEVICE => [device, 4 * random.below(1 << 10), 0, 0, 0, 0],
+            DRIVE | GET_REGISTERS | LISTEN => [device, 0, 0, 0, 0, 0],
+            // Nobody orders it to copy anything.
+            LEND => [device, second, 0, size.min(4 * PAGE), RW.0.into(), addresses.as_mut_ptr() as u64],
             COPY => {
                 // Those that this kind of object can have.
                 let rights = Rights::ALL.0 >> random.below(8);
@@ -736,7 +763,7 @@ extern "sysv64" fn call_without_end(seed: u64, _: u64) -> ! {
             }
             LOOK_AT_GROUP => [first, random.below(2), random.below(2), 0, 0, 0],
             MAP => {
-                let access = access | random.one_of([0, COPIED, COPIED, ZEROED]);
+                let access = access | random.one_of([0, COPIED, COPIED, OMITTED, ZEROED]);
                 [first, address, second, 0, size.min(4 * PAGE), access]
             }
             UNMAP => [first, address, size, 0, 0, 0],
@@ -748,7 +775,7 @@ extern "sysv64" fn call_without_end(seed: u64, _: u64) -> ! {
         let Ok(value) = answer else { continue };
         match number {
             COPY | CREATE_MEMORY | CREATE_SPACE | CREATE_PROCESS | START_THREAD | CREATE_EVENT | CLONE
-            | CREATE_GROUP => keep(&mut random, Handle(value as u32)),
+            | CREATE_GROUP | GET_REGISTERS | LISTEN | LEND => keep(&mut random, Handle(value as u32)),
             CREATE_CHANNEL => {
                 let sides = [value as u32, (value >> 32) as u32].map(Handle);
                 sides.into_iter().for_each(|side| keep(&mut random, side));

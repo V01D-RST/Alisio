@@ -30,6 +30,8 @@ struct Scenario {
     memory_mib: u32,
     display: Display,
     drive: Drive,
+    /// More devices, in QEMU's words.
+    devices: &'static [&'static str],
     /// Let the kernel restart the machine, instead of ending it with a verdict.
     restarts: bool,
     /// The codes on the screen before the first restart must have the whole log. There must be time for
@@ -87,6 +89,7 @@ const BOOT: Scenario = Scenario {
     memory_mib: 512,
     display: Display::Default,
     drive: Drive::Usb,
+    devices: &[],
     restarts: false,
     codes: false,
     on_screen: false,
@@ -130,6 +133,47 @@ const fn crash(name: &'static str, cmdline: &'static str, report: &'static [&'st
 
 /// A test of what programs can do.
 const PROGRAM: Scenario = Scenario { program: FirstProgram::Probe, ..BOOT };
+
+/// What the tests of drivers need: the device that QEMU has for that, which without a mask only reaches 256
+/// MiB, twice, and another one that can be reset and has a table of interrupts, behind a bridge.
+const FOR_DRIVERS: &[&str] = &[
+    "edu,dma_mask=0xffffffffffffffff",
+    "edu,dma_mask=0xffffffffffffffff",
+    "pcie-root-port,id=bridge,chassis=1",
+    "igb,bus=bridge,romfile=",
+];
+
+const DRIVERS_REPLACED: &[&str] = &[
+    "drivers: there is no IOMMU, so a mistake in one of them can damage any memory",
+    "probe: edu drives 1234:11e8",
+    "probe: edu-2 drives 1234:11e8",
+    "probe: broken drives 8086:10c9",
+    "probe: absent has nothing to drive",
+    "probe: edu failed with exception 14, so it starts again",
+    "probe: edu ended with code 0, so it starts again",
+    "client: self-test: another driver used the same device each time that one failed",
+    "probe: broken failed with exception 14, and it will not start again",
+    "client: self-test: those that never work were given up after ",
+    "witness: self-test: who does not use a driver noticed nothing, and waited ",
+    "probe: self-test: nothing was left of the drivers",
+    "self-test: drivers left nothing behind",
+];
+
+const DRIVERS: Scenario = Scenario {
+    devices: FOR_DRIVERS,
+    output: &[
+        "devices: 9, and 1 bridges",
+        " 1234:11e8 00ff00",
+        "  01:00.0 8086:10c9 020000",
+        "self-test: found 9 devices",
+        "self-test: no device wrote anything after its driver ended",
+        "self-test: each of 10 interrupts was for whoever waited for it",
+        "failed: read of unmapped memory at 0x510000000",
+        "self-test: every driver had its device, and nothing else",
+        "self-test: drivers left nothing behind, after ",
+    ],
+    ..PROGRAM
+};
 
 /// Only Intel CPUs tell the revision of their microcode or send hardware errors to all of
 /// them, and in software emulation QEMU pretends to be AMD.
@@ -1093,6 +1137,52 @@ const SCENARIOS: &[Scenario] = &[
         ..PROGRAM
     },
     Scenario {
+        name: "drivers have what is of their device and nothing else, with the kernel hidden",
+        cmdline: "test=program-devices protection=all",
+        ..DRIVERS
+    },
+    Scenario {
+        name: "drivers have what is of their device and nothing else, with the kernel in sight",
+        cmdline: "test=program-devices protection=none",
+        ..DRIVERS
+    },
+    Scenario {
+        name: "drivers have what is of their device and nothing else, with one CPU",
+        cmdline: "test=program-devices",
+        cpus: "1",
+        ..DRIVERS
+    },
+    Scenario {
+        name: "a driver that fails is replaced and the others do not notice, with the kernel hidden",
+        cmdline: "test=program-device-services protection=all",
+        output: DRIVERS_REPLACED,
+        ..DRIVERS
+    },
+    Scenario {
+        name: "a driver that fails is replaced and the others do not notice, with the kernel in sight",
+        cmdline: "test=program-device-services protection=none",
+        output: DRIVERS_REPLACED,
+        ..DRIVERS
+    },
+    Scenario {
+        name: "a driver that fails is replaced and the others do not notice, with one CPU",
+        cmdline: "test=program-device-services",
+        cpus: "1",
+        output: DRIVERS_REPLACED,
+        ..DRIVERS
+    },
+    Scenario {
+        name: "a device that does not stop when its driver fails stops the computer",
+        cmdline: "test=program-device-that-does-not-stop",
+        end: End::Failure,
+        output: &[
+            "failed: null pointer: write to unmapped memory",
+            "KERNEL PANIC: panicked at ",
+            " 1234:11e8 00ff00 does not stop, and it could damage any memory",
+        ],
+        ..DRIVERS
+    },
+    Scenario {
         name: "services that wait to start again do not delay the end, and no line of the log is lost",
         cmdline: "test=program-absent-services",
         output: &[
@@ -1255,6 +1345,7 @@ fn run(scenario: &Scenario, artifacts: &Artifacts, release: &Artifacts) -> Resul
         memory_mib: scenario.memory_mib,
         display: scenario.display,
         drive: scenario.drive,
+        devices: scenario.devices,
         other_disk: decoy.as_deref(),
         restarts: scenario.restarts,
     };
@@ -1401,6 +1492,7 @@ pub fn run_interactive(cmdline: &str) -> Result<(), String> {
         memory_mib: 2048,
         display: Display::Default,
         drive: Drive::Usb,
+        devices: if cmdline.contains("test=program-device") { FOR_DRIVERS } else { &[] },
         other_disk: None,
         restarts: false,
     };
@@ -1444,6 +1536,7 @@ pub fn boot_release(times: usize) -> Result<Vec<String>, String> {
         memory_mib: BOOT.memory_mib,
         display: BOOT.display,
         drive: BOOT.drive,
+        devices: BOOT.devices,
         other_disk: None,
         restarts: false,
     };

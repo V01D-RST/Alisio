@@ -12,7 +12,7 @@ use alisio_kcore::cpu::{Cpu, Feature};
 use crate::console::println;
 use crate::lock::Lock;
 use crate::once::Once;
-use crate::{memory, space, threads, time};
+use crate::{devices, memory, space, threads, time};
 
 /// Vector of the timer of each CPU.
 pub const TIMER: u8 = 0xf0;
@@ -182,6 +182,7 @@ pub fn handle(vector: u8) {
         WAKE => threads::on_interrupt(false),
         FORGET => space::forget_tables_here(),
         SPURIOUS => (),
+        _ if devices::arrive(vector) => (),
         _ => {
             if UNEXPECTED.fetch_add(1, Ordering::Relaxed) < 10 {
                 println!("unexpected interrupt {vector}");
