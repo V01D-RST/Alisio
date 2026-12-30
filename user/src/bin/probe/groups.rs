@@ -6,8 +6,9 @@ use core::sync::atomic::{AtomicU64, Ordering};
 
 use alisio_abi::probe::*;
 use alisio_abi::program::*;
+use system::birth::{Given, Own, receive_own};
 use system::groups::*;
-use system::messages::{Own, create_channel, receive_own, send};
+use system::messages::{create_channel, send};
 use system::objects::*;
 use system::waits::*;
 use system::{call, log};
@@ -161,7 +162,7 @@ fn start_with_its_own(
     let process = start_child_in(group, child, space, kind, what, Some(its_channel));
     let its_process = copy(process, first_rights::PROCESS).expect("the same rights");
     let mut letter = Letter::EMPTY;
-    letter.write(&[], &[its_process, its_space]);
+    Given::default().write(&mut letter, [its_process, its_space], 1);
     (process, channel, letter)
 }
 

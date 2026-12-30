@@ -1,12 +1,13 @@
-//! The second program: adds up the numbers that it gets, until nobody can ask it any more. Without
-//! a number it fails, so that we can see that the others go on.
+//! Adds up the numbers that it gets, until nobody can ask it any more. Without a number it fails, so that
+//! we can see that the others go on. Only the tests start it.
 #![no_std]
 #![no_main]
 
 use core::arch::asm;
 
 use alisio_abi::program::{Error, Handle, Letter, NEVER};
-use system::messages::{answer, receive, receive_own};
+use system::birth::receive_own;
+use system::messages::{answer, receive};
 
 system::entry!(main);
 

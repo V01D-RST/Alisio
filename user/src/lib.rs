@@ -5,15 +5,21 @@
 #![cfg_attr(not(test), no_std)]
 
 use core::arch::asm;
-use core::fmt;
 
 use alisio_abi::program::{self, Error};
 
+pub mod birth;
+pub mod doors;
 pub mod groups;
 pub mod guests;
+pub mod log;
+pub mod manager;
 pub mod messages;
+pub mod names;
 pub mod objects;
 pub mod programs;
+pub mod server;
+pub mod services;
 pub mod threads;
 pub mod waits;
 
@@ -59,70 +65,9 @@ pub fn exit(code: u32) -> ! {
     unreachable!("the kernel did not end the program: {result:?}")
 }
 
-/// STUB: writes a line in the log of the kernel. There is nowhere else yet.
-pub fn log(text: &str) -> Result<(), Error> {
-    // SAFETY: the kernel only reads the text.
-    unsafe { call(program::LOG, [text.as_ptr() as u64, text.len() as u64]) }.map(drop)
-}
-
-/// Like `println!`, with [`log`]. What does not fit in a line is lost.
-#[macro_export]
-macro_rules! log {
-    ($($arguments:tt)*) => {
-        $crate::log_line(::core::format_args!($($arguments)*))
-    };
-}
-
-pub fn log_line(arguments: fmt::Arguments) {
-    let mut line = Line { text: [0; LIMIT], len: 0 };
-    // It only fails when the line is full.
-    let _ = fmt::write(&mut line, arguments);
-    // If the kernel does not want it, there is nobody else to tell.
-    let _ = log(line.as_str());
-}
-
-const LIMIT: usize = program::LOG_LIMIT as usize;
-
-struct Line {
-    text: [u8; LIMIT],
-    len: usize,
-}
-
-impl Line {
-    fn as_str(&self) -> &str {
-        str::from_utf8(&self.text[..self.len]).expect("it is only cut between characters")
-    }
-}
-
-impl fmt::Write for Line {
-    fn write_str(&mut self, text: &str) -> fmt::Result {
-        let fits = text.floor_char_boundary(LIMIT - self.len);
-        self.text[self.len..self.len + fits].copy_from_slice(&text.as_bytes()[..fits]);
-        self.len += fits;
-        if fits == text.len() { Ok(()) } else { Err(fmt::Error) }
-    }
-}
-
 #[cfg(not(test))]
 #[panic_handler]
 fn panic(info: &core::panic::PanicInfo) -> ! {
-    log_line(format_args!("{info}"));
+    log::write_line(format_args!("{info}"));
     exit(101)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use core::fmt::Write;
-
-    #[test]
-    fn a_line_that_is_too_long_is_cut_between_characters() {
-        let mut line = Line { text: [0; LIMIT], len: 0 };
-        write!(line, "{}", "a".repeat(LIMIT - 1)).unwrap();
-        assert!(write!(line, "ñandú").is_err());
-        assert_eq!(line.as_str(), "a".repeat(LIMIT - 1));
-        write!(line, "b").unwrap();
-        assert!(write!(line, "c").is_err());
-        assert_eq!((line.as_str().len(), line.as_str().ends_with('b')), (LIMIT, true));
-    }
 }

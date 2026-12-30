@@ -1,7 +1,6 @@
 # Estado del proyecto
 
-Las fases 0 y **1, kernel**, están cerradas. Lo siguiente es la **2, sistema base**: sus [tareas](fase-2-tareas.md) están
-aprobadas.
+Las fases 0 y **1, kernel**, están cerradas. La **2, sistema base**, va por la tarea 6 de [23](fase-2-tareas.md). Las de la fase 1:
 
 | Tarea | Estado |
 |---|---|
@@ -29,8 +28,8 @@ aprobadas.
 hilos de CPU con los P y los E distinguidos, las protecciones de esa CPU, los programas que se comunican, el que falla sin afectar a los
 demás, el modo restringido y la copia de espacios en las medidas, y el reinicio.
 
-Solo en QEMU, y **sin probar en hardware real**: el panel rojo de fallo, los códigos QR, escribir en el USB, los errores de hardware y las
-pruebas de carga.
+Solo en QEMU, y **sin probar en hardware real**: el panel rojo de fallo, los códigos QR, escribir en el USB, los errores de hardware, los
+servicios y las pruebas de carga.
 En el HP y el MSI no se ha probado nada.
 
 - `cargo xtask test` compila, crea la imagen y la arranca desde un USB emulado. Sale con error si algo falla.
@@ -98,10 +97,17 @@ En el HP y el MSI no se ha probado nada.
   sin parar memoria, objetos, hilos, procesos y mensajes: los demás siguen, y al cerrar el grupo vuelve todo.
 - **Reparto de CPU por grupo:** tener más hilos no da más CPU cuando otros la quieren. Con 2000 hilos en un grupo, un hilo de otro recibe lo
   que le toca.
-- **Un programa falla y los demás siguen:** en cada arranque, `init` pone en marcha otro programa, le pregunta y recibe la respuesta.
-  Después le pide que falle: `init` recibe un error en vez de esperar para siempre, sabe por qué terminó y pone uno nuevo en su
-  lugar. Probado también con cientos de programas que fallan de 13 formas mientras cuatro hilos les preguntan: cada pregunta acaba
-  con su respuesta o con un error, y toda la memoria vuelve.
+- **Un programa falla y los demás siguen:** quien le preguntaba recibe un error en vez de esperar para siempre, y quien lo arrancó sabe por
+  qué terminó. Probado con cientos de programas que fallan de 13 formas mientras cuatro hilos les preguntan: cada pregunta acaba con su
+  respuesta o con un error, y toda la memoria vuelve.
+- **Servicios:** `init` arranca los de su tabla, da a cada programa solo lo que puede usar, los vigila y pone otro en el lugar del que falle
+  ([decisión 0013](adr/0013-servicios.md)). Los clientes vuelven a llamar a la misma puerta. El que falla cinco veces en un minuto se da por
+  perdido, y el resto sigue. Al final se cierran en orden: ninguno termina mientras alguien lo necesite. Probado con servicios que fallan
+  por error o terminan sin avisar, que nunca arrancan, que no terminan cuando se les pide o que no miran sus puertas, y con un cliente que
+  envía basura sin parar: los demás reciben sus respuestas y no queda nada sin devolver.
+- **Registro:** los programas escriben en él a través del servicio `log`, que pone el nombre de cada uno. En la imagen publicada, solo
+  `init` y `log` tienen permiso para usar el del kernel. Si `log` falla, el siguiente recibe la línea que estaba a medias.
+- **Si `init` falla**, el sistema se detiene como con un fallo del kernel: pantalla, códigos QR, registro guardado y reinicio.
 - **Llamadas al sistema:** con `SYSCALL`, como dice la decisión 0007. Hay 31. Un número desconocido, una dirección que no es del
   programa o un argumento erróneo devuelven un error.
 - **Objetos con permisos:** proceso, hilo, memoria, espacio de memoria, evento, canal, respuesta y grupo. Un programa solo puede usar los
@@ -175,7 +181,11 @@ En el HP y el MSI no se ha probado nada.
   Usar PCID lo evitaría en parte. `cargo xtask measure` ya lo mide: se decidirá cuando el HP esté disponible.
 - Los programas se compilan sin SSE por ahora, aunque pueden usarlo. No se les ofrece AVX-512 ni otros registros más nuevos.
   Cada uno tiene siempre las mismas direcciones.
-- Si `init` termina o falla, el kernel lo explica y no hace nada más: aún no hay quien ponga otro en su lugar.
+- **Servicios:**
+  - Un servicio atascado, que no termina, no se detecta solo. Quien le pregunta puede poner un límite de tiempo.
+  - Uno que falla varias veces seguidas tarda hasta 10 s en volver.
+  - Reiniciar el equipo, los anillos y dar permisos distintos a cada cliente llegan con lo primero que los use: tareas 9, 11 y 16.
+  - `log` solo escribe en el registro del kernel, que está en la RAM. Una línea se pierde si `log` tarda más de 1 s en volver.
 - Los archivos del USB no llevan suma de comprobación: uno cortado se detecta, pero un byte cambiado, no siempre.
 - **Objetos:**
   - La memoria se reserva entera al crearla, no al usarla, y cada objeto tiene como mucho 1 GiB.
@@ -230,17 +240,15 @@ En el HP y el MSI no se ha probado nada.
 - El reinicio usa el registro que indican las tablas ACPI, solo si es un puerto de E/S. Si no, el informe queda en pantalla.
 - Si el equipo se reinicia sin que el kernel detecte el fallo, no hay informe.
 - No hay bloques contiguos de más de 2 MiB, así que una lista del kernel no puede pasar de ese tamaño.
-- **Sustitutos temporales (`STUB`):** la llamada `LOG`, con la que cualquier programa escribe en el registro del kernel. Desaparece
-  en la fase 2, cuando un programa se encargue de la consola. El programa `measure` se ejecuta en cada arranque, y lo retrasa menos de
-  un segundo: será un comando cuando haya una terminal.
+- **Sustitutos temporales (`STUB`):** el programa `measure`, con el servicio `partner` que le responde, se ejecuta en cada arranque, y lo
+  retrasa menos de un segundo. En cuanto termina, los servicios se cierran, porque nadie puede pedir otra cosa. Con la consola (tareas 8 y
+  9), `measure` será una orden y los servicios seguirán en marcha.
 
 ## Siguiente paso
 
-La quinta de las [tareas de la fase 2](fase-2-tareas.md), [#43](https://github.com/V01D-RST/Alisio/issues/43): el gestor de servicios y la
-biblioteca del sistema, como dice la decisión [0013](adr/0013-servicios.md). El usuario ha aprobado el diseño de la cuarta: servicios,
-[drivers](adr/0014-drivers.md) y [archivos](adr/0015-archivos.md). Las tres primeras, [#37](https://github.com/V01D-RST/Alisio/issues/37),
-[#38](https://github.com/V01D-RST/Alisio/issues/38) y [#41](https://github.com/V01D-RST/Alisio/issues/41), están hechas a falta de lo que diga
-el Lenovo en la prueba 2.
+La sexta de las [tareas de la fase 2](fase-2-tareas.md), [#44](https://github.com/V01D-RST/Alisio/issues/44): PCIe, dispositivos e
+interrupciones para programas, como dice la decisión [0014](adr/0014-drivers.md). Las cinco primeras están hechas, a falta de lo que diga el
+Lenovo en la prueba 2 (tarea 13) sobre los candados y el registro ([#38](https://github.com/V01D-RST/Alisio/issues/38)).
 
 Las siguientes versiones las publica el usuario con un [flujo de GitHub Actions](pruebas/README.md). Su último paso, crear la versión,
 está sin probar hasta que lo lance por primera vez.

@@ -103,21 +103,17 @@ const BOOT: Scenario = Scenario {
         "protection: ",
         "measured: firmware ",
         "init: hello from outside the kernel",
-        "init: another program says that 2 and 40 are 42",
-        "init-1: failing on purpose",
-        "init-1 failed: null pointer: write to unmapped memory at 0x0",
-        "init: that program failed, and this one goes on",
-        "init: a new one says that 5 and 6 are 11",
-        "init: it ended when nobody needed it",
-        "measured: call ",
+        "init: starting log partner measure",
+        "measure: measured: call ",
         " ns, guest call ",
-        "measured: clone ",
+        "measure: measured: clone ",
         " ns, first write ",
-        "measured: idle switch ",
+        "measure: measured: idle switch ",
         " ns, idle message ",
-        "measured: switch ",
+        "measure: measured: switch ",
         " ns, message ",
-        "measured: full switch ",
+        "measure: measured: full switch ",
+        "init: everything has ended",
         "init ended with code 0",
         "measured: thread lock ",
         "boot complete",
@@ -152,8 +148,8 @@ const SAVED_REPORT: &[&str] = &[
 const SAVED_LOG: &[&str] = &[
     "Alisio kernel",
     "MiB usable",
-    "init: a new one says that 5 and 6 are 11",
-    "measured: full switch ",
+    "init: starting log partner measure",
+    "measure: measured: full switch ",
     "measured: thread lock ",
     "boot complete",
 ];
@@ -196,6 +192,23 @@ const FAILURES_DONE: &[&str] = &[
     "boot complete",
 ];
 
+const SERVICES_DONE: &[&str] = &[
+    "client: self-test: those that failed were replaced, behind the same door",
+    "probe: counter ended with code 0, so it starts again in 0.1 s",
+    "client: self-test: those that never work were given up",
+    "probe: broken failed with exception 14, and it will not start again",
+    "probe: missing cannot start: it is not in the file with the programs, and it will not start again",
+    "witness: self-test: a liar did not disturb another client",
+    "liar: self-test: a long line: -",
+    "liar: self-test: a line client: that looks like two",
+    "probe: liar ended with code 3",
+    "middle: self-test: what this needs was there until the end",
+    "probe: deaf did not end in time",
+    "probe: self-test: nothing was left of the services",
+    "self-test: services left nothing behind",
+    "boot complete",
+];
+
 const LOAD_DONE: &[&str] =
     &["probe: self-test: nobody was forgotten in ", "self-test: nothing was left waiting", "boot complete"];
 
@@ -227,7 +240,8 @@ const SCENARIOS: &[Scenario] = &[
         output: &[
             "boot complete",
             "Alisio kernel",
-            "init: a new one says that 5 and 6 are 11",
+            "measure: measured: full switch ",
+            "init: everything has ended",
             "init ended with code 0",
         ],
         ..BOOT
@@ -785,14 +799,21 @@ const SCENARIOS: &[Scenario] = &[
         ..BOOT
     },
     Scenario {
-        name: "damaged programs are explained",
+        name: "damaged programs are explained, and the report is saved like that of a crash",
+        cmdline: "crash-delay=1",
         others: Others::Truncated,
-        end: End::Failure,
+        restarts: true,
+        end: End::TextSeen,
         output: &[
-            "init: another program cannot start: the file with the programs is damaged",
-            "init ended with code 1",
-            "ALISIO CANNOT GO ON without its first program",
+            "report is in \\ALISIO\\CRASH01.TXT",
+            "init: the other programs cannot start: the file with the programs is damaged",
+            "ALISIO CANNOT GO ON: its first program ended with code 1",
+            "The computer restarts in 1 s",
         ],
+        new_files: &[(
+            "/ALISIO/CRASH01.TXT",
+            &["Alisio kernel", "ALISIO CANNOT GO ON: its first program ended with code 1"],
+        )],
         ..BOOT
     },
     Scenario {
@@ -807,12 +828,22 @@ const SCENARIOS: &[Scenario] = &[
         cmdline: "test=program-calls protection=all",
         output: &[
             "protection: hidden kernel, cleared buffers",
-            "probe: a line KERNEL PANIC: that looks  [like two",
-            "probe: both halves",
+            "\na line KERNEL PANIC: that looks  [like two",
+            "\nboth halves",
             "self-test: every wrong call got its answer",
             "boot complete",
         ],
         output_when_emulated: &["cleared buffers, ibrs at every entry, barrier between programs"],
+        ..PROGRAM
+    },
+    Scenario {
+        name: "without permission, nobody writes in the log",
+        kernel: Kernel::Release,
+        end: End::TextSeen,
+        output: &[
+            "boot complete",
+            "probe: hello from the test program, which without permission gets Err(Error(4))",
+        ],
         ..PROGRAM
     },
     Scenario {
@@ -1040,6 +1071,53 @@ const SCENARIOS: &[Scenario] = &[
         cmdline: "test=program-failures",
         cpus: "1",
         output: FAILURES_DONE,
+        ..PROGRAM
+    },
+    Scenario {
+        name: "services that fail are replaced and those that lie are ignored, with the kernel hidden",
+        cmdline: "test=program-services protection=all",
+        output: SERVICES_DONE,
+        ..PROGRAM
+    },
+    Scenario {
+        name: "services that fail are replaced and those that lie are ignored, with the kernel in sight",
+        cmdline: "test=program-services protection=none",
+        output: SERVICES_DONE,
+        ..PROGRAM
+    },
+    Scenario {
+        name: "services that fail are replaced and those that lie are ignored, with one CPU",
+        cmdline: "test=program-services",
+        cpus: "1",
+        output: SERVICES_DONE,
+        ..PROGRAM
+    },
+    Scenario {
+        name: "services that wait to start again do not delay the end, and no line of the log is lost",
+        cmdline: "test=program-absent-services",
+        output: &[
+            "patient: self-test: message 3 of 9",
+            "patient: self-test: message 4 of 9",
+            "patient: self-test: message 7 of 9",
+            "patient: self-test: message 9 of 9",
+            "probe: middle failed with exception 14, so it starts again in 10.0 s",
+            "probe: broken failed with exception 14, so it starts again in 10.0 s",
+            "probe: self-test: nothing was left of the services",
+            "self-test: services left nothing behind",
+            "boot complete",
+        ],
+        ..PROGRAM
+    },
+    Scenario {
+        name: "a service that does not look at its doors is replaced",
+        cmdline: "test=program-deaf-service",
+        output: &[
+            "probe: deaf was ended by another program, so it starts again",
+            "probe: b12 failed with exception 14, and it will not start again",
+            "probe: self-test: nothing was left of the services",
+            "self-test: services left nothing behind",
+            "boot complete",
+        ],
         ..PROGRAM
     },
     // With one CPU it does not depend on how fast each one of this computer is.

@@ -47,9 +47,12 @@ pwsh -NoProfile -File tools/hwinfo/tests/Test-HardwareInventory.ps1
 - `kernel/core/src/log_codes.rs`: el registro como códigos QR en la pantalla (ADR 0011), con el codificador de `qr.rs`. Las pruebas los leen
   con `xtask/src/codes.rs`.
 - `boot/`: lógica probada en `lib.rs`; lo que toca el firmware, en `main.rs`, `firmware.rs` y `uefi.rs`.
-- `abi/src/program.rs`: contrato entre kernel y programas. `user/`: la biblioteca del sistema, `init` (el primer programa),
-  `adder` (el que `init` arranca y hace fallar), `measure` (las medidas) y `probe` (el de las pruebas,
-  con un módulo por tema). Los permisos de cualquier ejecutable los comprueba `libs/elf/src/image.rs`.
+- `abi/src/program.rs`: contrato entre kernel y programas. `user/`: la biblioteca del sistema, `init` (el primer programa), el servicio
+  `log`, `measure` (las medidas), y los de las pruebas: `probe`, con un módulo por tema, y `adder`. Los permisos de cualquier ejecutable los
+  comprueba `libs/elf/src/image.rs`.
+- Servicios (ADR 0013): `user/src/services.rs` es la tabla de `init`, y `manager.rs`, quien los arranca, vigila y cierra. Un programa sabe
+  qué puede usar por los nombres de `birth.rs`. Para pedir algo, `doors.rs`; para atender, `server.rs`, que no se fía de los clientes. Se
+  escribe con `log!`, que en las pruebas también funciona sin permiso. Se prueban con `probe/services.rs`.
 - `abi/src/archive.rs`: `PROGRAMS.BIN`, con los programas que arranca `init`. Los arranca `user/src/programs.rs`: el kernel solo
   carga el primero. Un programa nuevo se añade en `user/Cargo.toml` y en `xtask/src/build.rs`.
 - `kernel/arch/x86_64/src/gateway.rs`: entrada y salida de los programas. Lo que haya en `Gateway`, en la sección `.entry` y en la

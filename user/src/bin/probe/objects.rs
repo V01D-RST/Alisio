@@ -13,7 +13,7 @@ use system::{call, exit, log};
 
 use crate::failures::{self, FAILS};
 use crate::team::{close_all, soon};
-use crate::{groups, load, messages, waits};
+use crate::{groups, load, messages, services, waits};
 
 /// Exits at once, with the detail as its code.
 pub const EXITS: u64 = CHILDREN;
@@ -67,6 +67,7 @@ pub fn be_a_child(what: u64, detail: u64, given: Handle) {
         groups::WRITES_LATER => groups::write_later(),
         groups::GREEDY => groups::be_greedy(detail, given),
         groups::BUSY => groups::be_busy(detail, given),
+        services::COUNTS..=services::WRITES_A_LITTLE => services::be_one(what, given),
         _ => panic!("nobody knows how to be the child {what}"),
     }
 }

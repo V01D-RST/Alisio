@@ -193,11 +193,10 @@ fn first_thread(
             return false;
         }
     };
-    println!("init {ending}");
     if !matches!(ending, Ending::Exit(0)) {
-        println!("ALISIO CANNOT GO ON without its first program.");
-        return false;
+        crash::first_program_ended(&ending);
     }
+    println!("init {ending}");
     let [threads, waits] = [threads::waited(), waits::waited()].map(time::microseconds);
     println!("measured: thread lock {threads} us, wait lock {waits} us");
     // Again: a photo of the screen only has the end.

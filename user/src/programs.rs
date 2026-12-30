@@ -8,8 +8,9 @@ use alisio_abi::program::*;
 use alisio_elf::image::{self, ImageError, Part};
 use alisio_elf::{Elf, ElfError};
 
+use crate::birth::{First, Given};
 use crate::groups::{OWN, create_group, set_limit};
-use crate::messages::{Own, create_channel, send};
+use crate::messages::{create_channel, send};
 use crate::objects::*;
 
 /// Why a program cannot start. Nothing is left of it.
@@ -39,6 +40,29 @@ impl From<Error> for StartError {
     }
 }
 
+impl StartError {
+    /// Whether it could start later: what it needs is all right.
+    pub fn is_temporary(self) -> bool {
+        matches!(self, Self::Kernel(_))
+    }
+}
+
+/// How a program ended, to tell somebody.
+#[derive(Clone, Copy, Debug)]
+pub struct Ending(pub Status);
+
+impl fmt::Display for Ending {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        let detail = self.0.0 as u32;
+        match self.0 {
+            Status::KILLED => write!(f, "was ended by another program"),
+            Status::OUT_OF_MEMORY => write!(f, "ran out of memory"),
+            status if status == Status::exited(detail) => write!(f, "ended with code {detail}"),
+            _ => write!(f, "failed with exception {detail}"),
+        }
+    }
+}
+
 /// The most that a program can have, with everything that it starts.
 #[derive(Clone, Copy, Debug)]
 pub struct Limits {
@@ -48,6 +72,7 @@ pub struct Limits {
 }
 
 /// A program that this one has started.
+#[derive(Debug)]
 pub struct Child {
     /// With that program, and nothing else. They end when nobody has this.
     pub group: Owned,
@@ -56,58 +81,69 @@ pub struct Child {
     pub channel: Owned,
 }
 
-/// The archive that the first program gets, which will be at `place` for ever.
-pub fn archive(own: &Own, place: u64) -> Result<&'static [u8], StartError> {
-    let first = own.first.ok_or(StartError::Archive(ArchiveError::Damaged))?;
-    let (memory, len) = (first.archive, first.archive_len);
-    if len == 0 {
-        return Ok(&[]);
-    }
-    map(own.space, place, memory, 0, len.next_multiple_of(PAGE_SIZE), Rights::READ)?;
-    // SAFETY: that much has just been put there, and nobody can write in it, nor take it away
-    // without a promise that nothing uses it.
-    Ok(unsafe { core::slice::from_raw_parts(place as *const u8, len as usize) })
+/// Starts programs, from an archive.
+#[derive(Clone, Copy, Debug)]
+pub struct Starter<'a> {
+    /// The space of this program. There must be nothing at `place`, for a moment, in as many addresses as
+    /// the largest program has.
+    pub space: Handle,
+    pub place: u64,
+    pub archive: &'a [u8],
+    pub cpus: u64,
 }
 
-/// Starts the program with that name in the archive, or fails without leaving anything behind. What it
-/// has counts for a group of its own.
-/// `space` is the one of this program, and there must be nothing at `place`, for a moment, in as
-/// many addresses as the program has.
-pub fn start(
-    space: Handle,
-    place: u64,
-    archive: &[u8],
-    name: &str,
-    number: u64,
-    limits: Limits,
-) -> Result<Child, StartError> {
-    let file = archive::find(archive, name).map_err(StartError::Archive)?;
-    let elf = Elf::parse(file).map_err(StartError::Corrupt)?;
-    let parts = image::parts(&elf).map_err(StartError::Refused)?;
-    let group = Owned::new(create_group(OWN)?);
-    set_limit(group.get(), MEMORY, limits.memory)?;
-    set_limit(group.get(), THREADS, limits.threads)?;
-    let its_space = Owned::new(create_space_in(group.get())?);
-    for Part { addresses, contents, rights } in parts {
-        let size = addresses.end - addresses.start;
-        let memory = Owned::new(create_memory_in(group.get(), size)?);
-        write(space, place, memory.get(), contents)?;
-        map(its_space.get(), addresses.start, memory.get(), 0, size, rights)?;
+impl Starter<'static> {
+    /// With what the first program gets. The archive will be at `archive` for ever. If a part of it is
+    /// missing, there is nothing to start.
+    pub fn new(first: &First, archive: u64, place: u64) -> Result<Self, StartError> {
+        let (space, cpus) = (first.own.space, first.own.cpus);
+        let damaged = StartError::Archive(ArchiveError::Damaged);
+        let (memory, len) = first.archive.filter(|(_, len)| *len > 0).ok_or(damaged)?;
+        map(space, archive, memory, 0, len.next_multiple_of(PAGE_SIZE), Rights::READ)?;
+        // SAFETY: that much has just been put there, and nobody can write in it, nor take it away
+        // without a promise that nothing uses it.
+        let archive = unsafe { core::slice::from_raw_parts(archive as *const u8, len as usize) };
+        // Nobody has this name, but all the others are looked at.
+        match archive::find(archive, "") {
+            Err(ArchiveError::Damaged) => Err(damaged),
+            _ => Ok(Self { space, place, archive, cpus }),
+        }
     }
-    let process = Owned::new(create_process_in(group.get(), its_space.get())?);
-    let [channel, its_channel] = create_channel()?.map(Owned::new);
-    let its_process = Owned::new(copy(process.get(), first_rights::PROCESS)?);
-    let mut letter = Letter::EMPTY;
-    letter.write(&[], &[its_process.get(), its_space.get()]);
-    send(channel.get(), &letter)?;
-    [its_process, its_space].into_iter().for_each(|sent| _ = sent.release());
-    let (code, given) = (elf.entry(), Some(its_channel.get()));
-    let start = Start { code, stack: STACK_END, number, given, is_background: false };
-    // SAFETY: it is another program.
-    let thread = unsafe { start_thread(process.get(), start) }?;
-    its_channel.release();
-    drop(Owned::new(thread));
-    Ok(Child { group, process, channel })
+}
+
+impl Starter<'_> {
+    /// Starts the program with that name, or fails without leaving anything behind. What it has counts for a
+    /// group of its own.
+    pub fn start(&self, name: &str, number: u64, limits: Limits, given: Given) -> Result<Child, StartError> {
+        let file = archive::find(self.archive, name).map_err(StartError::Archive)?;
+        let elf = Elf::parse(file).map_err(StartError::Corrupt)?;
+        let parts = image::parts(&elf).map_err(StartError::Refused)?;
+        let group = Owned::new(create_group(OWN)?);
+        set_limit(group.get(), MEMORY, limits.memory)?;
+        set_limit(group.get(), THREADS, limits.threads)?;
+        let its_space = Owned::new(create_space_in(group.get())?);
+        for Part { addresses, contents, rights } in parts {
+            let size = addresses.end - addresses.start;
+            let memory = Owned::new(create_memory_in(group.get(), size)?);
+            write(self.space, self.place, memory.get(), contents)?;
+            map(its_space.get(), addresses.start, memory.get(), 0, size, rights)?;
+        }
+        let process = Owned::new(create_process_in(group.get(), its_space.get())?);
+        let [channel, its_channel] = create_channel()?.map(Owned::new);
+        let its_process = Owned::new(copy(process.get(), first_rights::PROCESS)?);
+        let mut letter = Letter::EMPTY;
+        given.write(&mut letter, [its_process.get(), its_space.get()], self.cpus);
+        send(channel.get(), &letter)?;
+        [its_process, its_space].into_iter().for_each(|sent| _ = sent.release());
+        given.release();
+        let (code, own_channel) = (elf.entry(), Some(its_channel.get()));
+        let start = Start { code, stack: STACK_END, number, given: own_channel, is_background: false };
+        // SAFETY: it is another program.
+        let thread = unsafe { start_thread(process.get(), start) }?;
+        its_channel.release();
+        drop(Owned::new(thread));
+        Ok(Child { group, process, channel })
+    }
 }
 
 /// Writes at the beginning of a memory that is not in this space.

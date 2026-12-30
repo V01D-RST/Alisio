@@ -4,6 +4,7 @@
 use core::sync::atomic::{AtomicU32, Ordering};
 
 use alisio_abi::program::*;
+use system::birth::{First, Own};
 use system::objects::{close, create_memory, create_process, create_space, map, unmap};
 use system::waits::{after, not_same, on};
 use system::{call, log};
@@ -136,15 +137,17 @@ const MOST_MEMORY: u64 = 4 << 20;
 /// program.
 const NOWHERE: [u64; 4] = [0, UPPER_PART.start, 1 << 47, STACK_END - 8];
 
-pub fn call_anything(seed: u64, process: Handle, space: Handle) {
+pub fn call_anything(seed: u64, first: First) {
     // What this program is made of is out of its own reach.
-    close(process).and_then(|()| close(space)).expect("they are its own");
+    let First { own: Own { process, space, .. }, machine, .. } = first;
+    system::log::write_to(system::log::Destination::Nobody);
+    [process, space, machine].into_iter().for_each(|handle| close(handle).expect("it is its own"));
     let nothing = Known { handle: 0, kind: Kind::Memory, rights: Rights::NONE, channel: 0 };
     let mut state = State {
         random: Random(seed),
         open: [nothing; MOST],
         count: 0,
-        closed: [process.0.into(), space.0.into(), 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        closed: [process.0.into(), space.0.into(), machine.0.into(), 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
         channels: 0,
         letter: Letter::EMPTY,
     };

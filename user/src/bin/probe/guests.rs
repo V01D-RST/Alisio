@@ -341,7 +341,7 @@ fn both_see_the_same(machine: &mut Machine) {
     // SAFETY: that is as long as it is, and it is less than a page.
     unsafe { (FAR as *mut u8).copy_from_nonoverlapping(text.as_ptr(), text.len()) };
     // SAFETY: the kernel only reads the text.
-    let log = |address| unsafe { call(LOG, [address, text.len() as u64]) }.map(drop);
+    let log = |address| unsafe { call(LOG, [0, address, text.len() as u64]) }.map(drop);
     assert_eq!(log(FAR), Ok(()));
     // SAFETY: nothing uses it any more.
     unsafe { unmap(machine.space, FAR, PAGE) }.expect("it is there");

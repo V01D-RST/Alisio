@@ -8,9 +8,12 @@ use core::mem::offset_of;
 
 use alisio_abi::boot::{DIRECT_MAP_BASE, KERNEL_BASE};
 use alisio_abi::probe::*;
-use alisio_abi::program::{ADDRESSES, EXIT, Error, LAST_CALL, LOG, LOG_LIMIT, STACK_END};
-use system::messages::{Own, receive_own};
-use system::objects::{close, to_handle};
+use alisio_abi::program::{ADDRESSES, EXIT, Error, Handle, LAST_CALL, LOG, LOG_LIMIT, Rights, STACK_END};
+use system::birth::{First, Own, receive_first};
+use system::log::Destination;
+use system::names::Name;
+use system::objects::{close, copy, to_handle};
+use system::waits::create_event;
 use system::{call, exit, log};
 
 mod clones;
@@ -21,6 +24,7 @@ mod load;
 mod messages;
 mod objects;
 mod random;
+mod services;
 mod team;
 mod waits;
 
@@ -36,18 +40,24 @@ extern "sysv64" fn start(number: u64, given: u64) -> ! {
     let given = to_handle(given);
     let (what, detail) = (number % (1 << DETAIL_SHIFT), number >> DETAIL_SHIFT);
     if what >= CHILDREN {
+        // Some are copies of their parent, with all that it remembers.
+        log::write_to(Destination::Nobody);
         objects::be_a_child(what, detail, given);
         exit(0);
     }
-    let own = receive_own(given).expect("the kernel left them there");
-    let Own { process, space, .. } = own;
+    static NAME: Name = Name::new("probe");
+    let first = receive_first(given, &NAME).expect("the kernel left them there");
+    let First { own: Own { process, space, .. }, machine, .. } = first;
     close(given).expect("it is open");
     match what {
         HELLO => {
-            log!("hello from the test program");
+            let text = "a line that needs permission";
+            // SAFETY: the kernel only reads the text.
+            let result = unsafe { call(LOG, [0, text.as_ptr() as u64, text.len() as u64]) };
+            log!("hello from the test program, which without permission gets {result:?}");
             exit(detail as u32);
         }
-        CALLS => make_calls(),
+        CALLS => make_calls(machine),
         REGISTERS => keep_registers(detail),
         STACKS => lose_the_stack(),
         HARDWARE => {
@@ -57,7 +67,7 @@ extern "sysv64" fn start(number: u64, given: u64) -> ! {
             }
         }
         OBJECTS => objects::use_them(process, space),
-        RANDOM => random::call_anything(detail, process, space),
+        RANDOM => random::call_anything(detail, first),
         HOARD => objects::hoard(space, detail),
         FULL => objects::fill_the_table(space),
         STORM => random::call_at_once(detail, process, space),
@@ -67,10 +77,11 @@ extern "sysv64" fn start(number: u64, given: u64) -> ! {
         MESSAGES => messages::use_them(process, space),
         LOAD => load::share(detail, process, space),
         LOANS => load::lend(detail, process, space),
-        FAILURES => failures::start_them(detail, own),
+        FAILURES => failures::start_them(detail, first),
         GUESTS => guests::run_them(process, space),
         CLONES => clones::make_them(process, space),
         GROUPS => groups::use_them(process, space),
+        SERVICES => services::manage_them(detail, first),
         WAIT_FOR_EVER if detail == 0 => objects::be_a_child(objects::WAITS_FOR_NOTHING, 0, given),
         WAIT_FOR_EVER => messages::wait_for_answer(to_handle(0)),
         _ => panic!("nobody knows how to do {what}"),
@@ -78,16 +89,24 @@ extern "sysv64" fn start(number: u64, given: u64) -> ! {
     exit(0)
 }
 
-fn make_calls() {
+fn make_calls(machine: Handle) {
     // SAFETY: at most, they read memory.
     let call = |number, arguments| unsafe { call(number, arguments) };
     for number in [0, LAST_CALL + 1, 255, 256, LOG | 1 << 32, 1 << 63, u64::MAX] {
-        assert_eq!(call(number, [0; 2]), Err(Error::UNKNOWN_CALL), "call {number:#x}");
+        assert_eq!(call(number, [0; 3]), Err(Error::UNKNOWN_CALL), "call {number:#x}");
     }
-    assert_eq!(call(EXIT, [1 << 32, 0]), Err(Error::BAD_ARGUMENT));
+    assert_eq!(call(EXIT, [1 << 32, 0, 0]), Err(Error::BAD_ARGUMENT));
     let text = "a line\nKERNEL PANIC: that looks\r\x1b[like two";
-    assert_eq!(log(text), Ok(()));
     let address = text.as_ptr() as u64;
+    let write_with = |handle: Handle| call(LOG, [handle.0.into(), address, text.len() as u64]);
+    assert_eq!(write_with(machine), Ok(0));
+    let weak = copy(machine, Rights::SEND).expect("it can be copied");
+    let event = create_event(0).expect("there is memory");
+    assert_eq!(write_with(weak), Err(Error::NO_PERMISSION));
+    assert_eq!(write_with(event), Err(Error::WRONG_OBJECT));
+    [weak, event].into_iter().for_each(|handle| close(handle).expect("it is open"));
+    assert_eq!(write_with(weak), Err(Error::BAD_HANDLE));
+    let machine = machine.0.into();
     for (address, len, answer) in [
         (address, LOG_LIMIT + 1, Error::BAD_ARGUMENT),
         (address, u64::MAX, Error::BAD_ARGUMENT),
@@ -104,10 +123,10 @@ fn make_calls() {
         (STACK_END, 0, Error::NONE),
     ] {
         let expected = if answer == Error::NONE { Ok(0) } else { Err(answer) };
-        assert_eq!(call(LOG, [address, len]), expected, "{len} bytes at {address:#x}");
+        assert_eq!(call(LOG, [machine, address, len]), expected, "{len} bytes at {address:#x}");
     }
     let not_text = [b'a', 0xff];
-    assert_eq!(call(LOG, [not_text.as_ptr() as u64, 2]), Err(Error::BAD_ARGUMENT));
+    assert_eq!(call(LOG, [machine, not_text.as_ptr() as u64, 2]), Err(Error::BAD_ARGUMENT));
 
     // The first five bytes of this text are in one page, and the rest in another.
     let text = "both halves";
@@ -115,7 +134,7 @@ fn make_calls() {
     let start = pages.as_ptr() as usize;
     let first = (start + 5).next_multiple_of(4096) - 5 - start;
     pages[first..][..text.len()].copy_from_slice(text.as_bytes());
-    assert_eq!(log(str::from_utf8(&pages[first..][..text.len()]).unwrap()), Ok(()));
+    assert_eq!(call(LOG, [machine, pages[first..].as_ptr() as u64, text.len() as u64]), Ok(0));
 }
 
 /// Registers of a program. Everything but RSP and RIP.

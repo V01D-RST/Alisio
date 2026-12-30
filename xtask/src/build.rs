@@ -27,21 +27,22 @@ pub struct Artifacts {
     /// The first program.
     pub init: Vec<u8>,
     /// Those that it starts.
-    pub adder: Vec<u8>,
+    pub log: Vec<u8>,
     pub measure: Vec<u8>,
-    /// What the tests of the kernel run instead.
+    /// What the tests of the kernel run instead, and something for it to start.
     pub probe: Vec<u8>,
+    pub adder: Vec<u8>,
 }
 
 impl Artifacts {
     /// The file with what the first program can start.
     pub fn others(&self) -> Vec<u8> {
-        pack(&[("adder", &self.adder), ("measure", &self.measure)])
+        pack(&[("log", &self.log), ("measure", &self.measure)])
     }
 
     /// The same for [`Self::probe`], which also starts itself.
     pub fn others_for_probe(&self) -> Vec<u8> {
-        pack(&[("adder", &self.adder), ("probe", &self.probe)])
+        pack(&[("adder", &self.adder), ("log", &self.log), ("probe", &self.probe)])
     }
 }
 
@@ -76,8 +77,9 @@ pub fn artifacts(for_qemu: bool) -> Result<Artifacts, String> {
         loader: read("target/x86_64-unknown-uefi/release/bootx64.efi")?,
         kernel: read("target/x86_64-unknown-none/release/kernel")?,
         init: read("target/x86_64-unknown-none/release/init")?,
-        adder: read("target/x86_64-unknown-none/release/adder")?,
+        log: read("target/x86_64-unknown-none/release/log")?,
         measure: read("target/x86_64-unknown-none/release/measure")?,
+        adder: read("target/x86_64-unknown-none/release/adder")?,
         probe: read("target/x86_64-unknown-none/release/probe")?,
     })
 }

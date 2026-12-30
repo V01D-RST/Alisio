@@ -29,7 +29,7 @@ Todas incluyen sus pruebas y se comprueban con `cargo xtask check`. El orden es 
 
 | N.º | Tarea | Hecha cuando | Depende de |
 |---|---|---|---|
-| 8 | Teclado PS/2 y consola fuera del kernel | Se escribe en QEMU con teclado español, también `ñ` y tildes. Si el kernel falla, recupera la pantalla. Desaparece el sustituto `LOG` | 5 |
+| 8 | Teclado PS/2 y consola fuera del kernel | Se escribe en QEMU con teclado español, también `ñ` y tildes. Si el kernel falla, recupera la pantalla | 5 |
 | 9 | Intérprete de órdenes | Permite ver y terminar programas, ver la memoria y los dispositivos, medir y reiniciar | 8 |
 
 ## D. USB y disco

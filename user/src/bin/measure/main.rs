@@ -1,8 +1,8 @@
 //! Measures how long the kernel takes to do what programs ask for the most. `init` starts it in each
 //! boot, because there is no way to ask for it yet: see docs/STATE.md.
 //!
-//! There are two of these. The second one only answers the first one, which writes the lines that
-//! `cargo xtask measure` looks for. Their names are explained in docs/rendimiento/README.md.
+//! There are two of these. One of them is a service that only answers the other one, which writes the lines
+//! that `cargo xtask measure` looks for. Their names are explained in docs/rendimiento/README.md.
 #![no_std]
 #![no_main]
 
@@ -11,9 +11,13 @@ use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use alisio_abi::boot::PAGE_SIZE;
 use alisio_abi::program::*;
+use system::birth::receive_own;
+use system::doors::connect;
 use system::guests::enter;
-use system::messages::{answer, ask, receive, receive_own};
+use system::messages::{answer, ask, receive};
 use system::objects::{clone_space, close, create_memory, create_space, map, map_as, unmap};
+use system::server::{Event, Server};
+use system::services::PARTNER;
 use system::threads::{self, Own, Team};
 use system::waits::{after, create_event, now, signal, wait_any, wait_for};
 use system::{call, log};
@@ -27,17 +31,18 @@ fn soon() -> u64 {
     after(30_000 * MS)
 }
 
-/// `cpus` is 0 for the one that answers. The other one receives a channel to it.
-fn main(cpus: u64, channel: Handle) -> u32 {
+/// `number` is 0 for the service.
+fn main(number: u64, channel: Handle) -> u32 {
     let own = receive_own(channel).expect("whoever started this left them there");
-    let mut letter = Letter::EMPTY;
-    if cpus == 0 {
-        return answer_everything(channel, &mut letter);
+    if number == 0 {
+        return serve(channel);
     }
-    wait_for(ConditionKind::MESSAGE, channel, soon()).expect("whoever started this sends it");
-    receive(channel, &mut letter, NOW).expect("it is there");
-    let &[peer] = letter.handles() else { panic!("this is not what was expected") };
-    let cpus = (cpus as usize).min(threads::MOST / 2);
+    let door = own.find(PARTNER).expect("it is in the table");
+    let peer = connect(door, soon()).expect("there is a service");
+    // It may not be ready yet.
+    let peer = peer.get();
+    ask(peer, &mut Letter::EMPTY.clone(), soon()).expect("it answers everything");
+    let cpus = (own.cpus as usize).min(threads::MOST / 2);
 
     // SAFETY: it does nothing.
     let nothing = || unsafe { call(LAST_CALL + 1, []) };
@@ -59,14 +64,22 @@ fn main(cpus: u64, channel: Handle) -> u32 {
     0
 }
 
-fn answer_everything(channel: Handle, letter: &mut Letter) -> u32 {
+fn serve(channel: Handle) -> u32 {
+    let mut server = Server::new(channel);
     loop {
-        match receive(channel, letter, NEVER) {
-            Ok(Some(reply)) => _ = answer(reply, letter),
-            Ok(None) => (),
-            Err(Error::CLOSED) => return 0,
-            Err(error) => panic!("the channel does not work: {error:?}"),
+        match server.wait() {
+            Event::Opened(client) => answer_everything(server.channel(client).expect("it has just come")),
+            Event::Request(..) | Event::Closed(_) => (),
+            Event::Finish => return 0,
         }
+    }
+}
+
+/// Until the connection is closed. Looking at anything else would also be measured.
+fn answer_everything(connection: Handle) {
+    let mut letter = Letter::EMPTY;
+    while let Ok(reply) = receive(connection, &mut letter, NEVER) {
+        reply.into_iter().for_each(|reply| _ = answer(reply, &letter));
     }
 }
 

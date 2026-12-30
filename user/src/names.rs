@@ -1,0 +1,91 @@
+//! Names of what a program can use. They only mean something to that program: see docs/adr/0013.
+
+use core::fmt;
+
+/// Up to 16 letters, digits and hyphens.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+#[repr(transparent)]
+pub struct Name([u8; Name::SIZE]);
+
+impl Name {
+    pub const SIZE: usize = 16;
+
+    /// For names in the code. A wrong one is a mistake there.
+    pub const fn new(text: &str) -> Self {
+        let text = text.as_bytes();
+        assert!(!text.is_empty() && text.len() <= Self::SIZE, "it is too long, or nothing");
+        let mut bytes = [0; Self::SIZE];
+        let mut index = 0;
+        while index < text.len() {
+            assert!(is_allowed(text[index]), "it has something strange");
+            bytes[index] = text[index];
+            index += 1;
+        }
+        Self(bytes)
+    }
+
+    /// One that comes from another program, if it is right.
+    pub fn read(bytes: &[u8]) -> Option<Self> {
+        let bytes: [u8; Self::SIZE] = bytes.try_into().ok()?;
+        let len = bytes.iter().position(|byte| *byte == 0).unwrap_or(Self::SIZE);
+        let (text, rest) = bytes.split_at(len);
+        let is_right = len > 0 && text.iter().all(|byte| is_allowed(*byte)) && rest.iter().all(|b| *b == 0);
+        is_right.then_some(Self(bytes))
+    }
+
+    pub fn bytes(&self) -> &[u8; Self::SIZE] {
+        &self.0
+    }
+
+    pub fn as_str(&self) -> &str {
+        let len = self.0.iter().position(|byte| *byte == 0).unwrap_or(Self::SIZE);
+        str::from_utf8(&self.0[..len]).expect("all that is allowed is ASCII")
+    }
+}
+
+const fn is_allowed(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'-'
+}
+
+impl fmt::Display for Name {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl fmt::Debug for Name {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        fmt::Debug::fmt(self.as_str(), f)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_name_is_the_same_after_going_to_another_program() {
+        for text in ["log", "a", "disk-2", "exactly-16-chars"] {
+            let name = Name::new(text);
+            assert_eq!(name.as_str(), text);
+            assert_eq!(Name::read(name.bytes()), Some(name));
+        }
+        assert_ne!(Name::new("log"), Name::new("logs"));
+    }
+
+    #[test]
+    fn a_strange_name_is_refused() {
+        let with = |change: fn(&mut [u8; 16])| {
+            let mut bytes = *Name::new("log").bytes();
+            change(&mut bytes);
+            Name::read(&bytes)
+        };
+        assert_eq!(with(|bytes| *bytes = [0; 16]), None, "nothing");
+        assert_eq!(with(|bytes| bytes[1] = b'\n'), None, "it could look like another line");
+        assert_eq!(with(|bytes| bytes[1] = 0xff), None, "it is not text");
+        assert_eq!(with(|bytes| bytes[1] = 0), None, "it has a hole");
+        assert_eq!(with(|bytes| bytes[15] = b'x'), None, "something is hidden after it");
+        assert_eq!(Name::read(b"log"), None);
+        assert_eq!(Name::read(&[b'a'; 17]), None);
+    }
+}

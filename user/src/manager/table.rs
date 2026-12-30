@@ -1,0 +1,160 @@
+//! What runs in a system, and who uses whom.
+
+use crate::birth::Given;
+use crate::names::Name;
+use crate::programs::Limits;
+use crate::server::MAX_DOORS;
+
+/// The most that a table can have.
+pub const MAX_ENTRIES: usize = 32;
+const _: () = assert!(MAX_ENTRIES - 1 <= MAX_DOORS, "all the others could use the same service");
+
+/// One of the programs of the system.
+#[derive(Clone, Copy, Debug)]
+pub struct Entry {
+    /// How it is called by those that use it, and in the log.
+    pub name: Name,
+    /// That of its file in the archive.
+    pub program: &'static str,
+    /// What it starts with.
+    pub number: u64,
+    pub kind: Kind,
+    /// The services that it can use. For any other, it does not even know that they exist.
+    pub uses: &'static [Name],
+    /// Whether it gets what is needed to write in the log of the kernel.
+    pub writes_log: bool,
+    pub limits: Limits,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    /// Others use it, so it must always be there. If it ends without being asked to, it has failed.
+    Service,
+    /// It does its work and ends.
+    Once,
+}
+
+/// Mistakes in a table.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TableError {
+    TooLong,
+    Repeated(Name),
+    /// The first one uses something that is not a service of the table.
+    Unknown(Name, Name),
+    /// It uses more than can be given to it, or the same twice.
+    TooManyUses(Name),
+    /// It uses itself, maybe through others. That way, nobody could end in order.
+    Circular(Name),
+}
+
+/// Looks for mistakes.
+pub fn check(table: &[Entry]) -> Result<(), TableError> {
+    if table.len() > MAX_ENTRIES {
+        return Err(TableError::TooLong);
+    }
+    for (index, entry) in table.iter().enumerate() {
+        if table[..index].iter().any(|other| other.name == entry.name) {
+            return Err(TableError::Repeated(entry.name));
+        }
+        let given = entry.uses.len() + usize::from(entry.writes_log);
+        let is_repeated = |index: usize| entry.uses[..index].contains(&entry.uses[index]);
+        if given > Given::MAX || (0..entry.uses.len()).any(is_repeated) {
+            return Err(TableError::TooManyUses(entry.name));
+        }
+        let is_service = |name: &Name| table.iter().any(|e| e.name == *name && e.kind == Kind::Service);
+        if let Some(unknown) = entry.uses.iter().find(|name| !is_service(name)) {
+            return Err(TableError::Unknown(entry.name, *unknown));
+        }
+    }
+    // As when the system ends: each time, those that nobody needs any more.
+    let mut is_over = [false; MAX_ENTRIES];
+    while let Some(going) = (0..table.len()).find(|index| !is_over[*index]) {
+        let next = (0..table.len()).find(|index| !is_over[*index] && !is_needed(table, *index, &is_over));
+        is_over[next.ok_or(TableError::Circular(table[going].name))?] = true;
+    }
+    Ok(())
+}
+
+/// Whether somebody that is not over uses the one with that index.
+pub fn is_needed(table: &[Entry], index: usize, is_over: &[bool; MAX_ENTRIES]) -> bool {
+    let name = table[index].name;
+    table.iter().zip(is_over).any(|(other, is_over)| !is_over && other.uses.contains(&name))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const LIMITS: Limits = Limits { memory: 0, threads: 0 };
+    const A: Name = Name::new("a");
+    const B: Name = Name::new("b");
+    const C: Name = Name::new("c");
+
+    const fn service(name: Name, uses: &'static [Name]) -> Entry {
+        Entry { name, program: "x", number: 0, kind: Kind::Service, uses, writes_log: false, limits: LIMITS }
+    }
+
+    const fn once(name: Name, uses: &'static [Name]) -> Entry {
+        Entry { kind: Kind::Once, ..service(name, uses) }
+    }
+
+    #[test]
+    fn a_table_can_be_in_any_order() {
+        assert_eq!(check(&[]), Ok(()));
+        assert_eq!(check(&[service(A, &[]), service(B, &[A]), once(C, &[A, B])]), Ok(()));
+        assert_eq!(check(&[once(C, &[A, B]), service(B, &[A]), service(A, &[])]), Ok(()));
+    }
+
+    #[test]
+    fn nobody_can_need_itself_even_through_others() {
+        assert_eq!(check(&[service(A, &[A])]), Err(TableError::Circular(A)));
+        assert_eq!(check(&[service(A, &[B]), service(B, &[A])]), Err(TableError::Circular(A)));
+        let long = [once(Name::new("x"), &[A]), service(A, &[B]), service(B, &[C]), service(C, &[A])];
+        assert_eq!(check(&long), Err(TableError::Circular(A)));
+    }
+
+    #[test]
+    fn mistakes_in_a_table_are_found() {
+        assert_eq!(check(&[service(A, &[]), once(A, &[])]), Err(TableError::Repeated(A)));
+        assert_eq!(check(&[service(A, &[B])]), Err(TableError::Unknown(A, B)));
+        assert_eq!(check(&[service(A, &[B]), once(B, &[])]), Err(TableError::Unknown(A, B)), "it ends");
+        assert_eq!(check(&[service(A, &[B, B]), service(B, &[])]), Err(TableError::TooManyUses(A)));
+        assert_eq!(check(&[service(A, &[]); MAX_ENTRIES + 1]), Err(TableError::TooLong));
+    }
+
+    #[test]
+    fn nobody_gets_more_than_what_fits_in_a_message() {
+        const USED: [Name; Given::MAX + 1] = {
+            let mut names = [A; Given::MAX + 1];
+            let mut index = 0;
+            while index < names.len() {
+                names[index] = Name::new("abcdefghijklmnopq".split_at(index).1.split_at(1).0);
+                index += 1;
+            }
+            names
+        };
+        const X: Name = Name::new("x");
+        const ALL: &[Name] = &USED;
+        const THOSE_THAT_FIT: &[Name] = USED.split_at(Given::MAX).0;
+        let services = ALL.iter().map(|name| service(*name, &[]));
+        let with = |entry: Entry| check(&services.clone().chain([entry]).collect::<Vec<_>>());
+        assert_eq!(with(once(X, THOSE_THAT_FIT)), Ok(()));
+        assert_eq!(with(once(X, ALL)), Err(TableError::TooManyUses(X)));
+        assert_eq!(
+            with(Entry { writes_log: true, ..once(X, THOSE_THAT_FIT) }),
+            Err(TableError::TooManyUses(X))
+        );
+    }
+
+    #[test]
+    fn a_service_is_needed_until_all_those_that_use_it_are_over() {
+        let table = [service(A, &[]), service(B, &[A]), once(C, &[A, B])];
+        let mut is_over = [false; MAX_ENTRIES];
+        let needed = |is_over: &[bool; MAX_ENTRIES]| [0, 1, 2].map(|index| is_needed(&table, index, is_over));
+        assert_eq!(needed(&is_over), [true, true, false]);
+        is_over[2] = true;
+        assert_eq!(needed(&is_over), [true, false, false]);
+        is_over[1] = true;
+        assert_eq!(needed(&is_over), [false; 3]);
+    }
+}

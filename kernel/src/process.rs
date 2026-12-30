@@ -39,6 +39,8 @@ pub enum Object {
     Channel(Arc<Channel>),
     Reply(Arc<Reply>),
     Group(Arc<OpenGroup>),
+    /// What only the first program has, and those to which it gives it: see `alisio_abi::program::LOG`.
+    Machine,
 }
 
 /// How a program ended.
@@ -360,8 +362,8 @@ impl Process {
     }
 
     /// Runs the first thread in this one, and waits for the rest. There is nobody else to give the
-    /// program anything, so it gets a channel with a message that has its process and its space, and
-    /// maybe the archive with others.
+    /// program anything, so it gets a channel with the message that `alisio_abi::program` explains, maybe
+    /// without the archive.
     pub fn run_first(self: Arc<Self>, registers: Registers, others: Option<Others>) -> Ending {
         accounts::under(self.account(), || self.clone().prepare_and_run(registers, others));
         self.wait()
@@ -374,15 +376,12 @@ impl Process {
         let mut objects = alloc::vec![
             (Object::Process(self.clone()), first_rights::PROCESS),
             (Object::Space(space.clone()), first_rights::SPACE),
+            (Object::Machine, first_rights::MACHINE),
         ];
-        let mut bytes = Vec::new();
-        if let Some((memory, len)) = others {
-            objects.push((
-                Object::Memory(memory),
-                first_rights::MEMORY.without(Rights::WRITE.and(Rights::EXECUTE)),
-            ));
-            bytes.extend([len, cpus::working().count() as u64].into_iter().flat_map(u64::to_le_bytes));
-        }
+        let len = others.as_ref().map_or(0, |(_, len)| *len);
+        let bytes = [cpus::working().count() as u64, len].into_iter().flat_map(u64::to_le_bytes).collect();
+        let only_read = first_rights::MEMORY.without(Rights::WRITE.and(Rights::EXECUTE));
+        objects.extend(others.map(|(memory, _)| (Object::Memory(memory), only_read)));
         let mut parcel = Parcel::from([Message { bytes, objects, reply: None }]);
         waits::with(|waits| waits.send(&other.0, &mut parcel)).expect("there is room for one");
         drop(other);
