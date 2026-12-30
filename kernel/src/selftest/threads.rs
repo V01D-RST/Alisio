@@ -119,6 +119,23 @@ fn free_pages() -> u64 {
     PAGES.lock().as_ref().unwrap().free_pages()
 }
 
+/// How many pages are free, or would be if the kernel did not keep some stacks for other threads.
+///
+/// It waits until this is the only thread. The others wake up whoever waits for them, and only then do
+/// they give back many stacks at once, if there are too many.
+pub fn pages_left() -> u64 {
+    let limit = cpu::timestamp() + time::ticks_in(10_000_000);
+    loop {
+        let [in_use, all, places] = threads::stacks().map(|count| count as u64);
+        if in_use == 1 {
+            // One table is enough for many stacks, but it stays there when they go.
+            return free_pages() + all * stack::THREAD_PAGES + places / 16;
+        }
+        assert!(cpu::timestamp() < limit, "some threads do not end: {:?} stacks", threads::stacks());
+        sleep(1000);
+    }
+}
+
 /// All the CPUs use at once everything that they share. Mistakes would only show sometimes,
 /// so each part is repeated many times.
 fn share_work() {
@@ -233,12 +250,13 @@ fn start_and_end() {
     wake(threads::current()); // it must not stop waiting because of this
     slow.join();
     assert_eq!(Arc::strong_count(&sum), 1);
-    let before = free_pages();
+    let before = pages_left();
     for _ in 0..5000 {
         add(1, 0).join();
     }
+    let after = pages_left();
     assert_eq!((sum.load(Ordering::Relaxed), Arc::strong_count(&sum)), (504_500, 1));
-    assert!(before - free_pages() < 64, "{before} pages before, {} after", free_pages());
+    assert!(before < after + 16, "{before} pages before, {after} after");
     println!("self-test: 6000 threads started and ended");
 }
 
@@ -354,7 +372,7 @@ fn run_out_of_memory() {
     assert_eq!(Arc::strong_count(&witness), 1);
     // Their stacks also go back, except for a few.
     let limit = cpu::timestamp() + time::ticks_in(10_000_000);
-    while threads::stacks()[0] > threads::MOST_FREE_STACKS + 8 {
+    while threads::stacks()[1] > threads::MOST_FREE_STACKS + 8 {
         assert!(cpu::timestamp() < limit, "there still are {:?} stacks", threads::stacks());
         sleep(1000);
     }

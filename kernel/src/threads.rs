@@ -242,11 +242,13 @@ fn add<F: FnOnce() + Send + 'static>(
     }
 }
 
-/// How many stacks there are, and how many there have been at once.
+/// How many stacks are in use or being given back, how many there are with those that are free, and how
+/// many there have been at once.
 #[cfg(feature = "qemu")]
-pub fn stacks() -> [usize; 2] {
+pub fn stacks() -> [usize; 3] {
     let stacks = STACKS.lock();
-    [stacks.count - stacks.empty.len(), stacks.count]
+    let all = stacks.count - stacks.empty.len();
+    [all - stacks.free.len(), all, stacks.count]
 }
 
 fn new_stack() -> Result<Range<u64>, SpawnError> {

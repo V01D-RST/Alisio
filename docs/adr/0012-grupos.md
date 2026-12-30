@@ -64,7 +64,7 @@ parar a todos los que envían, y la memoria tardaría en volver.
 
 ## Lo que se queda el kernel
 
-Para reutilizarlo y sin pasar nunca de lo que hubo en el peor momento: hasta 48 pilas libres, que se devuelven de 16 en 16, y unos 400 bytes por
+Para reutilizarlo y sin pasar nunca de lo que hubo en el peor momento: unas 48 pilas libres, que se devuelven de 16 en 16, y unos 400 bytes por
 cada hilo que haya existido a la vez. Mientras alguien espera a que cambie una palabra de la memoria, unos 48 bytes por palabra. Nada de esto se
 cuenta a ningún grupo.
 
@@ -75,7 +75,7 @@ En QEMU, con 4 CPU:
 | Un grupo que… | Los demás |
 |---|---|
 | pide sin parar memoria, objetos, hilos, procesos, mensajes o tablas de páginas | Siguen creando programas, memoria y canales. Al cerrar el grupo vuelve todo |
-| tiene 2000 hilos que no descansan | Un hilo solo de otro grupo recibe entre el 17 y el 29 % de lo que reciben los 2000 juntos. Lo justo es un 25 %. Sin repartir por grupos, con 100 hilos ya era menos del 1 % |
+| tiene 2000 hilos que no descansan | Un hilo solo de otro grupo recibe entre el 19 y el 27 % de lo que reciben los 2000 juntos, en 39 arranques. Lo justo es un 25 %. Sin repartir por grupos, con 100 hilos ya era menos del 1 % |
 
 **Coste.** Millones de cambios de hilo por segundo entre todas las CPU, con dos hilos en cada una que se turnan. Solo la lógica, en 4 CPU de
 verdad del entorno de desarrollo. Mediana de tres medidas:

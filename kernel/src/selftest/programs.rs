@@ -17,6 +17,7 @@ use alisio_kcore::exception::Exception;
 use alisio_kcore::scheduler::Importance::Normal;
 use alisio_paging::{LARGE_PAGE_SIZE, Page, find, for_each_page};
 
+use super::threads::pages_left;
 use crate::accounts;
 use crate::console::println;
 use crate::memory::{self, ONLY_FOR_KERNEL, PAGES, Room, direct_map};
@@ -334,7 +335,7 @@ impl Pages for Vec<Page> {
 
 /// Programs give back all their memory, and it is not the end if there is not enough.
 fn memory(file: &'static [u8]) {
-    let before = free_pages();
+    let before = pages_left();
     static SUM: AtomicU64 = AtomicU64::new(0);
     let start = |detail| {
         let job = move || match load(file, HELLO, detail).run() {
@@ -346,8 +347,14 @@ fn memory(file: &'static [u8]) {
     let threads: Vec<_> = (1..=100).map(start).collect();
     threads.into_iter().for_each(Handle::join);
     assert_eq!(SUM.load(Ordering::Relaxed), 5050);
-    // The kernel keeps the stacks of the threads, of 8 pages, and a few blocks of the heap.
-    assert!(before - free_pages() < 100 * 8 + 64, "{before} pages before, {} after", free_pages());
+    // The kernel keeps a few blocks of the heap.
+    let after = pages_left();
+    assert!(before < after + 64, "{before} pages before, {after} after");
+
+    // If many threads ended at once, there are too many stacks until another one ends. That must not be
+    // the program below.
+    threads::spawn(Normal, || ()).expect("there is memory").join();
+    pages_left();
 
     // All the pages, each one with the address of the next.
     let before = free_pages();
@@ -396,21 +403,15 @@ fn memory(file: &'static [u8]) {
 }
 
 /// Runs something and checks that it gives back all the memory that it used. The first time does
-/// not count, because the kernel keeps some blocks of the heap. It also keeps the stacks of
-/// threads, but those are known.
+/// not count, because the kernel keeps some blocks of the heap.
 fn without_leaks(times: usize, job: impl Fn()) {
-    // Each stack has 8 pages, and a table is enough for many, but it stays there.
-    let used = || {
-        let [stacks, places] = threads::stacks().map(|count| count as u64);
-        stacks * 8 + places / 16
-    };
     job();
-    let before = free_pages() + used();
+    let before = pages_left();
     (0..times).for_each(|_| job());
     // Some programs may still be ending.
     let limit = cpu::timestamp() + time::ticks_in(10_000_000);
-    while before > free_pages() + used() + 32 || accounts::count() > 0 {
-        let (after, groups) = (free_pages() + used(), accounts::count());
+    while before > pages_left() + 32 || accounts::count() > 0 {
+        let (after, groups) = (pages_left(), accounts::count());
         assert!(cpu::timestamp() < limit, "{before} pages before, and {after} and {groups} groups after");
         threads::sleep(10_000);
     }
@@ -462,7 +463,7 @@ fn remove(file: &'static [u8]) {
 
 /// Some programs take all the memory that they can, and the kernel goes on.
 fn hoard(file: &'static [u8]) {
-    let before = free_pages();
+    let before = pages_left();
     const COUNT: u64 = 5;
     // They share this page, and the kernel sees it through a space without a program.
     let shared = Arc::new(Memory::new(PAGE_SIZE).expect("there is memory"));
@@ -506,8 +507,8 @@ fn hoard(file: &'static [u8]) {
         thread.join();
         assert_eq!(process.join().map(drop), Err(Error::ENDED));
     }
-    let after = free_pages();
-    assert!(before - after < (COUNT + 20) * 9, "{before} pages before, {after} after");
+    let after = pages_left();
+    assert!(before < after + 64, "{before} pages before, {after} after");
     expect_success(load(file, HELLO, 0).run());
     println!("self-test: {last} pages were left for the kernel, and the rest came back");
 }
