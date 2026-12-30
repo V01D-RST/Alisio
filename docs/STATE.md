@@ -213,9 +213,12 @@ Todo en QEMU y **sin probar en hardware real**.
 
 ## Siguiente paso
 
-Tarea 17: publicar la versión preliminar en Releases con su SHA-256, confirmar con el usuario qué USB se borra, y que haga la
-[prueba](pruebas/01-lenovo.md). Con `LOG01.TXT`: guardar las medidas en `rendimiento/`, quitar `sin probar en hardware real` de lo que
-haya funcionado y cerrar la fase 1.
+Tarea 17: el usuario tiene la imagen (compilada de `a27407d37`, enviada en la conversación) y ha confirmado el USB que se borra, uno
+de 4 GB. Falta que haga la [prueba](pruebas/01-lenovo.md). Con `LOG01.TXT`: guardar las medidas en `rendimiento/`, quitar
+`sin probar en hardware real` de lo que haya funcionado y cerrar la fase 1.
+
+Las siguientes versiones las publica el usuario con un [flujo de GitHub Actions](pruebas/README.md). Su último paso, crear la versión,
+está sin probar hasta que lo lance por primera vez.
 
 ## Pendiente del usuario
 
