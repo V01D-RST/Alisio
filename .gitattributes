@@ -1,0 +1,2 @@
+# The same bytes everywhere: Windows would change the ends of the lines, and some files have an exact size.
+* text=auto eol=lf

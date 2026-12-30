@@ -1,16 +1,27 @@
-//! Writes an image like the published one, with a log in it, for the test of the instructions on
-//! Windows. The rest of `xtask` needs QEMU, and does not build there.
+//! Writes an image like the published one, with a log in it, to a file and from there to a disk, for
+//! the test of the instructions on Windows. The rest of `xtask` needs QEMU, and does not build there.
+
+use std::io::Write;
 
 #[allow(dead_code)]
 #[path = "../src/image.rs"]
 mod image;
 
 fn main() -> Result<(), String> {
-    let path = std::env::args().nth(1).ok_or("usage: usb_image FILE")?;
+    let mut args = std::env::args().skip(1);
+    let (Some(path), Some(disk)) = (args.next(), args.next()) else {
+        return Err("usage: usb_image FILE DISK, and everything on DISK is lost".into());
+    };
     let files: [(&str, &[u8]); 3] = [
         ("/EFI/BOOT/BOOTX64.EFI", b"not a real loader"),
         ("/ALISIO/CMDLINE.TXT", b"report=always"),
         ("/ALISIO/LOG01.TXT", b"boot complete\n"),
     ];
-    image::write(path.as_ref(), &files)
+    image::write(path.as_ref(), &files)?;
+    let copy = || {
+        let image = std::fs::read(&path)?;
+        // PowerShell 5.1 refuses to open a disk like this.
+        std::fs::OpenOptions::new().write(true).open(&disk)?.write_all(&image)
+    };
+    copy().map_err(|e| format!("{disk}: {e}"))
 }

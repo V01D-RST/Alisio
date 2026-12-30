@@ -8,6 +8,7 @@ on:
       - docs/pruebas/*.md
       - xtask/src/image.rs
       - xtask/examples/usb_image.rs
+      - .gitattributes
       - .github/workflows/usb-windows.yml
 
 permissions:
@@ -25,18 +26,16 @@ jobs:
         shell: powershell
         run: |
           $ErrorActionPreference = 'Stop'
-          cargo run --quiet --package xtask --example usb_image -- "$env:RUNNER_TEMP\usb.img"
-          if ($LASTEXITCODE) { throw 'the image could not be written' }
           $disk = "$env:RUNNER_TEMP\usb.vhd"
           "create vdisk file=`"$disk`" maximum=256 type=fixed", 'attach vdisk' | Set-Content "$env:RUNNER_TEMP\new.txt"
           diskpart /s "$env:RUNNER_TEMP\new.txt"
           if ($LASTEXITCODE) { throw 'no virtual disk' }
           $number = (Get-DiskImage $disk).Number
+          # The only disk that this may write to.
+          if ((Get-Disk $number).BusType -ne 'File Backed Virtual') { throw "disk $number is not the virtual one" }
           "the virtual disk is number $number"
-          $image = [IO.File]::ReadAllBytes("$env:RUNNER_TEMP\usb.img")
-          $raw = New-Object IO.FileStream "\\.\PhysicalDrive$number", 'Open', 'ReadWrite', 'ReadWrite'
-          $raw.Write($image, 0, $image.Length)
-          $raw.Close()
+          cargo run --quiet --package xtask --example usb_image -- "$env:RUNNER_TEMP\usb.img" "\\.\PhysicalDrive$number"
+          if ($LASTEXITCODE) { throw 'the image could not be written' }
           # Like unplugging the drive and plugging it in again.
           "select vdisk file=`"$disk`"", 'detach vdisk', 'attach vdisk' | Set-Content "$env:RUNNER_TEMP\again.txt"
           diskpart /s "$env:RUNNER_TEMP\again.txt"
