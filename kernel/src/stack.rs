@@ -43,8 +43,12 @@ const THREAD_SIZE: u64 = 32 * 1024;
 /// Where the stack of a thread goes, with as much unmapped memory right below. The caller has
 /// to map it.
 pub fn of_thread(number: usize) -> Range<u64> {
-    let end = THREADS_BASE + (number as u64 + 1) * 2 * THREAD_SIZE;
-    end - THREAD_SIZE..end
+    starting_at(THREADS_BASE + (number as u64 * 2 + 1) * THREAD_SIZE)
+}
+
+/// The stack of a thread that starts there.
+pub fn starting_at(start: u64) -> Range<u64> {
+    start..start + THREAD_SIZE
 }
 
 /// Addresses of the stacks of a CPU, each one with an unmapped page right below.

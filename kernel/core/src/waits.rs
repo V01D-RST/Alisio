@@ -1,6 +1,5 @@
 //! What threads wait for, and who makes them wait: events, messages, answers, and changes in
-//! memory (docs/adr/0007). A single lock protects it all, because a thread can wait for several
-//! things to be there at the same instant.
+//! memory (docs/adr/0007).
 //!
 //! This only decides. The kernel blocks the threads and wakes them up, and it always looks at
 //! [`Waits::finish`] before it believes that a wait is over.
@@ -8,164 +7,127 @@
 //! Whoever waits keeps what it waits for alive. Nothing that has to do something more when it is
 //! dropped is dropped here: messages, and what they carry, go back to the caller.
 //!
-//! Programs decide how many threads wait and for how many things, and everybody else waits while
-//! this works. So those that wait are in lines where any can leave at once, and nothing goes
-//! through a line looking for somebody: whoever is the first has what it wanted, or goes away.
+//! # Locks
+//!
+//! Threads that wait for different things must not slow each other down, so everything has its own
+//! lock (docs/adr/0009): each event, channel and reply, each group of words, and each thread. A thread
+//! enters the lines of what it waits for one by one. Whoever has something for it takes it out of
+//! that line, and ends its wait if nobody else did before: only one can, because of the lock of the
+//! thread. It leaves the rest of the lines by itself when it wakes up. Until then, whoever finds it
+//! there takes it out, and goes on with the next one.
+//!
+//! They are always taken in this order: channels, replies, events, groups of words, threads, and loans.
+//! Those of the same kind, by their address. The memory allocator and the threads of the kernel come
+//! after all of them.
+//!
+//! Programs decide how many threads wait and for how many things. So nothing goes through a line
+//! looking for somebody: whoever is the first has what it wanted, or goes away.
 
-mod shared;
+mod line;
+mod loans;
 #[cfg(test)]
-#[allow(unsafe_code)]
 mod tests;
+mod words;
 
-use alloc::collections::{BTreeMap, LinkedList};
+use alloc::collections::LinkedList;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::fmt;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use alisio_abi::program::{MAX_QUEUED, Rights};
+use alisio_abi::program::{MAX_CONDITIONS, MAX_QUEUED, Rights};
 
-use crate::scheduler::{Importance, ThreadId};
-use shared::{Key, Shared};
+use crate::locks::{Exclusive, Guard, Key, Locks, Shared};
+use crate::scheduler::Importance;
+use line::{Line, Links, Spot};
+use loans::{Credit, Debt, Loans};
+pub use words::{BUCKETS, Bucket, Table};
 
-/// What the kernel does for this, with everything locked.
-pub trait World {
+/// What the kernel does for this.
+pub trait World: Locks {
+    /// What a message can carry.
+    type Object: Send;
+    /// Which thread it is.
+    type Thread: Copy + Send + Sync;
+
+    /// The reply that an object is, if it is one.
+    fn as_reply(object: &Self::Object) -> Option<&Arc<Reply<Self>>>;
     /// What a word has now.
     fn read(&self, word: Word, place: u64, size: WordSize) -> u64;
-    /// It must look at [`Waits::finish`].
-    fn wake(&mut self, thread: ThreadId);
-    fn set_importance(&mut self, thread: ThreadId, importance: Importance);
+    /// It must look at [`Waits::finish`]. This can be with something locked.
+    fn wake(&mut self, thread: Self::Thread);
+    /// The same.
+    fn set_importance(&mut self, thread: Self::Thread, importance: Importance);
 }
 
-/// What a message can carry.
-pub trait Carried: Sized {
-    fn as_reply(&self) -> Option<&Arc<Reply<Self>>>;
-}
-
-pub struct Message<O> {
+pub struct Message<W: World> {
     pub bytes: Vec<u8>,
-    pub objects: Vec<(O, Rights)>,
+    pub objects: Vec<(W::Object, Rights)>,
     /// If the sender waits for an answer.
-    pub reply: Option<O>,
+    pub reply: Option<W::Object>,
 }
 
-impl<O> fmt::Debug for Message<O> {
+impl<W: World> fmt::Debug for Message<W> {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         let Self { bytes, objects, .. } = self;
         write!(f, "a message with {bytes:?} and {} objects", objects.len())
     }
 }
 
-impl<O: Carried> Message<O> {
-    fn replies(&self) -> impl Iterator<Item = &Arc<Reply<O>>> {
-        self.objects.iter().map(|(object, _)| object).chain(&self.reply).filter_map(O::as_reply)
+impl<W: World> Message<W> {
+    fn replies(&self) -> impl Iterator<Item = &Arc<Reply<W>>> {
+        self.objects.iter().map(|(object, _)| object).chain(&self.reply).filter_map(W::as_reply)
     }
 }
 
 /// One message, or none if somebody has taken it. As a list, it goes into a queue without using
 /// any memory.
-pub type Parcel<O> = LinkedList<Message<O>>;
+pub type Parcel<W> = LinkedList<Message<W>>;
 
 /// A thread, for all that has to do with waiting.
-pub struct Waiter<O> {
-    state: Shared<WaiterState<O>>,
+pub struct Waiter<W: World> {
+    /// The importance that it has without anybody's help.
+    own: Importance,
+    state: W::Lock<WaiterState<W>>,
     /// The next wait must end at once. The thread can take it without locking anything.
     is_interrupted: AtomicBool,
+    /// Only if it is in the background.
+    credit: Shared<Credit<W>>,
 }
 
-struct WaiterState<O> {
+struct WaiterState<W: World> {
     /// While it exists.
-    id: Option<ThreadId>,
-    own: Importance,
-    /// How many threads that are important are waiting for this one.
-    lenders: usize,
-    loan: Loan<O>,
-    wait: Option<Wait<O>>,
+    id: Option<W::Thread>,
+    /// Until [`Waits::finish`].
+    wait: Option<Arc<Wait<W>>>,
+    status: Status<W>,
 }
 
-/// To whom a thread lends its importance while it waits.
-enum Loan<O> {
-    Nobody,
-    Thread(Arc<Waiter<O>>),
-    /// The owner of the word.
-    Word(Word),
+/// How the current wait is.
+enum Status<W: World> {
+    Pending,
+    /// Somebody has an outcome for it, and is about to say it.
+    Chosen,
+    Over(Outcome<W>),
 }
 
-impl<O> Clone for Loan<O> {
-    fn clone(&self) -> Self {
-        match self {
-            Self::Nobody => Self::Nobody,
-            Self::Thread(waiter) => Self::Thread(waiter.clone()),
-            Self::Word(word) => Self::Word(*word),
+impl<W: World> WaiterState<W> {
+    /// Whether that wait is the current one, and nothing has ended it.
+    fn is_pending(&self, wait: &Arc<Wait<W>>) -> bool {
+        self.wait.as_ref().is_some_and(|current| Arc::ptr_eq(current, wait))
+            && matches!(self.status, Status::Pending)
+    }
+}
+
+impl<W: World> Waiter<W> {
+    pub fn new(importance: Importance) -> Self {
+        let state = WaiterState { id: None, wait: None, status: Status::Pending };
+        Self {
+            own: importance,
+            state: Exclusive::new(state),
+            is_interrupted: AtomicBool::new(false),
+            credit: Shared::new(Credit::new()),
         }
-    }
-}
-
-struct Wait<O> {
-    mode: Mode,
-    list: Vec<Entry<O>>,
-    /// Once it has one, it is in no line.
-    outcome: Option<Outcome<O>>,
-}
-
-/// An element in the list of a thread, with its place in the line of those that wait for it.
-pub struct Entry<O> {
-    element: Element<O>,
-    /// If the mode is [`Mode::All`], only one of the elements is: any that is missing.
-    is_in_line: bool,
-    previous: Option<Spot<O>>,
-    next: Option<Spot<O>>,
-}
-
-impl<O> From<Element<O>> for Entry<O> {
-    fn from(element: Element<O>) -> Self {
-        Self { element, is_in_line: false, previous: None, next: None }
-    }
-}
-
-/// A position in the list of a thread.
-struct Spot<O> {
-    waiter: Arc<Waiter<O>>,
-    index: usize,
-}
-
-impl<O> Clone for Spot<O> {
-    fn clone(&self) -> Self {
-        Self { waiter: self.waiter.clone(), index: self.index }
-    }
-}
-
-/// Those that wait for the same thing, in the order in which they came.
-struct Line<O> {
-    first: Option<Spot<O>>,
-    last: Option<Spot<O>>,
-}
-
-impl<O> Line<O> {
-    const fn new() -> Self {
-        Self { first: None, last: None }
-    }
-}
-
-/// A word that somebody waits for.
-struct Place<O> {
-    line: Line<O>,
-    /// Who makes them wait.
-    owner: Option<Arc<Waiter<O>>>,
-    /// How many of them are important and do not wait for anything else.
-    lenders: usize,
-}
-
-impl<O> WaiterState<O> {
-    fn importance(&self) -> Importance {
-        if self.lenders > 0 { Importance::Normal } else { self.own }
-    }
-}
-
-impl<O> Waiter<O> {
-    pub const fn new(importance: Importance) -> Self {
-        let state = WaiterState { id: None, own: importance, lenders: 0, loan: Loan::Nobody, wait: None };
-        Self { state: Shared::new(state), is_interrupted: AtomicBool::new(false) }
     }
 
     /// Whether somebody interrupted this thread, which is not waiting. The next wait will not know.
@@ -173,61 +135,166 @@ impl<O> Waiter<O> {
         // Most times there is nothing, and looking is cheaper.
         self.is_interrupted.load(Ordering::Relaxed) && self.is_interrupted.swap(false, Ordering::Acquire)
     }
-}
 
-/// Something that can be active. It is what events are, and how others know that something ended.
-pub struct Notice<O>(Shared<NoticeState<O>>);
-
-struct NoticeState<O> {
-    is_active: bool,
-    /// By itself, for the first one that receives it.
-    clears: bool,
-    line: Line<O>,
-}
-
-impl<O> Notice<O> {
-    pub const fn new(clears: bool) -> Self {
-        Self(Shared::new(NoticeState { is_active: false, clears, line: Line::new() }))
+    /// From here on, this can end that wait. It does not start if somebody had interrupted it.
+    fn start(&self, wait: &Arc<Wait<W>>) -> bool {
+        let mut state = self.state.lock();
+        assert!(state.wait.is_none(), "it was waiting");
+        let can = !self.take_interruption();
+        if can {
+            state.wait = Some(wait.clone());
+        }
+        can
     }
 }
 
-struct Channel<O>([Shared<Side<O>>; 2]);
-
-struct Side<O> {
-    is_open: bool,
-    /// What it can receive.
-    inbox: LinkedList<Message<O>>,
-    /// Who waits, on this side, for a message, for room, or for the other one to be closed.
-    messages: Line<O>,
-    room: Line<O>,
-    closed: Line<O>,
+/// Everything that a thread waits for at once.
+struct Wait<W: World> {
+    waiter: Arc<Waiter<W>>,
+    mode: Mode,
+    entries: Vec<Entry<W>>,
+    /// To lock everything at once, if the mode is [`Mode::All`]: an entry for each lock, in order.
+    locks: Vec<u8>,
 }
 
-impl<O> Side<O> {
+/// An element in the list of a thread, with its place in the line of those that wait for it.
+pub struct Entry<W: World> {
+    element: Element<W>,
+    /// If the mode is [`Mode::All`], only one of the elements is in its line: any that is missing.
+    /// Others only add them with the lock of the thread, and if it is still waiting.
+    links: Shared<Links<W>>,
+    /// If it waits for a word, where that is. It can change, with the locks of the old and the new
+    /// place.
+    bucket: AtomicUsize,
+    /// Which of [`Wait::locks`] is that of this element.
+    lock: u8,
+}
+
+impl<W: World> From<Element<W>> for Entry<W> {
+    fn from(element: Element<W>) -> Self {
+        Self { element, links: Shared::new(Links::new()), bucket: AtomicUsize::new(0), lock: 0 }
+    }
+}
+
+impl<W: World> Wait<W> {
+    fn new(waiter: Arc<Waiter<W>>, mode: Mode, mut entries: Vec<Entry<W>>) -> Self {
+        let mut locks = Vec::new();
+        if mode == Mode::All {
+            assert!(entries.len() <= MAX_CONDITIONS, "there are too many");
+            let mut order: Vec<_> = (0..entries.len() as u8).collect();
+            order.sort_unstable_by_key(|index| entries[usize::from(*index)].element.lock_order());
+            for index in order {
+                let place = entries[usize::from(index)].element.lock_order();
+                if locks.last().is_none_or(|last| entries[usize::from(*last)].element.lock_order() != place) {
+                    locks.push(index);
+                }
+                entries[usize::from(index)].lock = locks.len() as u8 - 1;
+            }
+        }
+        Self { waiter, mode, entries, locks }
+    }
+
+    /// Whether there is somebody in particular who makes it wait.
+    fn is_for_one(&self) -> bool {
+        self.entries.len() == 1
+    }
+
+    /// Ends it, unless something else did. Returns which thread has to be woken up.
+    fn end(self: &Arc<Self>, outcome: Outcome<W>) -> Option<W::Thread> {
+        let mut state = self.waiter.state.lock();
+        if !state.is_pending(self) {
+            return None;
+        }
+        state.status = Status::Over(outcome);
+        state.id
+    }
+
+    /// The same, when the outcome still needs something from here. [`Self::conclude`] must follow.
+    fn choose(self: &Arc<Self>) -> bool {
+        let mut state = self.waiter.state.lock();
+        let can = state.is_pending(self);
+        if can {
+            state.status = Status::Chosen;
+        }
+        can
+    }
+
+    fn conclude(&self, outcome: Outcome<W>) -> Option<W::Thread> {
+        let mut state = self.waiter.state.lock();
+        state.status = Status::Over(outcome);
+        state.id
+    }
+}
+
+/// Something that can be active. It is what events are, and how others know that something ended.
+pub struct Notice<W: World>(W::Lock<NoticeState<W>>);
+
+struct NoticeState<W: World> {
+    key: Key,
+    is_active: bool,
+    /// By itself, for the first one that receives it.
+    clears: bool,
+    line: Line<W>,
+}
+
+impl<W: World> Notice<W> {
+    pub fn new(clears: bool) -> Self {
+        Self(Exclusive::new(NoticeState { key: Key::new(), is_active: false, clears, line: Line::new() }))
+    }
+}
+
+struct Channel<W: World>(W::Lock<ChannelState<W>>);
+
+struct ChannelState<W: World> {
+    key: Key,
+    sides: [Side<W>; 2],
+}
+
+struct Side<W: World> {
+    is_open: bool,
+    /// What it can receive.
+    inbox: LinkedList<Message<W>>,
+    /// Who waits, on this side, for a message, for room, or for the other one to be closed.
+    messages: Line<W>,
+    room: Line<W>,
+    closed: Line<W>,
+}
+
+impl<W: World> Side<W> {
     const fn new() -> Self {
         let inbox = LinkedList::new();
         Self { is_open: true, inbox, messages: Line::new(), room: Line::new(), closed: Line::new() }
+    }
+
+    /// Whether it can receive another message.
+    fn check_room(&self) -> Result<(), SendError> {
+        match self.is_open {
+            false => Err(SendError::Closed),
+            true if self.inbox.len() >= MAX_QUEUED => Err(SendError::Full),
+            true => Ok(()),
+        }
     }
 }
 
 /// One of the two sides of a channel. The side is open until [`Waits::close`], and not while
 /// there is one of these.
-pub struct End<O> {
-    channel: Arc<Channel<O>>,
-    side: bool,
+pub struct End<W: World> {
+    channel: Arc<Channel<W>>,
+    side: usize,
 }
 
-impl<O> Clone for End<O> {
+impl<W: World> Clone for End<W> {
     fn clone(&self) -> Self {
         Self { channel: self.channel.clone(), side: self.side }
     }
 }
 
-impl<O> End<O> {
+impl<W: World> End<W> {
     /// The two sides of a new channel.
     pub fn pair() -> [Self; 2] {
-        let channel = Arc::new(Channel([Shared::new(Side::new()), Shared::new(Side::new())]));
-        [false, true].map(|side| Self { channel: channel.clone(), side })
+        let sides = [Side::new(), Side::new()];
+        let channel = Arc::new(Channel(Exclusive::new(ChannelState { key: Key::new(), sides })));
+        [0, 1].map(|side| Self { channel: channel.clone(), side })
     }
 
     pub fn is_same_channel(&self, other: &Self) -> bool {
@@ -235,35 +302,31 @@ impl<O> End<O> {
     }
 
     fn other(&self) -> Self {
-        Self { channel: self.channel.clone(), side: !self.side }
-    }
-
-    fn this(&self) -> &Shared<Side<O>> {
-        &self.channel.0[usize::from(self.side)]
-    }
-
-    fn opposite(&self) -> &Shared<Side<O>> {
-        &self.channel.0[usize::from(!self.side)]
+        Self { channel: self.channel.clone(), side: 1 - self.side }
     }
 }
 
 /// The answer that somebody waits for. It only comes once.
-pub struct Reply<O>(Shared<ReplyState<O>>);
+pub struct Reply<W: World>(W::Lock<ReplyState<W>>);
 
-struct ReplyState<O> {
-    /// Until it stops waiting. It lends its importance to who is working on this.
-    caller: Option<Arc<Waiter<O>>>,
+struct ReplyState<W: World> {
+    key: Key,
+    /// What the caller is waiting with, until it stops. It lends its importance to who is working on
+    /// this.
+    caller: Option<Arc<Wait<W>>>,
+    debt: Debt<W>,
     /// Who waits for the caller to give up.
-    given_up: Line<O>,
+    given_up: Line<W>,
 }
 
-impl<O> Reply<O> {
-    pub const fn new() -> Self {
-        Self(Shared::new(ReplyState { caller: None, given_up: Line::new() }))
+impl<W: World> Reply<W> {
+    pub fn new() -> Self {
+        let state = ReplyState { key: Key::new(), caller: None, debt: Debt::new(), given_up: Line::new() };
+        Self(Exclusive::new(state))
     }
 }
 
-impl<O> Default for Reply<O> {
+impl<W: World> Default for Reply<W> {
     fn default() -> Self {
         Self::new()
     }
@@ -286,40 +349,113 @@ pub enum WordSize {
 }
 
 /// Something to wait for.
-pub enum Element<O> {
+pub enum Element<W: World> {
     /// It is active.
-    Notice(Arc<Notice<O>>),
+    Notice(Arc<Notice<W>>),
     /// There is a message on this side, or there will never be one.
-    Message(End<O>),
-    /// The same, but it takes the message.
-    Take(End<O>),
+    Message(End<W>),
+    /// The same, but it takes the message. It has to be the only one.
+    Take(End<W>),
     /// The other side has room for a message, or is closed.
-    Room(End<O>),
+    Room(End<W>),
     /// The other side is closed.
-    Closed(End<O>),
+    Closed(End<W>),
     /// Whoever called does not wait for this any more.
-    GivenUp(Arc<Reply<O>>),
+    GivenUp(Arc<Reply<W>>),
     /// The answer to a call. Only [`Waits::call`] can wait for it.
-    Answer(Arc<Reply<O>>),
+    Answer(Arc<Reply<W>>),
     /// The word had something else than `value`, or [`Waits::wake`]. If this is the only element,
-    /// `owner` is who makes everybody wait there.
-    Same { word: Word, place: u64, size: WordSize, value: u64, owner: Option<Arc<Waiter<O>>> },
+    /// `owner` is who makes everybody wait there. It cannot be with [`Mode::All`].
+    Same { word: Word, place: u64, size: WordSize, value: u64, owner: Option<Arc<Waiter<W>>> },
 }
 
-impl<O> Clone for Element<O> {
-    fn clone(&self) -> Self {
+impl<W: World> Element<W> {
+    /// Several locks are taken in this order.
+    fn lock_order(&self) -> (u8, usize) {
         match self {
-            Self::Notice(notice) => Self::Notice(notice.clone()),
-            Self::Message(end) => Self::Message(end.clone()),
-            Self::Take(end) => Self::Take(end.clone()),
-            Self::Room(end) => Self::Room(end.clone()),
-            Self::Closed(end) => Self::Closed(end.clone()),
-            Self::GivenUp(reply) => Self::GivenUp(reply.clone()),
-            Self::Answer(reply) => Self::Answer(reply.clone()),
-            Self::Same { word, place, size, value, owner } => {
-                let (word, place, size, value) = (*word, *place, *size, *value);
-                Self::Same { word, place, size, value, owner: owner.clone() }
+            Self::Message(end) | Self::Room(end) | Self::Closed(end) => (0, Arc::as_ptr(&end.channel).addr()),
+            Self::GivenUp(reply) => (1, Arc::as_ptr(reply).addr()),
+            Self::Notice(notice) => (2, Arc::as_ptr(notice).addr()),
+            Self::Take(_) | Self::Answer(_) | Self::Same { .. } => panic!("it cannot wait for this and more"),
+        }
+    }
+}
+
+/// What an element waits for, locked.
+enum Held<'a, W: World + 'a> {
+    Notice(Guard<'a, W, NoticeState<W>>),
+    Channel(Guard<'a, W, ChannelState<W>>),
+    Reply(Guard<'a, W, ReplyState<W>>),
+}
+
+impl<'a, W: World> Held<'a, W> {
+    fn new(element: &'a Element<W>) -> Self {
+        match element {
+            Element::Notice(notice) => Self::Notice(notice.0.lock()),
+            Element::Message(end) | Element::Take(end) | Element::Room(end) | Element::Closed(end) => {
+                Self::Channel(end.channel.0.lock())
             }
+            Element::GivenUp(reply) | Element::Answer(reply) => Self::Reply(reply.0.lock()),
+            Element::Same { .. } => panic!("words have their own way"),
+        }
+    }
+
+    /// Whether there is any reason not to wait for that, which must be this.
+    fn is_ready(&self, element: &Element<W>) -> bool {
+        match (element, self) {
+            (Element::Notice(_), Self::Notice(notice)) => notice.is_active,
+            (Element::Message(end) | Element::Take(end), Self::Channel(channel)) => {
+                !channel.sides[end.side].inbox.is_empty() || !channel.sides[1 - end.side].is_open
+            }
+            (Element::Room(end), Self::Channel(channel)) => {
+                channel.sides[1 - end.side].check_room() != Err(SendError::Full)
+            }
+            (Element::Closed(end), Self::Channel(channel)) => !channel.sides[1 - end.side].is_open,
+            (Element::GivenUp(_), Self::Reply(reply)) => reply.caller.is_none(),
+            _ => panic!("it is something else"),
+        }
+    }
+
+    /// Where threads are while they wait for that.
+    fn line(&mut self, element: &Element<W>) -> (&mut Key, &mut Line<W>) {
+        match (element, self) {
+            (Element::Notice(_), Self::Notice(notice)) => {
+                let notice = &mut **notice;
+                (&mut notice.key, &mut notice.line)
+            }
+            (Element::GivenUp(_), Self::Reply(reply)) => {
+                let reply = &mut **reply;
+                (&mut reply.key, &mut reply.given_up)
+            }
+            (element, Self::Channel(channel)) => {
+                let channel = &mut **channel;
+                let line = match element {
+                    Element::Message(end) | Element::Take(end) => &mut channel.sides[end.side].messages,
+                    Element::Room(end) => &mut channel.sides[end.side].room,
+                    Element::Closed(end) => &mut channel.sides[end.side].closed,
+                    _ => panic!("it is something else"),
+                };
+                (&mut channel.key, line)
+            }
+            _ => panic!("it is something else"),
+        }
+    }
+
+    fn add(&mut self, spot: Spot<W>) {
+        let wait = spot.wait.clone();
+        let (key, line) = self.line(&wait.entries[spot.index].element);
+        line.add(key, spot);
+    }
+
+    fn remove(&mut self, spot: &Spot<W>) {
+        let (key, line) = self.line(&spot.entry().element);
+        line.remove(key, spot);
+    }
+
+    /// Somebody has seen that it is ready.
+    fn consume(&mut self) {
+        if let Self::Notice(notice) = self {
+            notice.is_active &= !notice.clears;
         }
     }
 }
@@ -333,18 +469,18 @@ pub enum Mode {
 }
 
 /// How a wait ended.
-pub enum Outcome<O> {
+pub enum Outcome<W: World> {
     /// With the position in the list of what was ready.
     Ready(usize),
     /// What it waited for was this.
-    Message(Message<O>),
+    Message(Message<W>),
     /// There will not be a message, or an answer.
     Closed,
     Interrupted,
     TimedOut,
 }
 
-impl<O> fmt::Debug for Outcome<O> {
+impl<W: World> fmt::Debug for Outcome<W> {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         match self {
             Self::Ready(index) => write!(f, "{index} is ready"),
@@ -367,14 +503,14 @@ pub enum SendError {
 pub struct Changed;
 
 /// Who makes wait those that wait for a word, from now on.
-pub enum Owner<O> {
-    Thread(Option<Arc<Waiter<O>>>),
+pub enum Owner<W: World> {
+    Thread(Option<Arc<Waiter<W>>>),
     /// The first one that this wakes up.
     FirstWoken,
 }
 
-impl<O> Owner<O> {
-    fn known(self, first_woken: Option<Arc<Waiter<O>>>) -> Option<Arc<Waiter<O>>> {
+impl<W: World> Owner<W> {
+    fn known(self, first_woken: Option<Arc<Waiter<W>>>) -> Option<Arc<Waiter<W>>> {
         match self {
             Self::Thread(owner) => owner,
             Self::FirstWoken => first_woken,
@@ -382,473 +518,323 @@ impl<O> Owner<O> {
     }
 }
 
-pub struct Waits<O, W> {
+/// Something that starts or ends waits. Each CPU makes its own.
+pub struct Waits<'a, W: World> {
+    table: &'a Table<W>,
     pub world: W,
-    key: Key,
-    /// Only those that somebody waits for.
-    words: BTreeMap<Word, Place<O>>,
 }
 
-impl<O: Carried, W: World> Waits<O, W> {
-    /// # Safety
-    /// Whatever is used with this can never be used with another one.
-    #[allow(unsafe_code)]
-    pub const unsafe fn new(world: W) -> Self {
-        // SAFETY: promised by the caller.
-        let key = unsafe { Key::new() };
-        Self { world, key, words: BTreeMap::new() }
+impl<'a, W: World> Waits<'a, W> {
+    /// Those that wait for the same word, and those that lend something to each other, must always
+    /// use the same table.
+    pub fn new(table: &'a Table<W>, world: W) -> Self {
+        Self { table, world }
+    }
+
+    fn loans(&mut self) -> Loans<'_, W> {
+        Loans { lock: &self.table.loans, world: &mut self.world }
     }
 
     /// The thread exists, with its own importance.
-    pub fn start(&mut self, waiter: &Waiter<O>, id: ThreadId) {
-        let state = waiter.state.get_mut(&mut self.key);
-        state.id = Some(id);
-        if state.importance() != state.own {
-            self.world.set_importance(id, state.importance());
+    pub fn start(&mut self, waiter: &Waiter<W>, id: W::Thread) {
+        waiter.state.lock().id = Some(id);
+        if waiter.own == Importance::Background {
+            self.loans().start(waiter, id);
         }
     }
 
     /// The thread is about to end.
-    pub fn end(&mut self, waiter: &Waiter<O>) {
-        waiter.state.get_mut(&mut self.key).id = None;
+    pub fn end(&mut self, waiter: &Waiter<W>) {
+        waiter.state.lock().id = None;
+        if waiter.own == Importance::Background {
+            self.loans().end(waiter);
+        }
     }
 
     /// Starts to wait, unless there is an outcome at once. If `can_wait` is false, there always is.
-    /// It must not be waiting for anything else. This uses memory for the words of the list.
+    /// It must not be waiting for anything else. This uses memory for the list.
     pub fn begin(
         &mut self,
-        waiter: &Arc<Waiter<O>>,
+        waiter: &Arc<Waiter<W>>,
         mode: Mode,
-        list: Vec<Entry<O>>,
+        list: Vec<Entry<W>>,
         can_wait: bool,
-    ) -> Option<Outcome<O>> {
-        assert!(waiter.state.get(&self.key).wait.is_none(), "it was waiting");
-        if waiter.take_interruption() {
+    ) -> Option<Outcome<W>> {
+        let wait = Arc::new(Wait::new(waiter.clone(), mode, list));
+        if !waiter.start(&wait) {
             return Some(Outcome::Interrupted);
         }
-        let is_different = |entry: &Entry<O>| match &entry.element {
-            Element::Same { word, place, size, value, .. } => self.world.read(*word, *place, *size) != *value,
-            element => self.is_ready(element),
-        };
-        let ready = match mode {
-            Mode::Any => list.iter().position(is_different),
-            Mode::All => list.iter().all(is_different).then_some(0),
-        };
-        if let Some(index) = ready {
-            let outcome = match mode {
-                Mode::Any => self.take(waiter, &list[index].element),
-                Mode::All => list.iter().find_map(|entry| self.take(waiter, &entry.element)),
-            };
-            if let Element::Take(end) = &list[index].element {
-                self.settle(&Element::Room(end.other()));
+        let is_over = match mode {
+            Mode::Any => {
+                // If there are several, it must be in all the lines at some instant. Otherwise one
+                // could be ready before this looks at it, and another one only after.
+                let enters = can_wait || wait.entries.len() > 1;
+                (0..wait.entries.len()).any(|index| self.try_one(&wait, index, enters))
             }
-            return Some(outcome.unwrap_or(Outcome::Ready(index)));
-        }
-        if !can_wait {
-            return Some(Outcome::TimedOut);
-        }
-        self.enter_lines(waiter, mode, list);
-        None
+            Mode::All => self.try_all(&wait, can_wait).is_some(),
+        };
+        if is_over || !can_wait { self.finish(waiter, Some(Outcome::TimedOut)) } else { None }
     }
 
-    /// How a wait ended, if it did. If it did not, it can end now.
-    pub fn finish(&mut self, waiter: &Arc<Waiter<O>>, otherwise: Option<Outcome<O>>) -> Option<Outcome<O>> {
-        if waiter.state.get(&self.key).wait.as_ref()?.outcome.is_none() {
-            let outcome = otherwise?;
-            self.leave_lines(waiter);
-            self.wait_of(waiter).outcome = Some(outcome);
+    /// Looks at one of the elements, for the thread itself: takes it if it is ready, or else enters
+    /// its line. Returns whether the wait is over.
+    fn try_one(&mut self, wait: &Arc<Wait<W>>, index: usize, enters: bool) -> bool {
+        let element = &wait.entries[index].element;
+        if let Element::Same { .. } = element {
+            return self.try_word(wait, index, enters);
         }
-        waiter.state.get_mut(&mut self.key).wait.take()?.outcome
+        let mut held = Held::new(element);
+        if !held.is_ready(element) {
+            if enters {
+                held.add(Spot { wait: wait.clone(), index });
+            }
+            return false;
+        }
+        self.give(&mut held, wait, index);
+        if let Element::Take(end) = element {
+            self.settle(&Element::Room(end.other()), held);
+        }
+        true
+    }
+
+    /// Takes everything if it is all ready. Otherwise, it enters the line of something that is not.
+    /// Returns who has to be woken up, if the wait is over because of this.
+    fn try_all(&mut self, wait: &Arc<Wait<W>>, enters: bool) -> Option<W::Thread> {
+        let mut held: [_; MAX_CONDITIONS] = [const { None }; MAX_CONDITIONS];
+        for (place, index) in held.iter_mut().zip(&wait.locks) {
+            *place = Some(Held::new(&wait.entries[usize::from(*index)].element));
+        }
+        fn of<'b, 'a, W: World>(
+            held: &'b mut [Option<Held<'a, W>>],
+            entry: &Entry<W>,
+        ) -> &'b mut Held<'a, W> {
+            held[usize::from(entry.lock)].as_mut().expect("all are locked")
+        }
+        let is_missing = |entry: &Entry<W>| !of(&mut held, entry).is_ready(&entry.element);
+        if let Some(index) = wait.entries.iter().position(is_missing) {
+            let state = wait.waiter.state.lock();
+            // If it is over, the thread may have already left.
+            if enters && state.is_pending(wait) {
+                of(&mut held, &wait.entries[index]).add(Spot { wait: wait.clone(), index });
+            }
+            return None;
+        }
+        let id = wait.end(Outcome::Ready(0))?;
+        wait.entries.iter().for_each(|entry| of(&mut held, entry).consume());
+        Some(id)
+    }
+
+    /// Ends a wait with one of its elements, which is ready, unless it was over. Then nothing changes.
+    /// Returns who has to be woken up.
+    fn give(&mut self, held: &mut Held<W>, wait: &Arc<Wait<W>>, index: usize) -> Option<W::Thread> {
+        let (Element::Take(end), Held::Channel(channel)) = (&wait.entries[index].element, &mut *held) else {
+            let id = wait.end(Outcome::Ready(index))?;
+            held.consume();
+            return Some(id);
+        };
+        if !wait.choose() {
+            return None;
+        }
+        let Some(message) = channel.sides[end.side].inbox.pop_front() else {
+            return wait.conclude(Outcome::Closed);
+        };
+        // Before it can do anything with them.
+        message.replies().for_each(|reply| self.set_holder(reply, Some(&wait.waiter)));
+        wait.conclude(Outcome::Message(message))
+    }
+
+    /// Something may be ready, and is locked: ends the waits that were only missing that. If somebody
+    /// gets a message here, there were none before, so that does not make room for more.
+    fn settle<'b>(&mut self, element: &'b Element<W>, mut held: Held<'b, W>) {
+        while held.is_ready(element)
+            && let Some(spot) = held.line(element).1.first().cloned()
+        {
+            held.remove(&spot);
+            let woken = match spot.wait.mode {
+                Mode::Any => self.give(&mut held, &spot.wait, spot.index),
+                Mode::All => {
+                    // It needs all the locks, in their order. Meanwhile it is in no line, but this
+                    // will not forget it.
+                    drop(held);
+                    let woken = self.try_all(&spot.wait, true);
+                    held = Held::new(element);
+                    woken
+                }
+            };
+            woken.into_iter().for_each(|id| self.world.wake(id));
+        }
+    }
+
+    /// How a wait ended, if it did. If it did not, it can end now. If it does not even then, somebody
+    /// is ending it, and will wake up the thread at once.
+    pub fn finish(&mut self, waiter: &Arc<Waiter<W>>, otherwise: Option<Outcome<W>>) -> Option<Outcome<W>> {
+        let mut state = waiter.state.lock();
+        let outcome = match core::mem::replace(&mut state.status, Status::Pending) {
+            Status::Over(outcome) => Some(outcome),
+            Status::Pending => otherwise.filter(|_| state.wait.is_some()),
+            Status::Chosen => {
+                state.status = Status::Chosen;
+                None
+            }
+        };
+        let wait = outcome.as_ref().and_then(|_| state.wait.take());
+        drop(state);
+        wait.iter().for_each(|wait| self.leave(wait));
+        outcome
+    }
+
+    /// Takes a wait that is over out of the lines where it still is.
+    fn leave(&mut self, wait: &Arc<Wait<W>>) {
+        for (index, entry) in wait.entries.iter().enumerate() {
+            let spot = || Spot { wait: wait.clone(), index };
+            match &entry.element {
+                Element::Answer(reply) => _ = self.hang_up(reply),
+                Element::Same { .. } => self.leave_word(&spot()),
+                element => {
+                    W::pause();
+                    // Most times, whoever ended the wait took it out. Nobody can add it again.
+                    if entry.links.is_free() {
+                        continue;
+                    }
+                    let mut held = Held::new(element);
+                    if !entry.links.is_free() {
+                        held.remove(&spot());
+                    }
+                }
+            }
+        }
     }
 
     /// Ends the wait of a thread or, if it is not waiting, the next one.
-    pub fn interrupt(&mut self, waiter: &Arc<Waiter<O>>) {
-        if matches!(&waiter.state.get(&self.key).wait, Some(Wait { outcome: None, .. })) {
-            self.complete(waiter, Outcome::Interrupted);
+    pub fn interrupt(&mut self, waiter: &Waiter<W>) {
+        let mut state = waiter.state.lock();
+        if state.wait.is_some() && matches!(state.status, Status::Pending) {
+            state.status = Status::Over(Outcome::Interrupted);
+            let id = state.id;
+            drop(state);
+            id.into_iter().for_each(|id| self.world.wake(id));
         } else {
             waiter.is_interrupted.store(true, Ordering::Release);
         }
     }
 
-    pub fn signal(&mut self, notice: &Arc<Notice<O>>) {
-        notice.0.get_mut(&mut self.key).is_active = true;
-        self.settle(&Element::Notice(notice.clone()));
+    pub fn signal(&mut self, notice: &Arc<Notice<W>>) {
+        let element = Element::Notice(notice.clone());
+        let mut state = notice.0.lock();
+        state.is_active = true;
+        self.settle(&element, Held::Notice(state));
     }
 
-    pub fn clear(&mut self, notice: &Notice<O>) {
-        notice.0.get_mut(&mut self.key).is_active = false;
+    pub fn clear(&mut self, notice: &Notice<W>) {
+        notice.0.lock().is_active = false;
     }
 
     /// Sends a message to the other side. If it cannot, it is still in the parcel.
-    pub fn send(&mut self, end: &End<O>, parcel: &mut Parcel<O>) -> Result<(), SendError> {
-        self.check_room(end)?;
+    pub fn send(&mut self, end: &End<W>, parcel: &mut Parcel<W>) -> Result<(), SendError> {
+        let element = Element::Message(end.other());
+        let mut channel = end.channel.0.lock();
+        let other = &mut channel.sides[1 - end.side];
+        other.check_room()?;
         // Nobody works on them until somebody receives this.
         parcel.iter().flat_map(Message::replies).for_each(|reply| self.set_holder(reply, None));
-        end.opposite().get_mut(&mut self.key).inbox.append(parcel);
-        self.settle(&Element::Message(end.other()));
+        other.inbox.append(parcel);
+        self.settle(&element, Held::Channel(channel));
         Ok(())
     }
 
-    fn check_room(&self, end: &End<O>) -> Result<(), SendError> {
-        let other = end.opposite().get(&self.key);
-        match other.is_open {
-            false => Err(SendError::Closed),
-            true if other.inbox.len() >= MAX_QUEUED => Err(SendError::Full),
-            true => Ok(()),
-        }
-    }
-
     /// As if whoever received a message never had. It is the next one again.
-    pub fn put_back(&mut self, end: &End<O>, mut parcel: Parcel<O>) {
+    pub fn put_back(&mut self, end: &End<W>, mut parcel: Parcel<W>) {
         parcel.iter().flat_map(Message::replies).for_each(|reply| self.set_holder(reply, None));
-        let side = end.this().get_mut(&mut self.key);
-        parcel.append(&mut side.inbox);
-        side.inbox = parcel;
-        self.settle(&Element::Message(end.clone()));
+        let element = Element::Message(end.clone());
+        let mut channel = end.channel.0.lock();
+        let inbox = &mut channel.sides[end.side].inbox;
+        parcel.append(inbox);
+        *inbox = parcel;
+        self.settle(&element, Held::Channel(channel));
     }
 
     /// Sends a message and waits for `reply`, which the message must have. If there is an outcome
     /// at once, nothing was sent.
     pub fn call(
         &mut self,
-        waiter: &Arc<Waiter<O>>,
-        end: &End<O>,
-        reply: &Arc<Reply<O>>,
-        parcel: &mut Parcel<O>,
+        waiter: &Arc<Waiter<W>>,
+        end: &End<W>,
+        reply: &Arc<Reply<W>>,
+        parcel: &mut Parcel<W>,
         can_wait: bool,
-    ) -> Result<Option<Outcome<O>>, SendError> {
-        assert!(waiter.state.get(&self.key).wait.is_none(), "it was waiting");
+    ) -> Result<Option<Outcome<W>>, SendError> {
         if waiter.take_interruption() {
             return Ok(Some(Outcome::Interrupted));
         }
-        self.check_room(end)?;
+        let entries = alloc::vec![Element::Answer(reply.clone()).into()];
+        let wait = Arc::new(Wait::new(waiter.clone(), Mode::Any, entries));
+        let element = Element::Message(end.other());
+        // Until the message is there, nobody can take away its room.
+        let mut channel = end.channel.0.lock();
+        let other = &mut channel.sides[1 - end.side];
+        other.check_room()?;
         if !can_wait {
             return Ok(Some(Outcome::TimedOut));
         }
-        reply.0.get_mut(&mut self.key).caller = Some(waiter.clone());
-        self.enter_lines(waiter, Mode::Any, alloc::vec![Element::Answer(reply.clone()).into()]);
-        self.send(end, parcel)?;
+        if !waiter.start(&wait) {
+            return Ok(Some(Outcome::Interrupted));
+        }
+        let mut state = reply.0.lock();
+        state.caller = Some(wait);
+        state.debt.lend(waiter, &mut self.loans());
+        drop(state);
+        parcel.iter().flat_map(Message::replies).for_each(|reply| self.set_holder(reply, None));
+        other.inbox.append(parcel);
+        self.settle(&element, Held::Channel(channel));
         Ok(None)
     }
 
     /// Answers a call. If nobody waits for it any more, the message is still in the parcel.
-    pub fn answer(&mut self, reply: &Arc<Reply<O>>, parcel: &mut Parcel<O>) -> Result<(), SendError> {
-        let caller = reply.0.get(&self.key).caller.clone().ok_or(SendError::Closed)?;
+    pub fn answer(&mut self, reply: &Arc<Reply<W>>, parcel: &mut Parcel<W>) -> Result<(), SendError> {
+        let wait = self.hang_up(reply).filter(Wait::choose).ok_or(SendError::Closed)?;
         let message = parcel.pop_front().expect("there is a message");
-        message.replies().for_each(|reply| self.set_holder(reply, Some(&caller)));
-        self.complete(&caller, Outcome::Message(message));
+        // With nothing locked: the message could even carry this same reply.
+        message.replies().for_each(|reply| self.set_holder(reply, Some(&wait.waiter)));
+        let woken = wait.conclude(Outcome::Message(message));
+        woken.into_iter().for_each(|id| self.world.wake(id));
         Ok(())
     }
 
     /// There will not be an answer, if there was not.
-    pub fn close_reply(&mut self, reply: &Arc<Reply<O>>) {
-        if let Some(caller) = reply.0.get(&self.key).caller.clone() {
-            self.complete(&caller, Outcome::Closed);
-        }
+    pub fn close_reply(&mut self, reply: &Arc<Reply<W>>) {
+        let woken = self.hang_up(reply).and_then(|wait| wait.end(Outcome::Closed));
+        woken.into_iter().for_each(|id| self.world.wake(id));
+    }
+
+    /// The caller does not wait for this any more. Returns what it was waiting with, only once.
+    fn hang_up(&mut self, reply: &Arc<Reply<W>>) -> Option<Arc<Wait<W>>> {
+        let element = Element::GivenUp(reply.clone());
+        let mut state = reply.0.lock();
+        let wait = state.caller.take()?;
+        state.debt.end_loan(&wait.waiter, &mut self.loans());
+        self.settle(&element, Held::Reply(state));
+        Some(wait)
     }
 
     /// Changes who is working on an answer.
-    pub fn set_holder(&mut self, reply: &Reply<O>, holder: Option<&Arc<Waiter<O>>>) {
-        if let Some(caller) = reply.0.get(&self.key).caller.clone() {
-            self.lend(&caller, holder.map_or(Loan::Nobody, |holder| Loan::Thread(holder.clone())));
+    pub fn set_holder(&mut self, reply: &Reply<W>, holder: Option<&Arc<Waiter<W>>>) {
+        let mut state = reply.0.lock();
+        if state.caller.is_some() {
+            state.debt.set_owner(holder, &mut self.loans());
         }
     }
 
     /// Closes a side for ever. Returns the messages that nobody will receive.
-    pub fn close(&mut self, end: &End<O>) -> LinkedList<Message<O>> {
-        let side = end.this().get_mut(&mut self.key);
+    pub fn close(&mut self, end: &End<W>) -> LinkedList<Message<W>> {
+        let mut channel = end.channel.0.lock();
+        let side = &mut channel.sides[end.side];
         side.is_open = false;
         let lost = core::mem::take(&mut side.inbox);
+        drop(channel);
         for element in [Element::Message, Element::Room, Element::Closed] {
-            self.settle(&element(end.other()));
+            let element = element(end.other());
+            self.settle(&element, Held::new(&element));
         }
         lost
-    }
-
-    /// Wakes up those that wait for a word, up to `limit` and in order. Returns how many.
-    pub fn wake(&mut self, word: Word, limit: usize, owner: Owner<O>) -> usize {
-        let (count, first) = self.wake_first(word, limit);
-        self.set_owner(word, owner.known(first));
-        count
-    }
-
-    fn wake_first(&mut self, word: Word, limit: usize) -> (usize, Option<Arc<Waiter<O>>>) {
-        let (mut count, mut first) = (0, None);
-        while count < limit
-            && let Some(Spot { waiter, index }) = self.first_for(word)
-        {
-            self.complete(&waiter, Outcome::Ready(index));
-            first.get_or_insert(waiter);
-            count += 1;
-        }
-        (count, first)
-    }
-
-    fn first_for(&self, word: Word) -> Option<Spot<O>> {
-        self.words.get(&word)?.line.first.clone()
-    }
-
-    /// If `from`, which must be a word, still has its value, wakes up the first ones that wait for
-    /// it, and makes the next ones wait for `to` instead. Returns how many of each. This uses
-    /// memory for a word.
-    pub fn requeue(
-        &mut self,
-        from: &Element<O>,
-        to: Word,
-        wake: usize,
-        limit: usize,
-        owner: Owner<O>,
-    ) -> Result<(usize, usize), Changed> {
-        let Element::Same { word: from, place, size, value, .. } = *from else { panic!("it is not a word") };
-        if self.world.read(from, place, size) != value {
-            return Err(Changed);
-        }
-        let (woken, first) = self.wake_first(from, wake);
-        let mut moved = 0;
-        // Otherwise the first one would always be there.
-        let limit = if from == to { 0 } else { limit };
-        while moved < limit
-            && let Some(Spot { waiter, index }) = self.first_for(from)
-        {
-            let is_lending = matches!(waiter.state.get(&self.key).loan, Loan::Word(_));
-            self.lend(&waiter, Loan::Nobody);
-            self.leave(&waiter, index);
-            let Element::Same { word, .. } = &mut self.entry(&waiter, index).element else {
-                panic!("it waits for something else")
-            };
-            *word = to;
-            self.enter(&waiter, index);
-            if is_lending {
-                self.lend(&waiter, Loan::Word(to));
-            }
-            moved += 1;
-        }
-        self.set_owner(to, owner.known(first));
-        Ok((woken, moved))
-    }
-
-    /// Everybody who only waits for that word lends its importance to another thread.
-    fn set_owner(&mut self, word: Word, owner: Option<Arc<Waiter<O>>>) {
-        let Some(place) = self.words.get_mut(&word) else { return };
-        let old = core::mem::replace(&mut place.owner, owner.clone());
-        if place.lenders > 0 {
-            // In this order, so that who is in both does not change twice.
-            owner.into_iter().for_each(|owner| self.change_lenders(Loan::Thread(owner), true));
-            old.into_iter().for_each(|old| self.change_lenders(Loan::Thread(old), false));
-        }
-    }
-
-    /// Whether there is any reason not to wait for that. Words only are at the beginning.
-    fn is_ready(&self, element: &Element<O>) -> bool {
-        let is_closed = |end: &End<O>| !end.opposite().get(&self.key).is_open;
-        match element {
-            Element::Notice(notice) => notice.0.get(&self.key).is_active,
-            Element::Message(end) | Element::Take(end) => {
-                !end.this().get(&self.key).inbox.is_empty() || is_closed(end)
-            }
-            Element::Room(end) => self.check_room(end) != Err(SendError::Full),
-            Element::Closed(end) => is_closed(end),
-            Element::GivenUp(reply) => reply.0.get(&self.key).caller.is_none(),
-            Element::Answer(_) | Element::Same { .. } => false,
-        }
-    }
-
-    /// Takes something that is ready. If it had a message, that is the outcome.
-    fn take(&mut self, waiter: &Arc<Waiter<O>>, element: &Element<O>) -> Option<Outcome<O>> {
-        match element {
-            Element::Notice(notice) => {
-                let state = notice.0.get_mut(&mut self.key);
-                state.is_active &= !state.clears;
-                None
-            }
-            Element::Take(end) => {
-                let message = end.this().get_mut(&mut self.key).inbox.pop_front();
-                let Some(message) = message else { return Some(Outcome::Closed) };
-                message.replies().for_each(|reply| self.set_holder(reply, Some(waiter)));
-                Some(Outcome::Message(message))
-            }
-            _ => None,
-        }
-    }
-
-    fn wait_of<'a>(&'a mut self, waiter: &'a Waiter<O>) -> &'a mut Wait<O> {
-        waiter.state.get_mut(&mut self.key).wait.as_mut().expect("it is waiting")
-    }
-
-    fn entry<'a>(&'a mut self, waiter: &'a Waiter<O>, index: usize) -> &'a mut Entry<O> {
-        &mut self.wait_of(waiter).list[index]
-    }
-
-    /// Where threads are while they wait for that. If it is a word, somebody must be.
-    fn line<'a>(&'a mut self, element: &'a Element<O>) -> Option<&'a mut Line<O>> {
-        Some(match element {
-            Element::Notice(notice) => &mut notice.0.get_mut(&mut self.key).line,
-            Element::Message(end) | Element::Take(end) => &mut end.this().get_mut(&mut self.key).messages,
-            Element::Room(end) => &mut end.this().get_mut(&mut self.key).room,
-            Element::Closed(end) => &mut end.this().get_mut(&mut self.key).closed,
-            Element::GivenUp(reply) => &mut reply.0.get_mut(&mut self.key).given_up,
-            // `Reply::caller` has it.
-            Element::Answer(_) => return None,
-            Element::Same { word, .. } => &mut self.words.get_mut(word)?.line,
-        })
-    }
-
-    /// Goes to the end of the line of one of its elements.
-    fn enter(&mut self, waiter: &Arc<Waiter<O>>, index: usize) {
-        let element = self.entry(waiter, index).element.clone();
-        if let Element::Same { word, .. } = element {
-            self.words.entry(word).or_insert(Place { line: Line::new(), owner: None, lenders: 0 });
-        }
-        let Some(line) = self.line(&element) else { return };
-        let spot = Spot { waiter: waiter.clone(), index };
-        let last = line.last.replace(spot.clone());
-        match &last {
-            Some(last) => self.entry(&last.waiter, last.index).next = Some(spot),
-            None => line.first = Some(spot),
-        }
-        let entry = self.entry(waiter, index);
-        (entry.is_in_line, entry.previous) = (true, last);
-    }
-
-    /// The opposite, if it is there.
-    fn leave(&mut self, waiter: &Waiter<O>, index: usize) {
-        let entry = self.entry(waiter, index);
-        if !core::mem::take(&mut entry.is_in_line) {
-            return;
-        }
-        let (element, previous, next) = (entry.element.clone(), entry.previous.take(), entry.next.take());
-        match &previous {
-            Some(spot) => self.entry(&spot.waiter, spot.index).next = next.clone(),
-            None => self.line(&element).expect("it is in it").first = next.clone(),
-        }
-        let is_empty = previous.is_none() && next.is_none();
-        match next {
-            Some(spot) => self.entry(&spot.waiter, spot.index).previous = previous,
-            None => self.line(&element).expect("it is in it").last = previous,
-        }
-        if let Element::Same { word, .. } = element
-            && is_empty
-        {
-            self.words.remove(&word);
-        }
-    }
-
-    fn enter_lines(&mut self, waiter: &Arc<Waiter<O>>, mode: Mode, list: Vec<Entry<O>>) {
-        let places = match mode {
-            Mode::Any => 0..list.len(),
-            Mode::All => {
-                let missing = list.iter().position(|entry| !self.is_ready(&entry.element));
-                let missing = missing.expect("otherwise it would not wait");
-                missing..missing + 1
-            }
-        };
-        let owner = match &list[..] {
-            [Entry { element: Element::Same { word, owner, .. }, .. }] => Some((*word, owner.clone())),
-            _ => None,
-        };
-        waiter.state.get_mut(&mut self.key).wait = Some(Wait { mode, list, outcome: None });
-        places.for_each(|index| self.enter(waiter, index));
-        if let Some((word, owner)) = owner {
-            self.set_owner(word, owner);
-            self.lend(waiter, Loan::Word(word));
-        }
-    }
-
-    /// The thread does not wait for anything any more, nor lends anything.
-    fn leave_lines(&mut self, waiter: &Arc<Waiter<O>>) {
-        self.lend(waiter, Loan::Nobody);
-        for index in 0..self.wait_of(waiter).list.len() {
-            self.leave(waiter, index);
-        }
-        if let Some(Element::Answer(reply)) = self.wait_of(waiter).list.first().map(|entry| &entry.element) {
-            let reply = reply.clone();
-            reply.0.get_mut(&mut self.key).caller = None;
-            self.settle(&Element::GivenUp(reply));
-        }
-    }
-
-    /// Ends a wait, and tells the thread.
-    fn complete(&mut self, waiter: &Arc<Waiter<O>>, outcome: Outcome<O>) {
-        self.leave_lines(waiter);
-        self.set_outcome(waiter, outcome);
-    }
-
-    fn set_outcome(&mut self, waiter: &Waiter<O>, outcome: Outcome<O>) {
-        self.wait_of(waiter).outcome = Some(outcome);
-        if let Some(id) = waiter.state.get(&self.key).id {
-            self.world.wake(id);
-        }
-    }
-
-    /// Something may be ready: ends the waits that were only missing that. If somebody gets a
-    /// message here, there were none before, so that does not make room for more.
-    fn settle(&mut self, element: &Element<O>) {
-        while self.is_ready(element)
-            && let Some(Spot { waiter, index }) = self.line(element).and_then(|line| line.first.clone())
-        {
-            let Wait { mode, list, .. } = waiter.state.get(&self.key).wait.as_ref().expect("it is in a line");
-            if *mode == Mode::Any {
-                let element = list[index].element.clone();
-                self.leave_lines(&waiter);
-                let outcome = self.take(&waiter, &element);
-                self.set_outcome(&waiter, outcome.unwrap_or(Outcome::Ready(index)));
-                continue;
-            }
-            if let Some(missing) = list.iter().position(|entry| !self.is_ready(&entry.element)) {
-                self.leave(&waiter, index);
-                self.enter(&waiter, missing);
-                continue;
-            }
-            self.leave_lines(&waiter);
-            for index in 0..self.wait_of(&waiter).list.len() {
-                let element = self.entry(&waiter, index).element.clone();
-                self.take(&waiter, &element);
-            }
-            self.set_outcome(&waiter, Outcome::Ready(0));
-        }
-    }
-
-    /// While it waits, a thread lends its importance to somebody else than until now.
-    fn lend(&mut self, waiter: &Waiter<O>, loan: Loan<O>) {
-        let state = waiter.state.get_mut(&mut self.key);
-        let old = core::mem::replace(&mut state.loan, loan.clone());
-        if state.importance() == Importance::Normal {
-            // As in `set_owner`.
-            self.change_lenders(loan, true);
-            self.change_lenders(old, false);
-        }
-    }
-
-    /// One more lends its importance there, or one less. If that changes the importance of a
-    /// thread, the same happens where that one lends it.
-    fn change_lenders(&mut self, mut loan: Loan<O>, is_more: bool) {
-        let count = |lenders: usize| if is_more { lenders + 1 } else { lenders - 1 };
-        loop {
-            loan = match loan {
-                Loan::Nobody => return,
-                Loan::Word(word) => {
-                    let place = self.words.get_mut(&word).expect("somebody waits for it");
-                    let before = place.lenders;
-                    place.lenders = count(before);
-                    if (before > 0) == (place.lenders > 0) {
-                        return;
-                    }
-                    place.owner.clone().map_or(Loan::Nobody, Loan::Thread)
-                }
-                Loan::Thread(waiter) => {
-                    let state = waiter.state.get_mut(&mut self.key);
-                    let before = state.importance();
-                    state.lenders = count(state.lenders);
-                    let importance = state.importance();
-                    if importance == before {
-                        return;
-                    }
-                    if let Some(id) = state.id {
-                        self.world.set_importance(id, importance);
-                    }
-                    state.loan.clone()
-                }
-            }
-        }
     }
 }

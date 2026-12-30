@@ -6,13 +6,13 @@ use core::mem::{offset_of, size_of};
 
 use alisio_abi::program::*;
 use alisio_arch::cpu;
-use alisio_kcore::waits::{Entry, Mode, Owner, WordSize};
+use alisio_kcore::waits::{Mode, WordSize};
 
 use super::{Answer, Caller, find_room, to_handle};
 use crate::memory::Room;
 use crate::process::{Object, Thread};
 use crate::time;
-use crate::waits::{self, Element, Event, Outcome, Waiter};
+use crate::waits::{self, Element, Entry, Event, Outcome, Owner, Waiter};
 
 const CONDITION: usize = size_of::<Condition>();
 const _: () = assert!(
@@ -80,7 +80,7 @@ impl Caller<'_> {
         }
     }
 
-    pub(super) fn wait_for(&self, mode: Mode, list: Vec<Entry<Object>>, limit: u64, room: Room) -> Outcome {
+    pub(super) fn wait_for(&self, mode: Mode, list: Vec<Entry>, limit: u64, room: Room) -> Outcome {
         let (until, waiter) = (time::instant(limit), &self.thread.waiter);
         let can_wait = !time::has_come(until);
         let outcome = waits::with(|waits| waits.begin(waiter, mode, list, can_wait));
@@ -144,7 +144,7 @@ impl Caller<'_> {
         }
     }
 
-    fn next_owner(&self, number: u64) -> Result<Owner<Object>, Error> {
+    fn next_owner(&self, number: u64) -> Result<Owner, Error> {
         match number {
             FIRST_WOKEN => Ok(Owner::FirstWoken),
             handle => self.owner(handle).map(Owner::Thread),

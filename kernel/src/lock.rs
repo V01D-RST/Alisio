@@ -9,16 +9,16 @@
 
 use core::cell::UnsafeCell;
 use core::hint::spin_loop;
+use core::marker::PhantomData;
 use core::ops::{Deref, DerefMut};
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use alisio_arch::cpu;
+use alisio_kcore::locks::Exclusive;
 
 pub struct Lock<T> {
     /// Odd while it is held. It never goes back, so that those that wait see progress.
     turn: AtomicU32,
-    /// Ticks of the clock that all the CPUs together have waited for it.
-    waited: AtomicU64,
     value: UnsafeCell<T>,
 }
 
@@ -38,7 +38,7 @@ const fn is_held(turn: u32) -> bool {
 
 impl<T> Lock<T> {
     pub const fn new(value: T) -> Self {
-        Self { turn: AtomicU32::new(0), waited: AtomicU64::new(0), value: UnsafeCell::new(value) }
+        Self { turn: AtomicU32::new(0), value: UnsafeCell::new(value) }
     }
 
     /// Waits until nobody else holds it. If the same one holds it for seconds, something is
@@ -47,27 +47,31 @@ impl<T> Lock<T> {
     pub fn lock(&self) -> Guard<'_, T> {
         /// Between 1 and 4 seconds, in any CPU.
         const TOO_LONG: u64 = 1 << 32;
-        if let Some(guard) = self.try_lock() {
-            return guard;
-        }
-        let first = cpu::timestamp();
         loop {
             if let Some(guard) = self.try_lock() {
-                self.waited.fetch_add(cpu::timestamp() - first, Ordering::Relaxed);
                 return guard;
             }
             let turn = self.turn.load(Ordering::Relaxed);
             let start = cpu::timestamp();
             while is_held(turn) && self.turn.load(Ordering::Relaxed) == turn {
-                assert!(cpu::timestamp() - start < TOO_LONG, "a lock has been busy for too long");
+                // This may have changed to a CPU with a clock that is a little behind.
+                let waited = cpu::timestamp().saturating_sub(start);
+                assert!(waited < TOO_LONG, "a lock has been busy for too long");
                 spin_loop();
             }
         }
     }
 
-    /// Ticks of the clock that all the CPUs together have waited for it, until now.
-    pub fn waited(&self) -> u64 {
-        self.waited.load(Ordering::Relaxed)
+    /// The same. If it has to wait, it adds to `waited` the ticks of the clock that it took.
+    #[track_caller]
+    pub fn lock_and_count(&self, waited: &AtomicU64) -> Guard<'_, T> {
+        if let Some(guard) = self.try_lock() {
+            return guard;
+        }
+        let start = cpu::timestamp();
+        let guard = self.lock();
+        waited.fetch_add(cpu::timestamp().saturating_sub(start), Ordering::Relaxed);
+        guard
     }
 
     /// `None` if it is busy.
@@ -89,7 +93,8 @@ impl<T> Lock<T> {
     /// # Safety
     /// That guard must come from [`Guard::leave_locked`], and nobody may use it any more.
     pub unsafe fn unlock(&self, interrupts_were_on: bool) {
-        self.turn.fetch_add(1, Ordering::Release);
+        // Nobody else changes it while it is odd, so this does not need a slower instruction.
+        self.turn.store(self.turn.load(Ordering::Relaxed).wrapping_add(1), Ordering::Release);
         restore_interrupts(interrupts_were_on);
     }
 
@@ -134,6 +139,52 @@ impl<T> Drop for Guard<'_, T> {
         // SAFETY: this is the guard, and it ends here.
         unsafe { self.lock.unlock(self.interrupts_were_on) };
     }
+}
+
+/// Where some locks add how long the CPUs have waited for them.
+pub trait Counts {
+    /// In ticks of the clock.
+    fn waited() -> &'static AtomicU64;
+}
+
+/// A lock for the logic of `alisio_kcore`.
+pub struct Counted<T, C>(Lock<T>, PhantomData<fn() -> C>);
+
+impl<T, C> Counted<T, C> {
+    pub const fn new(value: T) -> Self {
+        Self(Lock::new(value), PhantomData)
+    }
+
+    /// # Safety
+    /// As in [`Lock::unlock`].
+    pub unsafe fn unlock(&self, interrupts_were_on: bool) {
+        // SAFETY: promised by the caller.
+        unsafe { self.0.unlock(interrupts_were_on) };
+    }
+}
+
+impl<T, C: Counts> Exclusive<T> for Counted<T, C> {
+    type Guard<'a>
+        = Guard<'a, T>
+    where
+        Self: 'a;
+
+    fn new(value: T) -> Self {
+        Self::new(value)
+    }
+
+    #[track_caller]
+    fn lock(&self) -> Guard<'_, T> {
+        self.0.lock_and_count(C::waited())
+    }
+}
+
+/// Runs something that the interrupts of this CPU must not stop, even while nothing is locked.
+pub fn without_interrupts<R>(job: impl FnOnce() -> R) -> R {
+    let were_on = cpu::disable_interrupts();
+    let result = job();
+    restore_interrupts(were_on);
+    result
 }
 
 fn restore_interrupts(were_on: bool) {

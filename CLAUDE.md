@@ -65,9 +65,11 @@ pwsh -NoProfile -File tools/hwinfo/tests/Test-HardwareInventory.ps1
 - Lo que se reserva por cuenta de un programa va con un `memory::Room`, para que al kernel siempre le quede memoria. Se suelta
   antes de esperar a nada.
 - `kernel/core/src/waits.rs`: quién espera a qué y quién presta su importancia a quién, para eventos, canales, respuestas y futex. Se
-  prueba con una simulación: reproducir allí cualquier aviso perdido. Ninguna operación puede ser cuadrática. `kernel/src/waits.rs`
-  lo conecta a los hilos, con un solo candado que va antes que los de hilos, montón y páginas. Soltar un canal o una respuesta lo
-  coge.
+  prueba con una simulación y con `waits/tests/concurrent.rs`: reproducir allí cualquier aviso perdido. Ninguna operación puede ser
+  cuadrática. Cada cosa tiene su candado, y se cogen en el orden que explica el módulo (ADR 0009), antes que los de hilos, montón y
+  páginas. `kernel/src/waits.rs` lo conecta a los hilos. Soltar un canal o una respuesta coge candados.
+- `kernel/core/src/interleavings.rs`: prueba todos los órdenes en que varias CPU pueden hacer algo. Usarlo con cualquier lógica nueva
+  que tenga más de un candado.
 - `libs/paging/`: tablas de páginas, para el cargador y el kernel. `kernel/src/memory.rs`: qué mapea el kernel y dónde.
 - `kernel/heap/`: el montón; `kernel/src/heap.rs` lo conecta a `alloc`. Si un tamaño viene de fuera del kernel, reservar con
   `try_reserve` y devolver el error: `Vec::push` y `Box::new` detienen el sistema si falta memoria.
@@ -75,9 +77,11 @@ pwsh -NoProfile -File tools/hwinfo/tests/Test-HardwareInventory.ps1
   interrupciones: no esperar a nada con uno en la mano, y menos a otra CPU.
 - `kernel/src/cpus.rs`: datos propios de cada CPU. `kernel/src/startup.rs` las arranca, con el código de 16 bits de
   `kernel/arch/x86_64/src/startup.rs`.
-- `kernel/src/threads.rs`: hilos. Quién usa cada CPU lo decide `kernel/core/src/scheduler.rs`, que se prueba con una
-  simulación: reproducir allí cualquier fallo del reparto. Un hilo puede cambiar de CPU en cualquier momento, salvo con las
-  interrupciones cortadas: no guardar `cpus::current()`.
+- `kernel/src/threads.rs`: hilos. Quién usa cada CPU lo decide `kernel/core/src/scheduler.rs`, con una cola y un candado en cada una
+  (ADR 0010). Se prueba con una simulación y con `scheduler/tests/concurrent.rs`: reproducir allí cualquier fallo del reparto. Lo que
+  las CPU ven sin candado está en `scheduler/board.rs`. Si hacen falta dos candados, antes el de la CPU con el número más bajo. Un hilo
+  puede cambiar de CPU en cualquier momento, salvo con las interrupciones cortadas: no guardar `cpus::current()`.
+- `kernel/core/src/locks.rs`: datos que solo se pueden tocar con el candado de otra cosa. Lo comprueba en cada uso.
 - `kernel/core/src/cpu.rs`: funciones y vulnerabilidades de la CPU. Antes de usar una función nueva, añadirla ahí. Qué se activa
   contra cada vulnerabilidad lo decide `protection.rs`.
 - `kernel/core/`: lógica sin hardware, con pruebas. `kernel/arch/x86_64/`: instrucciones y puertos.

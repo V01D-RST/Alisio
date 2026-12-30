@@ -14,7 +14,7 @@ use alisio_arch::{cpu, machine_check};
 use alisio_kcore::acpi::{InterruptControllers, NmiInput, Processor};
 use alisio_kcore::cpu::{CoreType, Cpu, Feature};
 use alisio_kcore::memory::low_pages;
-use alisio_kcore::scheduler::Place;
+use alisio_kcore::scheduler::{MAX_CPUS, Place};
 
 use crate::console::println;
 use crate::cpus::{self, PerCpu, State};
@@ -63,7 +63,7 @@ impl fmt::Display for Refusal {
 /// not good enough, are left out.
 ///
 /// # Safety
-/// Only once, on the first CPU, after `threads::start`. `controllers` and `regions` must be what
+/// Only once, on the first CPU, after `time::start`. `controllers` and `regions` must be what
 /// the firmware says, and nothing may be using the memory below 1 MiB that they call usable.
 pub unsafe fn start_all(
     controllers: &InterruptControllers,
@@ -82,7 +82,7 @@ pub unsafe fn start_all(
         if apic_id == apic.id() || all.iter().skip(1).any(|cpu| cpu.apic_id() == apic_id) {
             continue;
         }
-        if !apic.reaches(apic_id) {
+        if !apic.reaches(apic_id) || all.len() == MAX_CPUS {
             println!("the CPU with identifier {apic_id} is not used: there are too many");
             continue;
         }
@@ -97,6 +97,7 @@ pub unsafe fn start_all(
         all.push(cpu);
         arrivals.push(Arrival { first, cpu, gateway, nmi: controllers.nmi_input(apic_id) });
     }
+    threads::start(all.len());
     cpus::set_all(all, apic.id());
 
     if !arrivals.is_empty() {

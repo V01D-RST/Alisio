@@ -1,10 +1,39 @@
 //! Shares the CPUs among the threads. This only decides: the kernel changes the stacks and
-//! interrupts the other CPUs. The reasons are in docs/adr/0006.
+//! interrupts the other CPUs. The reasons are in docs/adr/0006 and 0010.
+//!
+//! Each CPU has a lock, and its own queue of threads that wait. The lock protects the CPU and the
+//! threads that are there: running, waiting or blocked. If two are needed, the one of the CPU with
+//! the lowest number comes first.
+//!
+//! The kernel keeps the lock of a CPU while it changes from one thread to another. So a thread that
+//! this CPU has just left cannot go anywhere until nobody uses its stack. For the same reason, a
+//! CPU never gives the thread that it is running to another one: it leaves it in its queue, and the
+//! other one comes for it.
 //!
 //! All times are in ticks of the same clock.
 
+mod board;
+mod queue;
+
 use alloc::collections::TryReserveError;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU32, Ordering};
+
+use crate::growing::Growing;
+use crate::locks::{Exclusive, Guard, Key, Locks, Shared};
+use board::{Apart, Board, NOBODY};
+use queue::Queue;
+
+/// Each one has a bit in several numbers.
+pub const MAX_CPUS: usize = 64;
+
+/// What the scheduler needs from the kernel.
+pub trait World: Locks + 'static {
+    /// What it keeps about each thread.
+    type Thread: Send + Sync;
+    /// What it keeps about each CPU.
+    type Cpu: Send;
+}
 
 /// What a thread is worth when there are not enough CPUs for all.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -31,13 +60,6 @@ pub struct ThreadId {
     generation: u32,
 }
 
-#[cfg(test)]
-impl ThreadId {
-    pub fn for_tests(slot: u32) -> Self {
-        Self { slot, generation: 0 }
-    }
-}
-
 /// A thread runs this long before another one that deserves it more takes its place.
 const TURN_MS: u64 = 3;
 /// A thread that has just woken up only interrupts another one if it deserves the CPU this
@@ -48,16 +70,13 @@ const PATIENCE_MS: u64 = 1;
 enum State {
     /// Without a thread, or without a reason to run.
     Blocked,
-    /// Blocked, but only until the time in `order`. This CPU will wake it up.
-    Sleeping {
-        cpu: usize,
-    },
+    /// Blocked, but only until this time. The CPU where it is will wake it up.
+    Sleeping(u64),
     /// In the queue.
     Ready,
     Running,
 }
 
-#[derive(Debug)]
 struct Thread<T> {
     generation: u32,
     /// `None` if there is no thread here.
@@ -66,26 +85,78 @@ struct Thread<T> {
     state: State,
     /// It was woken up before it was blocked, so it must not block.
     keep_going: bool,
-    /// CPU time that it has to answer for: see [`Scheduler::contended`].
+    /// CPU time that it has to answer for: see [`Scheduler::unpaid`].
     used: u64,
-    /// The CPU where it was last. It may still remember some of its data.
-    cpu: usize,
-    /// Its position in the queue where it is, which goes from the lowest `order` to the
-    /// highest.
+    /// In the queue where it is.
     position: usize,
-    order: u64,
 }
 
-#[derive(Debug)]
-struct Cpu {
-    place: Place,
+/// In [`Slot::cpu`], if there is no thread there.
+const NOWHERE: u32 = u32::MAX;
+
+/// Two threads that are next to each other can be in different CPUs.
+#[repr(align(64))]
+struct Slot<T> {
+    /// The CPU where the thread is, or was last: it may still remember some of its data. It only
+    /// changes with the lock of that CPU.
+    cpu: AtomicU32,
+    thread: Shared<Thread<T>>,
+}
+
+struct Threads<T>(Growing<Slot<T>>);
+
+impl<T> Threads<T> {
+    fn slot(&self, slot: u32) -> &Slot<T> {
+        self.0.get(slot as usize).expect("it has been used")
+    }
+
+    fn thread<'a>(&'a self, key: &'a mut Key, slot: u32) -> &'a mut Thread<T> {
+        self.slot(slot).thread.get_mut(key)
+    }
+}
+
+/// How long something has been so, in total.
+#[derive(Default)]
+struct Stopwatch {
+    before: u64,
+    since: Option<u64>,
+}
+
+impl Stopwatch {
+    fn read(&self, now: u64) -> u64 {
+        // The clocks of two CPUs are not exactly the same, so time could seem to go back.
+        self.before + self.since.map_or(0, |since| now.saturating_sub(since))
+    }
+
+    fn stop(&mut self, now: u64) {
+        (self.before, self.since) = (self.read(now), None);
+    }
+}
+
+pub struct Cpu<W: World> {
+    /// Of the threads that are here.
+    key: Key,
+    number: usize,
+    /// `None` until it joins.
+    own: Option<W::Cpu>,
     running: Option<u32>,
-    /// Reading of [`Scheduler::contended`] until which `running` has already paid.
-    paid_until: u64,
+    /// Readings of `waiting` and [`Board::scarcity`] until which `running` has already paid.
+    paid_until: [u64; 2],
     turn_ends: u64,
-    /// An interrupt is on its way, to look for something better to do.
-    called: bool,
+    /// Threads that wait for a CPU, the one that has used the least first. While this one is free there are none,
+    /// except those that another CPU is coming for.
+    ready: Queue,
+    /// By when to wake them up.
     sleeping: Queue,
+    /// While there is somebody in `ready`.
+    waiting: Stopwatch,
+    /// When to compare this queue with the others, and what `waiting` said the last time.
+    compare_at: u64,
+    compared: u64,
+    /// Whether threads have waited here for so long lately that all the others must pay too.
+    is_scarce: bool,
+    /// When it can raise [`Board::level`] again.
+    raise_at: u64,
     /// How long it has been free, except for as long as it has been busy, until `changed`.
     /// Something that wakes up all the time only for a moment does not make a CPU busy.
     spare: u64,
@@ -93,414 +164,769 @@ struct Cpu {
     changed: u64,
     /// When to look for a thread that would be better here than where it is.
     look_around_at: Option<u64>,
+    /// It is free for a thread of another CPU, that will take the one in this queue. If it does not
+    /// come before this, the one in the queue can go on.
+    aside_until: Option<u64>,
 }
 
-/// `T` is what the kernel keeps about each thread.
-#[derive(Debug)]
-pub struct Scheduler<T> {
+/// How many CPUs there are where threads have waited for long.
+struct Scarce(u32);
+
+pub struct Scheduler<W: World> {
     millisecond: u64,
-    threads: Vec<Thread<T>>,
+    threads: Threads<W::Thread>,
     /// Places in `threads` to use again.
-    free: Vec<u32>,
-    /// `None` for those that have not joined.
-    cpus: Vec<Option<Cpu>>,
-    /// Threads that wait for a CPU. There are none while a CPU is free, except for a moment
-    /// when two of them exchange their threads.
-    ready: Queue,
-    /// How long some thread has been waiting for a CPU, until `since`. Threads only pay for
-    /// the time that they run while this advances: the rest is of no use to anybody else.
-    contended: u64,
-    since: Option<u64>,
-    /// The most that a thread had used when it was given a CPU after waiting for it. Those
-    /// that have used less than this are owed something, and those that have used more, owe.
-    level: u64,
+    free: W::Lock<Vec<u32>>,
+    /// Held to make room for more threads, or for another CPU. Before any other.
+    growing: W::Lock<()>,
+    cpus: Vec<Apart<W::Lock<Cpu<W>>>>,
+    /// Two CPUs that work on different things do not touch this more than about once in a millisecond.
+    board: Board<W>,
+    scarce: W::Lock<Scarce>,
 }
 
-impl<T> Scheduler<T> {
-    /// Without CPUs, until they join.
-    pub fn new(millisecond: u64) -> Self {
-        Self {
+type Locked<'a, W> = Guard<'a, W, Cpu<W>>;
+
+/// Why a thread that was not running could run now.
+#[derive(Clone, Copy, PartialEq)]
+enum Why {
+    /// A thread of this CPU has done it.
+    WokenBy(usize),
+    /// It had to sleep until now.
+    Time,
+    /// It waits for a CPU, and now it deserves it more.
+    Importance,
+}
+
+/// A CPU that nobody else can change until this is dropped.
+pub struct Held<'a, W: World> {
+    threads: &'a Threads<W::Thread>,
+    cpu: Locked<'a, W>,
+}
+
+impl<'a, W: World> Held<'a, W> {
+    /// What the CPU must be doing, `None` if it is free. It changes when that CPU calls anything here
+    /// and, if it was free, also when others do. Then they call it.
+    pub fn running(&mut self) -> Option<ThreadId> {
+        let slot = self.cpu.running?;
+        Some(ThreadId { slot, generation: self.threads.thread(&mut self.cpu.key, slot).generation })
+    }
+
+    /// When it has to call [`Scheduler::update`], if nothing else happens before.
+    pub fn alarm(&self) -> Option<u64> {
+        let Cpu { running, turn_ends, look_around_at, aside_until, sleeping, .. } = &*self.cpu;
+        let own = if running.is_some() { [Some(*turn_ends), None] } else { [*look_around_at, *aside_until] };
+        own.into_iter().flatten().chain(sleeping.first().map(|(until, _)| until)).min()
+    }
+
+    /// What the kernel keeps about this CPU, `None` if it has not joined.
+    pub fn own(&mut self) -> Option<&mut W::Cpu> {
+        self.cpu.own.as_mut()
+    }
+
+    /// Only of the threads that are in this CPU, like those that it is running or has just left.
+    pub fn thread(&mut self, id: ThreadId) -> Option<&mut W::Thread> {
+        let Self { threads, cpu } = self;
+        let slot = threads.0.get(id.slot as usize)?;
+        if !slot.thread.is_of(&cpu.key) {
+            return None;
+        }
+        let thread = slot.thread.get_mut(&mut cpu.key);
+        if thread.generation == id.generation { thread.data.as_mut() } else { None }
+    }
+
+    /// To release it later: see [`Scheduler::lock_of`].
+    pub fn into_guard(self) -> Locked<'a, W> {
+        self.cpu
+    }
+}
+
+impl<W: World> Scheduler<W> {
+    /// For this many CPUs. None of them is used until it joins.
+    pub fn new(millisecond: u64, cpus: usize) -> Result<Self, TryReserveError> {
+        assert!((1..=MAX_CPUS).contains(&cpus), "{cpus} CPUs");
+        let level = TURN_MS * millisecond;
+        let mut all = Vec::new();
+        all.try_reserve_exact(cpus)?;
+        all.extend((0..cpus).map(|number| {
+            let cpu = Cpu {
+                key: Key::new(),
+                number,
+                own: None,
+                running: None,
+                paid_until: [0; 2],
+                turn_ends: 0,
+                ready: Queue::default(),
+                sleeping: Queue::default(),
+                waiting: Stopwatch::default(),
+                compare_at: 0,
+                compared: 0,
+                is_scarce: false,
+                raise_at: 0,
+                spare: 0,
+                changed: 0,
+                look_around_at: None,
+                aside_until: None,
+            };
+            Apart(Exclusive::new(cpu))
+        }));
+        Ok(Self {
             millisecond,
-            threads: Vec::new(),
-            free: Vec::new(),
-            cpus: Vec::new(),
-            ready: Queue(Vec::new()),
-            contended: 0,
-            since: None,
-            level: TURN_MS * millisecond,
-        }
+            threads: Threads(Growing::new()),
+            free: Exclusive::new(Vec::new()),
+            growing: Exclusive::new(()),
+            cpus: all,
+            board: Board::new(level),
+            scarce: Exclusive::new(Scarce(0)),
+        })
     }
 
-    /// From here on, `cpu` runs what [`Self::running`] says.
-    pub fn join(&mut self, cpu: usize, place: Place, now: u64) -> Result<(), TryReserveError> {
-        let mut sleeping = Queue(Vec::new());
-        sleeping.0.try_reserve(self.threads.len())?;
-        if self.cpus.len() <= cpu {
-            self.cpus.try_reserve(cpu + 1 - self.cpus.len())?;
-            self.cpus.resize_with(cpu + 1, || None);
-        }
-        self.cpus[cpu] = Some(Cpu {
-            place,
-            running: None,
-            paid_until: 0,
-            turn_ends: 0,
-            called: false,
-            sleeping,
-            spare: 0,
-            changed: now,
-            look_around_at: None,
-        });
-        self.start_next(cpu, now);
-        Ok(())
+    /// From here on, `cpu` runs what [`Held::running`] says.
+    pub fn join(
+        &self,
+        cpu: usize,
+        place: Place,
+        own: W::Cpu,
+        now: u64,
+        call: &mut dyn FnMut(usize),
+    ) -> Held<'_, W> {
+        let growing = self.growing.lock();
+        self.board.join(cpu, place);
+        drop(growing);
+        let mut this = self.lock(cpu);
+        (this.own, this.changed) = (Some(own), now);
+        self.leave_free(&mut this, now, &mut |_| ());
+        let this = self.look_for_work(this, now, call);
+        self.held(this)
     }
 
-    /// The new thread is blocked. All the memory that it may ever need here is reserved now,
+    /// The new thread is blocked in `cpu`. All the memory that it may ever need here is reserved now,
     /// so nothing else can fail.
-    pub fn add(&mut self, importance: Importance, data: T) -> Result<ThreadId, TryReserveError> {
-        let slot = match self.free.pop() {
-            Some(slot) => slot as usize,
-            None => {
-                let slot = self.threads.len();
-                self.threads.try_reserve(1)?;
-                self.free.try_reserve(slot + 1)?; // it is empty
-                for queue in
-                    self.cpus.iter_mut().flatten().map(|cpu| &mut cpu.sleeping).chain([&mut self.ready])
-                {
-                    queue.0.try_reserve(slot + 1 - queue.0.len())?;
-                }
-                self.threads.push(Thread {
-                    generation: 0,
-                    data: None,
-                    importance,
-                    state: State::Blocked,
-                    keep_going: false,
-                    used: 0,
-                    cpu: 0,
-                    position: 0,
-                    order: 0,
-                });
-                slot
-            }
-        };
+    pub fn add(
+        &self,
+        importance: Importance,
+        data: W::Thread,
+        cpu: usize,
+    ) -> Result<ThreadId, TryReserveError> {
+        let number = self.take_slot()?;
+        let mut this = self.lock(cpu);
         // It pays for its first turn in advance. Otherwise, many short threads in a row would
         // not let the others run: each one would leave without paying.
-        let debt = self.level + TURN_MS * self.millisecond;
-        let thread = &mut self.threads[slot];
+        let debt = self.board.level() + TURN_MS * self.millisecond;
+        let slot = self.threads.slot(number);
+        let thread = slot.thread.give(&mut this.key);
         (thread.data, thread.importance) = (Some(data), importance);
         (thread.state, thread.keep_going, thread.used) = (State::Blocked, false, debt);
-        Ok(ThreadId { slot: slot as u32, generation: thread.generation })
+        slot.cpu.store(cpu as u32, Ordering::Relaxed);
+        Ok(ThreadId { slot: number, generation: thread.generation })
     }
 
-    fn find(&self, id: ThreadId) -> Option<usize> {
-        let thread = self.threads.get(id.slot as usize)?;
-        (thread.generation == id.generation && thread.data.is_some()).then_some(id.slot as usize)
+    fn take_slot(&self) -> Result<u32, TryReserveError> {
+        if let Some(slot) = self.free.lock().pop() {
+            return Ok(slot);
+        }
+        let _growing = self.growing.lock();
+        // Somebody else could have done it meanwhile, or a thread could have ended.
+        if let Some(slot) = self.free.lock().pop() {
+            return Ok(slot);
+        }
+        let new = self.threads.0.next();
+        // All of them could be in the same CPU.
+        for cpu in 0..self.cpus.len() {
+            let Cpu { ready, sleeping, .. } = &mut *self.lock(cpu);
+            ready.reserve(new.end)?;
+            sleeping.reserve(new.end)?;
+        }
+        let mut free = self.free.lock();
+        let room = new.end - free.len();
+        free.try_reserve(room)?;
+        self.threads.0.grow(|| Slot {
+            cpu: AtomicU32::new(NOWHERE),
+            thread: Shared::new(Thread {
+                generation: 0,
+                data: None,
+                importance: Importance::Normal,
+                state: State::Blocked,
+                keep_going: false,
+                used: 0,
+                position: 0,
+            }),
+        })?;
+        free.extend(new.rev().map(|slot| slot as u32));
+        Ok(free.pop().expect("there are more now"))
     }
 
-    /// `None` if it has ended.
-    pub fn get_mut(&mut self, id: ThreadId) -> Option<&mut T> {
-        let thread = self.find(id)?;
-        self.threads[thread].data.as_mut()
+    /// Changes what the kernel keeps about a thread. `None` if it has ended.
+    pub fn with<R>(&self, id: ThreadId, job: impl FnOnce(&mut W::Thread) -> R) -> Option<R> {
+        let mut cpu = self.find(id)?;
+        self.threads.thread(&mut cpu.key, id.slot).data.as_mut().map(job)
     }
 
     /// Whether it waits for a CPU.
     pub fn is_ready(&self, id: ThreadId) -> bool {
-        self.find(id).is_some_and(|thread| self.threads[thread].state == State::Ready)
+        self.find(id).is_some_and(|mut cpu| self.threads.thread(&mut cpu.key, id.slot).state == State::Ready)
     }
 
-    /// What `cpu` must be doing, `None` if it is free. It changes when that CPU calls anything
-    /// here and, if it was free, also when others do. Then they call it.
-    pub fn running(&self, cpu: usize) -> Option<ThreadId> {
-        let slot = self.cpus.get(cpu)?.as_ref()?.running?;
-        Some(ThreadId { slot, generation: self.threads[slot as usize].generation })
+    /// To see what `cpu` must be doing.
+    pub fn look(&self, cpu: usize) -> Held<'_, W> {
+        self.held(self.lock(cpu))
     }
 
-    /// When `cpu` has to call [`Self::update`], if nothing else happens before.
-    pub fn alarm(&self, cpu: usize) -> Option<u64> {
-        let cpu = self.cpus.get(cpu)?.as_ref()?;
-        let own = if cpu.running.is_some() { Some(cpu.turn_ends) } else { cpu.look_around_at };
-        let sleeping = cpu.sleeping.first().map(|thread| self.threads[thread].order);
-        own.into_iter().chain(sleeping).min()
+    /// The lock that a [`Held`] has.
+    pub fn lock_of(&self, cpu: usize) -> &W::Lock<Cpu<W>> {
+        &self.cpus[cpu].0
     }
 
-    /// Lets a blocked thread run. If it is not blocked yet, it will not be the next time.
-    /// The CPUs given to `call` must be interrupted, to call [`Self::update`].
-    pub fn wake(&mut self, id: ThreadId, now: u64, call: &mut dyn FnMut(usize)) {
-        let Some(thread) = self.find(id) else { return };
-        match self.threads[thread].state {
-            State::Blocked => self.make_ready(thread, now, call),
-            State::Sleeping { cpu } => {
-                self.cpus[cpu].as_mut().expect("it was there").sleeping.remove(&mut self.threads, thread);
-                self.make_ready(thread, now, call);
-            }
-            State::Ready | State::Running => self.threads[thread].keep_going = true,
-        }
+    /// Lets a blocked thread run. If it is not blocked yet, it will not be the next time. `waker` is the
+    /// CPU that is doing this. Those given to `call` must be interrupted, to call [`Self::update`].
+    pub fn wake(&self, id: ThreadId, waker: usize, now: u64, call: &mut dyn FnMut(usize)) {
+        self.rouse(id, Why::WokenBy(waker), now, call);
     }
 
     /// Blocks the thread that `cpu` is running until somebody wakes it up or, if there is
-    /// one, until that time. Returns whether it did: it does not if it was woken up before,
-    /// or if it is already time.
-    pub fn block(&mut self, cpu: usize, until: Option<u64>, now: u64) -> bool {
-        let thread = self.running_in(cpu).expect("only a thread can block");
-        if core::mem::take(&mut self.threads[thread].keep_going) || until.is_some_and(|until| until <= now) {
-            return false;
+    /// one, until that time. It does not if it was woken up before, or if it is already time.
+    pub fn block(
+        &self,
+        cpu: usize,
+        until: Option<u64>,
+        now: u64,
+        call: &mut dyn FnMut(usize),
+    ) -> Held<'_, W> {
+        let mut this = self.lock(cpu);
+        let number = this.running.expect("only a thread can block");
+        let must_go_on = |this: &mut Cpu<W>| {
+            let thread = self.threads.thread(&mut this.key, number);
+            core::mem::take(&mut thread.keep_going) || until.is_some_and(|until| until <= now)
+        };
+        if must_go_on(&mut this) {
+            return self.held(this);
         }
-        self.pay(cpu, now);
-        self.threads[thread].state = State::Blocked;
+        // Now, because this can release the lock, and once the thread is blocked others can take it.
+        this = self.compare(this, None, now, call);
+        if must_go_on(&mut this) {
+            return self.held(this);
+        }
+        self.pay(&mut this, now);
+        let Cpu { key, sleeping, .. } = &mut *this;
+        self.threads.thread(key, number).state = until.map_or(State::Blocked, State::Sleeping);
         if let Some(until) = until {
-            self.threads[thread].state = State::Sleeping { cpu };
-            let this = self.cpus[cpu].as_mut().expect("it has joined");
-            this.sleeping.add(&mut self.threads, thread, until);
+            sleeping.add(&self.threads, key, number, until);
         }
-        self.start_next(cpu, now);
-        true
+        self.start_next(&mut this, now, call);
+        self.held(this)
     }
 
     /// Changes what a thread is worth. Whoever makes it important needs it now, so it does not
     /// answer any more for what it used before.
     pub fn set_importance(
-        &mut self,
+        &self,
         id: ThreadId,
         importance: Importance,
         now: u64,
         call: &mut dyn FnMut(usize),
     ) {
-        let Some(thread) = self.find(id) else { return };
-        let Thread { state, cpu, importance: before, .. } = self.threads[thread];
-        if importance == before {
+        let Some(mut cpu) = self.find(id) else { return };
+        let thread = self.threads.thread(&mut cpu.key, id.slot);
+        let state = thread.state;
+        if thread.importance == importance {
             return;
         }
         match state {
-            State::Running => self.pay(cpu, now),
-            State::Ready => self.leave_ready(thread, now),
-            State::Blocked | State::Sleeping { .. } => (),
+            State::Running => self.pay(&mut cpu, now),
+            State::Ready => self.leave_ready(&mut cpu, id.slot, now),
+            State::Blocked | State::Sleeping(_) => (),
         }
-        let level = self.level;
-        let changed = &mut self.threads[thread];
-        changed.importance = importance;
+        let level = self.board.level();
+        let thread = self.threads.thread(&mut cpu.key, id.slot);
+        thread.importance = importance;
         if importance == Importance::Normal {
-            changed.used = changed.used.min(level);
+            thread.used = thread.used.min(level);
         }
         if state == State::Ready {
-            self.make_ready(thread, now, call);
-        } else if state == State::Running && self.better_cpu_for(thread, cpu).is_some() {
-            self.cpus[cpu].as_mut().expect("it is running it").called = true;
-            call(cpu);
+            self.enqueue(&mut cpu, id.slot, now, call);
+            drop(cpu);
+            self.rouse(id, Why::Importance, now, call);
+        } else if state == State::Running {
+            self.board.set_importance(cpu.number, importance);
+            self.publish_claim(&mut cpu);
+            if self.board.better_than(cpu.number, importance).is_some() && self.board.call(cpu.number) {
+                call(cpu.number);
+            }
         }
     }
 
     /// Forgets the thread that `cpu` is running.
-    pub fn exit(&mut self, cpu: usize, now: u64) -> T {
-        let slot = self.running_in(cpu).expect("only a thread can end");
-        let thread = &mut self.threads[slot];
+    pub fn exit(&self, cpu: usize, now: u64, call: &mut dyn FnMut(usize)) -> (W::Thread, Held<'_, W>) {
+        let mut this = self.compare(self.lock(cpu), None, now, call);
+        let number = this.running.expect("only a thread can end");
+        let thread = self.threads.thread(&mut this.key, number);
         thread.generation = thread.generation.wrapping_add(1);
-        thread.state = State::Blocked;
         let data = thread.data.take().expect("it was running");
-        self.free.push(slot as u32);
-        self.start_next(cpu, now);
-        data
+        let slot = self.threads.slot(number);
+        slot.cpu.store(NOWHERE, Ordering::Relaxed);
+        slot.thread.free(&mut this.key);
+        self.free.lock().push(number);
+        self.start_next(&mut this, now, call);
+        (data, self.held(this))
     }
 
     /// Decides again what `cpu` must be doing, because it was called or its alarm went off.
-    pub fn update(&mut self, cpu: usize, now: u64, call: &mut dyn FnMut(usize)) {
-        while let Some(this) = self.cpus.get_mut(cpu).and_then(Option::as_mut)
-            && let Some(thread) = this.sleeping.first()
-            && self.threads[thread].order <= now
+    pub fn update(&self, cpu: usize, now: u64, call: &mut dyn FnMut(usize)) -> Held<'_, W> {
+        let this = self.decide(cpu, now, call);
+        // Several threads could have called this one at once, and it can only take one. Or somebody could
+        // have given it another before it came for any of them.
+        if this.running.is_some()
+            && self.waiting(cpu).next().is_some()
+            && let Some(free) = self.board.best_free(Importance::Normal, cpu)
         {
-            this.sleeping.remove(&mut self.threads, thread);
-            self.make_ready(thread, now, call);
+            call(free);
         }
-        self.pay(cpu, now);
-        let Some(this) = self.cpus.get_mut(cpu).and_then(Option::as_mut) else { return };
-        let called = core::mem::take(&mut this.called);
+        self.held(this)
+    }
+
+    fn decide(&self, cpu: usize, now: u64, call: &mut dyn FnMut(usize)) -> Locked<'_, W> {
+        let mut this = loop {
+            let mut this = self.lock(cpu);
+            let Some((until, slot)) = this.sleeping.first() else { break this };
+            if until > now {
+                break this;
+            }
+            let generation = self.threads.thread(&mut this.key, slot).generation;
+            drop(this);
+            // This one is already looking.
+            let mut others = |other: usize| {
+                if other != cpu {
+                    call(other)
+                }
+            };
+            self.rouse(ThreadId { slot, generation }, Why::Time, now, &mut others);
+        };
+        let was_called = self.board.answer(cpu);
+        if this.own.is_none() {
+            return this;
+        }
+        self.pay(&mut this, now);
+        let Some(mut number) = this.running else {
+            return self.look_for_work(this, now, call);
+        };
+        let importance = self.threads.thread(&mut this.key, number).importance;
+        if was_called && self.board.better_than(cpu, importance).is_some() {
+            self.step_aside(&mut this, None, now, call);
+            return this;
+        }
         let turn_is_over = now >= this.turn_ends;
-        let Some(thread) = this.running else {
-            if this.look_around_at.is_some_and(|time| time <= now) {
-                this.look_around_at = None;
-                if let Some(worse) = self.who_would_be_better_in(cpu) {
-                    self.cpus[worse].as_mut().expect("it is running something").called = true;
+        if turn_is_over {
+            let claim = self.claim(&mut this, now);
+            this = self.compare(this, claim, now, call);
+            number = this.running.expect("only this CPU can take it away");
+        }
+        let margin = if turn_is_over { 0 } else { PATIENCE_MS * self.millisecond };
+        let claim = self.claim(&mut this, now).expect("it is running something");
+        if (turn_is_over || was_called) && this.ready.first().is_some_and(|(used, _)| used + margin <= claim)
+        {
+            self.enqueue(&mut this, number, now, call);
+            self.start_next(&mut this, now, call);
+        } else if turn_is_over && let Some(other) = self.board.who_would_exchange(cpu, importance) {
+            self.step_aside(&mut this, Some(other), now, call);
+        } else if turn_is_over {
+            this.turn_ends = now + TURN_MS * self.millisecond;
+        }
+        this
+    }
+
+    fn held<'a>(&'a self, cpu: Locked<'a, W>) -> Held<'a, W> {
+        Held { threads: &self.threads, cpu }
+    }
+
+    fn lock(&self, cpu: usize) -> Locked<'_, W> {
+        self.cpus[cpu].0.lock()
+    }
+
+    /// Locks the CPU where a thread is. `None` if it has ended.
+    fn find(&self, id: ThreadId) -> Option<Locked<'_, W>> {
+        let slot = self.threads.0.get(id.slot as usize)?;
+        loop {
+            let home = self.home(slot)?;
+            let mut cpu = self.lock(home);
+            // Now that it is locked, it cannot go anywhere else.
+            if self.home(slot) == Some(home) {
+                let is_the_same = slot.thread.get_mut(&mut cpu.key).generation == id.generation;
+                return is_the_same.then_some(cpu);
+            }
+        }
+    }
+
+    fn home(&self, slot: &Slot<W::Thread>) -> Option<usize> {
+        W::pause();
+        let cpu = slot.cpu.load(Ordering::Relaxed);
+        (cpu != NOWHERE).then_some(cpu as usize)
+    }
+
+    /// Finds a CPU for a thread that was not running, or at least tells one whose thread deserves it
+    /// less.
+    fn rouse(&self, id: ThreadId, why: Why, now: u64, call: &mut dyn FnMut(usize)) {
+        let Some(slot) = self.threads.0.get(id.slot as usize) else { return };
+        // The CPU where it should go, if it has to be locked before the one where it is.
+        let mut before = None;
+        let mut tries = 0;
+        loop {
+            let Some(home) = self.home(slot) else { return };
+            let mut other = before.filter(|cpu| *cpu < home).map(|cpu| self.lock(cpu));
+            let mut cpu = self.lock(home);
+            if self.home(slot) != Some(home) {
+                continue;
+            }
+            let thread = slot.thread.get_mut(&mut cpu.key);
+            if thread.generation != id.generation {
+                return;
+            }
+            match (thread.state, why) {
+                (State::Blocked | State::Sleeping(_), Why::WokenBy(_)) => (),
+                (State::Ready, Why::Importance) => (),
+                (State::Sleeping(until), Why::Time) if until <= now => (),
+                (_, Why::WokenBy(_)) => return thread.keep_going = true,
+                _ => return,
+            }
+            let (used, importance) = (thread.used, thread.importance);
+            // The others can be faster every time, but this cannot go on forever.
+            tries += 1;
+            let place = if tries < 5 { self.choose(&mut cpu, used, importance, why, now) } else { home };
+            if place != home && other.as_ref().is_none_or(|other| other.number != place) {
+                if place < home {
+                    before = Some(place);
+                    continue;
+                }
+                other = Some(self.lock(place));
+            }
+            match slot.thread.get_mut(&mut cpu.key).state {
+                State::Ready => self.leave_ready(&mut cpu, id.slot, now),
+                State::Sleeping(_) => {
+                    let Cpu { key, sleeping, .. } = &mut *cpu;
+                    sleeping.remove(&self.threads, key, id.slot);
+                }
+                State::Blocked | State::Running => (),
+            }
+            if place != home {
+                let other = other.as_mut().expect("it has just been locked");
+                self.hand_over(id.slot, &mut cpu, other);
+                core::mem::swap(&mut cpu, other);
+            }
+            if cpu.is_free() {
+                self.start(&mut cpu, id.slot, now);
+                return call(place);
+            }
+            // It may have been woken up by a thread that is there, and is going to block at once.
+            self.enqueue(&mut cpu, id.slot, now, call);
+            let claim = self.claim(&mut cpu, now);
+            if claim.is_some_and(|claim| used + PATIENCE_MS * self.millisecond <= claim)
+                && self.board.call(place)
+            {
+                call(place);
+            }
+            return;
+        }
+    }
+
+    /// Where to put a thread that is in `home`: a free CPU, if there is one.
+    fn choose(&self, home: &mut Cpu<W>, used: u64, importance: Importance, why: Why, now: u64) -> usize {
+        if let Some(free) = self.board.best_free(importance, home.number) {
+            return free;
+        }
+        // Whoever wakes up another thread often blocks next. If they use two CPUs, these have to interrupt
+        // each other all the time, and nothing would ever bring those threads together.
+        if let Why::WokenBy(waker) = why {
+            return waker;
+        }
+        let patience = PATIENCE_MS * self.millisecond;
+        let gives_way = |claim: u64| used + patience <= claim;
+        // If it is owed a lot, it is worth going further. The rest wait where their data is.
+        if used + 2 * patience <= self.board.level()
+            && !(self.claim(home, now).is_some_and(gives_way) && !self.board.is_called(home.number))
+            && let Some((claim, cpu)) = self.board.highest_claim(now)
+            && gives_way(claim)
+        {
+            return cpu;
+        }
+        home.number
+    }
+
+    /// Moves a thread that is in no queue. Whoever has locked only one of them cannot tell.
+    fn hand_over(&self, number: u32, from: &mut Cpu<W>, to: &mut Cpu<W>) {
+        let slot = self.threads.slot(number);
+        slot.thread.free(&mut from.key);
+        slot.cpu.store(to.number as u32, Ordering::Relaxed);
+        slot.thread.give(&mut to.key);
+    }
+
+    /// Before `cpu` changes from a thread to another, brings the one that waits in another CPU and
+    /// has used the least, if there is nobody here or it is time to be fair with the others. `claim` is
+    /// that of the thread that is running, if its turn is over but it wants to go on.
+    ///
+    /// The lock can be released meanwhile.
+    fn compare<'a>(
+        &'a self,
+        mut cpu: Locked<'a, W>,
+        claim: Option<u64>,
+        now: u64,
+        call: &mut dyn FnMut(usize),
+    ) -> Locked<'a, W> {
+        let patience = PATIENCE_MS * self.millisecond;
+        let is_time = now >= cpu.compare_at;
+        if is_time {
+            cpu.compare_at = now + TURN_MS * self.millisecond;
+            let waiting = cpu.waiting.read(now);
+            // For the clock of another CPU, it could have been a little longer.
+            let has_waited = waiting.saturating_sub(cpu.compared) >= patience;
+            // Those that waited here may now be waiting elsewhere, where nobody has noticed yet.
+            let is_scarce = has_waited || cpu.is_scarce && self.waiting(cpu.number).next().is_some();
+            cpu.compared = waiting;
+            self.set_scarce(&mut cpu, is_scarce, now);
+        }
+        let own = cpu.least_used_ready().min(claim.unwrap_or(NOBODY));
+        if own != NOBODY && !is_time && claim.is_none() {
+            return cpu;
+        }
+        // The data of the other one is in another CPU, so moving it has to be worth it.
+        let most = if own == NOBODY { NOBODY - 1 } else { own.saturating_sub(patience) };
+        let (mut cpu, found) = self.fetch(cpu, most, now);
+        if let Some(slot) = found {
+            self.enqueue(&mut cpu, slot, now, call);
+        }
+        cpu
+    }
+
+    /// Takes the thread that has used the least from the queues of the other CPUs, if it is not more
+    /// than `most`. Whoever calls this must put it somewhere. The lock can be released meanwhile.
+    fn fetch<'a>(&'a self, mut cpu: Locked<'a, W>, most: u64, now: u64) -> (Locked<'a, W>, Option<u32>) {
+        let this = cpu.number;
+        loop {
+            let Some((_, from)) = self.waiting(this).min().filter(|(used, _)| *used <= most) else {
+                return (cpu, None);
+            };
+            let mut other = if from > this {
+                self.lock(from)
+            } else {
+                drop(cpu);
+                let other = self.lock(from);
+                cpu = self.lock(this);
+                other
+            };
+            if let Some((_, slot)) = other.ready.first().filter(|(used, _)| *used <= most) {
+                self.leave_ready(&mut other, slot, now);
+                self.hand_over(slot, &mut other, &mut cpu);
+                return (cpu, Some(slot));
+            }
+        }
+    }
+
+    /// `cpu` is free: finds something for it to do.
+    fn look_for_work<'a>(
+        &'a self,
+        mut cpu: Locked<'a, W>,
+        now: u64,
+        call: &mut dyn FnMut(usize),
+    ) -> Locked<'a, W> {
+        if cpu.aside_until.is_some_and(|until| until <= now) {
+            cpu.aside_until = None;
+        }
+        if cpu.aside_until.is_none() && cpu.ready.first().is_some() {
+            self.start_next(&mut cpu, now, call);
+            return cpu;
+        }
+        let (mut cpu, found) = self.fetch(cpu, NOBODY - 1, now);
+        match found {
+            Some(slot) if cpu.running.is_none() => self.start_after_waiting(&mut cpu, slot, now),
+            Some(slot) => {
+                self.enqueue(&mut cpu, slot, now, call);
+            }
+            None if cpu.running.is_none() && cpu.look_around_at.is_some_and(|time| time <= now) => {
+                cpu.look_around_at = None;
+                if let Some(worse) = self.board.who_would_be_better_in(cpu.number)
+                    && self.board.call(worse)
+                {
                     call(worse);
                 }
             }
-            return;
-        };
-        let thread = thread as usize;
-        let margin = if turn_is_over { 0 } else { PATIENCE_MS * self.millisecond };
-        if !(turn_is_over || called) {
-            return;
+            None => (),
         }
-        if called && let Some(better) = self.better_cpu_for(thread, cpu) {
-            self.start(better, thread, now);
-            call(better);
-            self.start_next(cpu, now);
-        } else if let Some(next) = self.ready.first()
-            && self.threads[next].used + margin <= self.claim(thread)
-        {
-            self.enqueue(thread, now);
-            self.start_next(cpu, now);
-        } else if turn_is_over && let Some(other) = self.who_would_exchange(cpu, thread) {
-            // This CPU is free until the other one gives it its thread, and takes this one.
-            self.enqueue(thread, now);
-            self.leave_free(cpu, now);
-            self.cpus[other].as_mut().expect("it is running something").called = true;
-            call(other);
-        } else if turn_is_over {
-            self.cpus[cpu].as_mut().expect("as above").turn_ends = now + TURN_MS * self.millisecond;
-        }
+        cpu
     }
 
-    fn running_in(&self, cpu: usize) -> Option<usize> {
-        Some(self.cpus.get(cpu)?.as_ref()?.running? as usize)
-    }
-
-    fn joined(&self) -> impl Iterator<Item = (usize, &Cpu)> {
-        self.cpus.iter().enumerate().filter_map(|(number, cpu)| Some((number, cpu.as_ref()?)))
-    }
-
-    /// How long somebody has been waiting, in total.
-    fn contended(&self, now: u64) -> u64 {
-        self.contended + self.since.map_or(0, |since| now.saturating_sub(since))
+    /// How long the thread that `cpu` is running has run since it last paid, but only while there was
+    /// somebody waiting for a CPU. The rest is of no use to anybody else.
+    ///
+    /// The time that threads wait here is exact. What happens in the other CPUs only counts if threads
+    /// wait there for long: otherwise, they would have to tell each other all the time.
+    fn unpaid(&self, cpu: &Cpu<W>, now: u64) -> (u64, [u64; 2]) {
+        let readings = [cpu.waiting.read(now), self.board.scarcity(now)];
+        let [here, anywhere] = [0, 1].map(|i| readings[i].saturating_sub(cpu.paid_until[i]));
+        (here.max(anywhere), readings)
     }
 
     /// Charges the thread that `cpu` is running for its time until now.
-    fn pay(&mut self, cpu: usize, now: u64) {
-        let (contended, least) = (self.contended(now), self.least_used());
-        let Some(this) = self.cpus.get_mut(cpu).and_then(Option::as_mut) else { return };
-        // The clocks of two CPUs are not exactly the same, so time could seem to go back.
-        let time = contended.saturating_sub(this.paid_until);
-        this.paid_until = contended;
-        if let Some(thread) = this.running {
-            let thread = &mut self.threads[thread as usize];
-            // One that always has a CPU for itself could use less than its share for years,
-            // and nobody else would get any later on.
-            thread.used = (thread.used + time * price(thread.importance)).max(least);
+    fn pay(&self, cpu: &mut Cpu<W>, now: u64) {
+        let Some(number) = cpu.running else { return };
+        let (time, readings) = self.unpaid(cpu, now);
+        cpu.paid_until = readings;
+        let least = self.least_used();
+        let thread = self.threads.thread(&mut cpu.key, number);
+        // One that always has a CPU for itself could use less than its share for years,
+        // and nobody else would get any later on.
+        thread.used = (thread.used + time * price(thread.importance)).max(least);
+        self.publish_claim(cpu);
+    }
+
+    /// A thread that has used this starts after waiting for it. If nobody waits who has used less,
+    /// that is the new level.
+    fn raise_level(&self, cpu: &mut Cpu<W>, used: u64, now: u64) {
+        // Asking the others is slow, so this does not try all the time.
+        let step = PATIENCE_MS * self.millisecond / 4;
+        if used < self.board.level() + step || now < cpu.raise_at {
+            return;
         }
+        cpu.raise_at = now + step;
+        let waiting = (0..self.cpus.len()).map(|cpu| self.board.announced(cpu));
+        self.board.raise_level(waiting.fold(used, u64::min));
     }
 
     /// Nobody is owed more than one turn, however long it has been sleeping.
     fn least_used(&self) -> u64 {
-        self.level - TURN_MS * self.millisecond
+        self.board.level() - TURN_MS * self.millisecond
     }
 
-    /// What a thread that is running has used, to compare it with one that wants to run.
-    /// Those in the background give way sooner.
-    fn claim(&self, thread: usize) -> u64 {
-        let Thread { used, importance, .. } = self.threads[thread];
-        used + if importance == Importance::Background { TURN_MS * self.millisecond } else { 0 }
+    /// What the thread that `cpu` is running has used until now.
+    fn claim(&self, cpu: &mut Cpu<W>, now: u64) -> Option<u64> {
+        let number = cpu.running?;
+        let time = self.unpaid(cpu, now).0;
+        let thread = self.threads.thread(&mut cpu.key, number);
+        Some(thread.used + time * price(thread.importance))
     }
 
-    fn enqueue(&mut self, thread: usize, now: u64) {
-        self.since = self.since.or(Some(now));
-        self.threads[thread].state = State::Ready;
-        let used = self.threads[thread].used;
-        self.ready.add(&mut self.threads, thread, used);
+    /// For the others. Only just after paying.
+    fn publish_claim(&self, cpu: &mut Cpu<W>) {
+        let Some(number) = cpu.running else { return };
+        let thread = self.threads.thread(&mut cpu.key, number);
+        let patience = PATIENCE_MS * self.millisecond;
+        self.board.set_claim(cpu.number, thread.used, thread.importance, cpu.paid_until[1], patience);
     }
 
-    fn leave_ready(&mut self, thread: usize, now: u64) {
-        self.ready.remove(&mut self.threads, thread);
-        if self.ready.first().is_none() {
-            self.contended = self.contended(now);
-            self.since = None;
+    /// Whether threads wait in `cpu`, so the time of all the others is worth something.
+    fn set_scarce(&self, cpu: &mut Cpu<W>, is_scarce: bool, now: u64) {
+        if core::mem::replace(&mut cpu.is_scarce, is_scarce) == is_scarce {
+            return;
+        }
+        let mut scarce = self.scarce.lock();
+        let before = scarce.0;
+        scarce.0 = if is_scarce { before + 1 } else { before - 1 };
+        if before == 0 || scarce.0 == 0 {
+            self.board.set_scarce(is_scarce, now);
         }
     }
 
-    /// Gives `cpu` the thread that has used the least, or nothing.
-    fn start_next(&mut self, cpu: usize, now: u64) {
-        if let Some(thread) = self.ready.first() {
-            self.leave_ready(thread, now);
-            self.level = self.level.max(self.threads[thread].used);
-            return self.start(cpu, thread, now);
-        }
-        self.leave_free(cpu, now);
+    /// The thread waits for this CPU, or for another one to come for it. Returns whether a free one has
+    /// been called.
+    fn enqueue(&self, cpu: &mut Cpu<W>, number: u32, now: u64, call: &mut dyn FnMut(usize)) -> bool {
+        let Cpu { key, ready, waiting, .. } = cpu;
+        let thread = self.threads.thread(key, number);
+        thread.state = State::Ready;
+        let (used, importance) = (thread.used, thread.importance);
+        ready.add(&self.threads, key, number, used);
+        waiting.since = waiting.since.or(Some(now));
+        self.board.announce(cpu.number, cpu.least_used_ready());
+        // If one has become free meanwhile, it may have looked before there was anybody here.
+        let free = self.board.best_free(importance, cpu.number);
+        free.inspect(|free| call(*free)).is_some()
     }
 
-    fn leave_free(&mut self, cpu: usize, now: u64) {
-        let is_worth_it = self.who_would_be_better_in(cpu).is_some();
-        let this = self.cpus[cpu].as_mut().expect("it has joined");
-        this.running = None;
-        this.spare = this.spare.saturating_sub(now.saturating_sub(this.changed));
-        this.changed = now;
-        let enough = now + PATIENCE_MS * self.millisecond - this.spare;
-        this.look_around_at = is_worth_it.then_some(enough);
+    fn leave_ready(&self, cpu: &mut Cpu<W>, number: u32, now: u64) {
+        let Cpu { key, ready, waiting, .. } = cpu;
+        ready.remove(&self.threads, key, number);
+        if ready.first().is_none() {
+            waiting.stop(now);
+        }
+        self.board.announce(cpu.number, cpu.least_used_ready());
     }
 
-    fn start(&mut self, cpu: usize, thread: usize, now: u64) {
-        let paid_until = self.contended(now);
-        (self.threads[thread].state, self.threads[thread].cpu) = (State::Running, cpu);
-        let this = self.cpus[cpu].as_mut().expect("it has joined");
-        if this.running.is_none() {
-            let free = this.spare + now.saturating_sub(this.changed);
-            this.spare = free.min(PATIENCE_MS * self.millisecond);
-            this.changed = now;
+    /// Gives `cpu` the thread that has used the least of its queue, or nothing.
+    fn start_next(&self, cpu: &mut Cpu<W>, now: u64, call: &mut dyn FnMut(usize)) {
+        if let Some((_, number)) = cpu.ready.first() {
+            self.leave_ready(cpu, number, now);
+            self.start_after_waiting(cpu, number, now);
+        } else {
+            self.leave_free(cpu, now, call);
         }
-        (this.running, this.paid_until) = (Some(thread as u32), paid_until);
-        this.turn_ends = now + TURN_MS * self.millisecond;
-        this.look_around_at = None;
     }
 
-    /// Finds a CPU for a thread that was blocked, or at least tells the one whose thread
-    /// deserves it less.
-    fn make_ready(&mut self, thread: usize, now: u64, call: &mut dyn FnMut(usize)) {
-        let Thread { importance, cpu: last, used, .. } = self.threads[thread];
-        let free = self.joined().filter(|(_, cpu)| cpu.running.is_none());
-        let best = free.min_by_key(|(number, _)| (self.cost(*number, importance), *number != last));
-        if let Some((cpu, _)) = best {
-            self.start(cpu, thread, now);
-            return call(cpu);
+    fn start_after_waiting(&self, cpu: &mut Cpu<W>, number: u32, now: u64) {
+        let used = self.threads.thread(&mut cpu.key, number).used;
+        self.raise_level(cpu, used, now);
+        self.start(cpu, number, now);
+    }
+
+    fn start(&self, cpu: &mut Cpu<W>, number: u32, now: u64) {
+        let thread = self.threads.thread(&mut cpu.key, number);
+        thread.state = State::Running;
+        self.board.set_importance(cpu.number, thread.importance);
+        if cpu.running.is_none() {
+            let free = cpu.spare + now.saturating_sub(cpu.changed);
+            cpu.spare = free.min(PATIENCE_MS * self.millisecond);
+            cpu.changed = now;
+            self.board.set_free(cpu.number, false);
         }
-        self.enqueue(thread, now);
-        let contended = self.contended(now);
-        let claims = self.joined().filter(|(_, cpu)| !cpu.called).filter_map(|(number, cpu)| {
-            let running = cpu.running? as usize;
-            let time = contended.saturating_sub(cpu.paid_until) * price(self.threads[running].importance);
-            Some((self.claim(running) + time, number))
-        });
-        if let Some((claim, cpu)) = claims.max()
-            && used + PATIENCE_MS * self.millisecond <= claim
+        cpu.paid_until = [cpu.waiting.read(now), self.board.scarcity(now)];
+        cpu.running = Some(number);
+        cpu.turn_ends = now + TURN_MS * self.millisecond;
+        (cpu.look_around_at, cpu.aside_until) = (None, None);
+        self.publish_claim(cpu);
+    }
+
+    fn leave_free(&self, cpu: &mut Cpu<W>, now: u64, call: &mut dyn FnMut(usize)) {
+        cpu.running = None;
+        cpu.spare = cpu.spare.saturating_sub(now.saturating_sub(cpu.changed));
+        cpu.changed = now;
+        self.set_scarce(cpu, false, now);
+        self.board.set_free(cpu.number, true);
+        let is_worth_it = self.board.who_would_be_better_in(cpu.number).is_some();
+        let enough = now + PATIENCE_MS * self.millisecond - cpu.spare;
+        cpu.look_around_at = is_worth_it.then_some(enough);
+        // Somebody may have started to wait elsewhere before that one could see that this is free. It
+        // is not worth releasing the lock now, so it will look again.
+        if self.waiting(cpu.number).next().is_some() {
+            call(cpu.number);
+        }
+    }
+
+    /// The CPUs where threads wait, except `this`, with the least that one of them has used.
+    fn waiting(&self, this: usize) -> impl Iterator<Item = (u64, usize)> {
+        let others = (0..self.cpus.len()).filter(move |cpu| *cpu != this);
+        others.map(|cpu| (self.board.announced(cpu), cpu)).filter(|(used, _)| *used != NOBODY)
+    }
+
+    /// Leaves `cpu` free, for its thread to go to a free one that is better. Or for two threads to
+    /// exchange their CPUs: `other` leaves its own when it finds that this one is free.
+    fn step_aside(&self, cpu: &mut Cpu<W>, other: Option<usize>, now: u64, call: &mut dyn FnMut(usize)) {
+        let number = cpu.running.expect("it is running something");
+        let somebody_comes = self.enqueue(cpu, number, now, call);
+        if !somebody_comes && other.is_none() {
+            return self.start_next(cpu, now, call); // it is not free any more
+        }
+        self.leave_free(cpu, now, call);
+        cpu.aside_until = Some(now + PATIENCE_MS * self.millisecond);
+        if let Some(other) = other
+            && self.board.call(other)
         {
-            self.cpus[cpu].as_mut().expect("it is running something").called = true;
-            call(cpu);
+            call(other);
         }
     }
+}
 
-    /// How bad `cpu` is for a thread, compared with others. Half a fast core is worse than a
-    /// whole slow one, and it also slows down whoever has the other half.
-    fn cost(&self, cpu: usize, importance: Importance) -> u32 {
-        let place = self.cpus[cpu].as_ref().expect("it has joined").place;
-        let is_shared =
-            self.joined().any(|(other, c)| other != cpu && c.place.core == place.core && c.running.is_some());
-        let prefers_efficient = importance == Importance::Background;
-        if is_shared { 2 } else { u32::from(place.efficient != prefers_efficient) }
+impl<W: World> Cpu<W> {
+    fn least_used_ready(&self) -> u64 {
+        self.ready.first().map_or(NOBODY, |(used, _)| used)
     }
 
-    /// A free CPU that is better than the one where a thread is running.
-    fn better_cpu_for(&self, thread: usize, cpu: usize) -> Option<usize> {
-        let importance = self.threads[thread].importance;
-        let free = self.joined().filter(|(_, c)| c.running.is_none());
-        let (cost, best) = free.map(|(number, _)| (self.cost(number, importance), number)).min()?;
-        (cost < self.cost(cpu, importance)).then_some(best)
-    }
-
-    /// A CPU whose thread would be better where `thread` is running, and the other way round.
-    fn who_would_exchange(&self, cpu: usize, thread: usize) -> Option<usize> {
-        let mut others = self.joined().filter(|(_, c)| !c.called);
-        let gains = |thread: usize, from, to| {
-            let importance = self.threads[thread].importance;
-            self.cost(to, importance) < self.cost(from, importance)
-        };
-        let exchange = others.find(|(other, c)| {
-            c.running.is_some_and(|its| gains(its as usize, *other, cpu) && gains(thread, cpu, *other))
-        });
-        exchange.map(|(other, _)| other)
-    }
-
-    /// The CPU whose thread would gain the most by moving to `free`.
-    fn who_would_be_better_in(&self, free: usize) -> Option<usize> {
-        let others = self.joined().filter(|(_, c)| !c.called);
-        let gains = others.filter_map(|(number, c)| {
-            let importance = self.threads[c.running? as usize].importance;
-            Some((self.cost(number, importance).checked_sub(self.cost(free, importance))?, number))
-        });
-        gains.max().filter(|(gain, _)| *gain > 0).map(|(_, number)| number)
+    fn is_free(&self) -> bool {
+        self.own.is_some() && self.running.is_none()
     }
 }
 
@@ -509,57 +935,6 @@ const fn price(importance: Importance) -> u64 {
     match importance {
         Importance::Normal => 1,
         Importance::Background => 16,
-    }
-}
-
-/// Binary heap of threads, the lowest `order` first. Each thread knows its position, to be
-/// able to leave from the middle, so it can only be in one of these at a time.
-#[derive(Debug)]
-struct Queue(Vec<u32>);
-
-impl Queue {
-    fn first(&self) -> Option<usize> {
-        self.0.first().map(|thread| *thread as usize)
-    }
-
-    /// There must be room, so that this does not need memory.
-    fn add<T>(&mut self, threads: &mut [Thread<T>], thread: usize, order: u64) {
-        debug_assert!(self.0.len() < self.0.capacity());
-        threads[thread].order = order;
-        self.0.push(thread as u32);
-        self.settle(threads, self.0.len() - 1);
-    }
-
-    fn remove<T>(&mut self, threads: &mut [Thread<T>], thread: usize) {
-        let position = threads[thread].position;
-        assert_eq!(self.0.swap_remove(position), thread as u32, "a thread was not where it said");
-        if position < self.0.len() {
-            self.settle(threads, position);
-        }
-    }
-
-    /// Moves the thread at `position` up or down to where it belongs.
-    fn settle<T>(&mut self, threads: &mut [Thread<T>], mut position: usize) {
-        let queue = &mut self.0;
-        let order = |queue: &[u32], position: usize, threads: &[Thread<T>]| {
-            queue.get(position).map(|thread| threads[*thread as usize].order)
-        };
-        let own = order(queue, position, threads);
-        while position > 0 && order(queue, (position - 1) / 2, threads) > own {
-            let parent = (position - 1) / 2;
-            queue.swap(position, parent);
-            threads[queue[position] as usize].position = position;
-            position = parent;
-        }
-        loop {
-            let children = [2 * position + 1, 2 * position + 2];
-            let lowest = children.into_iter().filter_map(|c| Some((order(queue, c, threads)?, c))).min();
-            let Some((_, child)) = lowest.filter(|(lowest, _)| Some(*lowest) < own) else { break };
-            queue.swap(position, child);
-            threads[queue[position] as usize].position = position;
-            position = child;
-        }
-        threads[queue[position] as usize].position = position;
     }
 }
 

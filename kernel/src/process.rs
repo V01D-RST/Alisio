@@ -14,7 +14,6 @@ use alisio_arch::gateway::{CALL, Registers, Stop};
 use alisio_kcore::exception::{Exception, PAGE_FAULT};
 use alisio_kcore::handles::HandleTable;
 use alisio_kcore::scheduler::{Importance, ThreadId};
-use alisio_kcore::waits::End;
 
 use crate::calls::{self, Caller};
 use crate::console::println;
@@ -22,7 +21,7 @@ use crate::lock::Lock;
 use crate::program::{Others, Presence};
 use crate::space::{Memory, Space};
 use crate::view::View;
-use crate::waits::{Channel, Event, Message, Parcel, Reply, Waiter};
+use crate::waits::{Channel, End, Event, Message, Parcel, Reply, Waiter};
 use crate::{cpus, interrupts};
 use crate::{threads, waits};
 
