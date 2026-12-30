@@ -1,6 +1,6 @@
 # 0013. Servicios: cómo se encuentran, cómo se habla con ellos y qué pasa si fallan
 
-Aceptada el 2026-12-30. Es un diseño: no hay nada programado ni medido, salvo donde se dice.
+Aceptada el 2026-12-30. Lo que ya está programado, y lo que falta, lo dice [la última parte](#qué-está-hecho).
 
 Concreta la [0003](0003-objetos-y-anillos.md) y la [0007](0007-interfaz-nativa.md) para la fase 2. Va junto con la [0014](0014-drivers.md),
 de drivers, y la [0015](0015-archivos.md), de archivos.
@@ -116,13 +116,38 @@ no cambia entre versiones, llega con la biblioteca de C (tarea 21), la primera q
 
 | Tarea | Qué |
 |---|---|
-| 5 | Casi nada: `init` recibe `Machine`, el permiso para reiniciar el equipo y para usar el registro del kernel |
+| 5 | Casi nada: `init` recibe `Machine`, el permiso para usar el registro del kernel. Desaparece `LOG` sin permiso |
 | 6 | `Device` e `Interrupt`, la memoria de los registros de un dispositivo, y prestarle memoria |
 | 7 | Nada en la interfaz: las mismas llamadas, con la IOMMU detrás |
-| 8 | Los puertos de los dispositivos antiguos y la memoria de la pantalla. Desaparece `LOG` |
+| 8 | Los puertos de los dispositivos antiguos y la memoria de la pantalla |
+| 9 | Reiniciar el equipo, también con `Machine` |
 | 16 | `Queue`, para vigilar más de 128 cosas a la vez, y las memorias que alguien rellena cuando hacen falta |
 
 `Timer`, prevista para esta fase en la 0007, se deja hasta que algo la necesite: todas las esperas ya tienen un límite de tiempo.
+
+## Qué está hecho
+
+En la tarea 5: los nombres al nacer, las puertas y las conexiones, la biblioteca para quien pide y para quien atiende, el gestor de `init`
+con su tabla, el cierre en orden y el servicio `log`. Está en `user/src/`, y probado en QEMU con servicios que fallan, no terminan o no
+miran sus puertas, y con clientes que mienten. **Sin probar en hardware real.**
+
+Lo demás llega con lo primero que lo use, para poder probarlo de verdad. No cambia lo decidido, solo cuándo:
+
+| Qué | Cuándo |
+|---|---|
+| Reiniciar el equipo con `Machine`, y que un programa arranque otros con parte de lo suyo | Tarea 9, el intérprete de órdenes |
+| Los anillos | Tarea 11, el primer disco |
+| Guardar el registro en un archivo | Tarea 11 |
+| Qué puede hacer cada cliente («solo lectura», «esta carpeta») | Tarea 16, los archivos |
+
+Cifras elegidas, que se pueden cambiar sin otra decisión:
+
+- Un servicio atiende hasta 31 clientes, con 3 conexiones cada uno: son las que caben en una sola espera. La cuarta conexión espera a que el
+  mismo cliente cierre otra, y así nadie deja sin sitio a los demás.
+- Las pausas antes de arrancar otra vez son 0, 0,1, 1 y 10 s. El quinto fallo en un minuto es el último.
+- Al apagar, cada servicio tiene 5 s desde que nadie lo necesita.
+- Un programa espera como mucho 1 s a que su línea quede escrita en el registro. Si `log` falla a medias, la vuelve a enviar: puede salir
+  dos veces, y solo se pierde si `log` tarda más en volver.
 
 ## Qué nos haría cambiar de idea
 

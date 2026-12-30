@@ -1,0 +1,200 @@
+//! The log: how a program writes in it, and what the service that takes care of it understands.
+//!
+//! Each line is a message with its text, and the service answers when it is written. That way, what a
+//! program said before failing is not lost, and the lines are in order. An answer with something in it is
+//! a refusal.
+
+use core::fmt;
+use core::ptr::null_mut;
+use core::sync::atomic::{AtomicPtr, AtomicU32, Ordering};
+
+use alisio_abi::program::*;
+
+use crate::call;
+use crate::doors::connect;
+use crate::messages::ask;
+use crate::names::Name;
+use crate::objects::close;
+use crate::waits::after;
+
+/// The longest line, in bytes: with the name of who writes it, all of it fits in one of the kernel.
+pub const LONGEST: usize = LOG_LIMIT as usize - Name::SIZE - SEPARATOR.len();
+const SEPARATOR: &str = ": ";
+/// The answer to what is not a line.
+pub const REFUSED: &[u8] = &[1];
+
+/// Where the lines of this program go.
+#[derive(Clone, Copy, Debug)]
+pub enum Destination {
+    /// It cannot write, unless this is a test: there, the kernel lets it.
+    Nobody,
+    /// To the kernel, with the name of this program.
+    Machine(Handle, &'static Name),
+    /// To the service at the other side of that door.
+    Service(Handle),
+}
+
+/// Handles, or 0.
+static MACHINE: AtomicU32 = AtomicU32::new(0);
+static DOOR: AtomicU32 = AtomicU32::new(0);
+static CONNECTION: AtomicU32 = AtomicU32::new(0);
+static NAME: AtomicPtr<Name> = AtomicPtr::new(null_mut());
+
+/// Only the first thing in a program: nobody can be writing.
+pub fn write_to(destination: Destination) {
+    let (machine, door, name) = match destination {
+        Destination::Nobody => (0, 0, null_mut()),
+        Destination::Machine(machine, name) => (machine.0, 0, (&raw const *name).cast_mut()),
+        Destination::Service(door) => (0, door.0, null_mut()),
+    };
+    NAME.store(name, Ordering::Relaxed);
+    [(&MACHINE, machine), (&DOOR, door), (&CONNECTION, 0)]
+        .into_iter()
+        .for_each(|(place, handle)| place.store(handle, Ordering::Release));
+}
+
+/// Like `println!`. What does not fit in a line is lost, and so is everything if nobody writes it soon.
+#[macro_export]
+macro_rules! log {
+    ($($arguments:tt)*) => {
+        $crate::log::write_line(::core::format_args!($($arguments)*))
+    };
+}
+
+pub fn write_line(arguments: fmt::Arguments) {
+    let mut line = Line::<LONGEST>::EMPTY;
+    // It only fails when the line is full.
+    _ = fmt::write(&mut line, arguments);
+    // If it cannot be written, there is nobody else to tell.
+    _ = match DOOR.load(Ordering::Acquire) {
+        0 => write_in_kernel(line.as_str()),
+        door => tell(Handle(door), line.as_str()),
+    };
+}
+
+fn write_in_kernel(text: &str) -> Result<(), Error> {
+    let machine = Handle(MACHINE.load(Ordering::Acquire));
+    // SAFETY: it is null, or it comes from a reference that is valid for ever.
+    match unsafe { NAME.load(Ordering::Relaxed).as_ref() } {
+        Some(name) => write(machine, name, text),
+        None => write_as_it_is(machine, text),
+    }
+}
+
+/// Writes a line of somebody. `machine` is what is needed for that.
+pub fn write(machine: Handle, who: &Name, text: &str) -> Result<(), Error> {
+    let mut line = Line::<{ LOG_LIMIT as usize }>::EMPTY;
+    _ = fmt::write(&mut line, format_args!("{who}{SEPARATOR}{text}"));
+    write_as_it_is(machine, line.as_str())
+}
+
+fn write_as_it_is(machine: Handle, text: &str) -> Result<(), Error> {
+    // SAFETY: the kernel only reads the text.
+    unsafe { call(LOG, [machine.0.into(), text.as_ptr() as u64, text.len() as u64]) }.map(drop)
+}
+
+/// Lets the service write it.
+fn tell(door: Handle, text: &str) -> Result<(), Error> {
+    /// If the service is not there for longer, this program does not wait for it.
+    const LONGEST_WAIT: u64 = 1_000_000_000;
+    let limit = after(LONGEST_WAIT);
+    let mut letter = Letter::EMPTY;
+    let mut result = Ok(());
+    // If the service has failed, another one takes its place. A line that is there twice is better than
+    // one that is not there.
+    for _ in 0..2 {
+        let connection = connection(door, limit)?;
+        letter.write(text.as_bytes(), &[]);
+        result = ask(connection, &mut letter, limit);
+        if !matches!(result, Err(Error::CLOSED | Error::BAD_HANDLE)) {
+            break;
+        }
+        // Another thread may have done it before.
+        if CONNECTION.compare_exchange(connection.0, 0, Ordering::AcqRel, Ordering::Relaxed).is_ok() {
+            close(connection)?;
+        }
+    }
+    result
+}
+
+/// That of this program. All its threads share it.
+fn connection(door: Handle, limit: u64) -> Result<Handle, Error> {
+    let current = CONNECTION.load(Ordering::Acquire);
+    if current != 0 {
+        return Ok(Handle(current));
+    }
+    let new = connect(door, limit)?;
+    match CONNECTION.compare_exchange(0, new.get().0, Ordering::AcqRel, Ordering::Acquire) {
+        Ok(_) => Ok(new.release()),
+        // Another thread was faster.
+        Err(current) => Ok(Handle(current)),
+    }
+}
+
+/// For the service: the line that somebody wants to write, if it is one.
+pub fn read(letter: &Letter) -> Option<&str> {
+    let is_right = letter.handles().is_empty() && letter.bytes().len() <= LONGEST;
+    str::from_utf8(letter.bytes()).ok().filter(|_| is_right)
+}
+
+struct Line<const SIZE: usize> {
+    text: [u8; SIZE],
+    len: usize,
+}
+
+impl<const SIZE: usize> Line<SIZE> {
+    const EMPTY: Self = Self { text: [0; SIZE], len: 0 };
+
+    fn as_str(&self) -> &str {
+        str::from_utf8(&self.text[..self.len]).expect("it is only cut between characters")
+    }
+}
+
+impl<const SIZE: usize> fmt::Write for Line<SIZE> {
+    fn write_str(&mut self, text: &str) -> fmt::Result {
+        let fits = text.floor_char_boundary(SIZE - self.len);
+        self.text[self.len..self.len + fits].copy_from_slice(&text.as_bytes()[..fits]);
+        self.len += fits;
+        if fits == text.len() { Ok(()) } else { Err(fmt::Error) }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use core::fmt::Write;
+
+    #[test]
+    fn a_line_that_is_too_long_is_cut_between_characters() {
+        const SIZE: usize = 256;
+        let mut line = Line::<SIZE>::EMPTY;
+        write!(line, "{}", "a".repeat(SIZE - 1)).unwrap();
+        assert!(write!(line, "ñandú").is_err());
+        assert_eq!(line.as_str(), "a".repeat(SIZE - 1));
+        write!(line, "b").unwrap();
+        assert!(write!(line, "c").is_err());
+        assert_eq!((line.as_str().len(), line.as_str().ends_with('b')), (SIZE, true));
+    }
+
+    #[test]
+    fn the_longest_line_fits_with_the_longest_name() {
+        let mut line = Line::<{ LOG_LIMIT as usize }>::EMPTY;
+        let (name, text) = (Name::new("exactly-16-chars"), "a".repeat(LONGEST));
+        assert!(write!(line, "{name}{SEPARATOR}{text}").is_ok());
+    }
+
+    #[test]
+    fn the_service_only_accepts_lines() {
+        let with = |bytes: &[u8], handles: &[Handle]| {
+            let mut letter = Letter::EMPTY;
+            letter.write(bytes, handles);
+            read(&letter).map(str::to_owned)
+        };
+        assert_eq!(with("ñandú".as_bytes(), &[]).as_deref(), Some("ñandú"));
+        assert_eq!(with(b"", &[]).as_deref(), Some(""));
+        assert_eq!(with(&[b'a'; LONGEST], &[]).map(|text| text.len()), Some(LONGEST));
+        assert_eq!(with(&[b'a'; LONGEST + 1], &[]), None, "too long");
+        assert_eq!(with(&[b'a', 0xff], &[]), None, "it is not text");
+        assert_eq!(with(b"a", &[Handle(1)]), None, "nobody wants that object");
+    }
+}

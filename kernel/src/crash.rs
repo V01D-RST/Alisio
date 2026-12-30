@@ -17,6 +17,7 @@ use crate::console::{self, println};
 use crate::cpus::{self, PerCpu};
 use crate::interrupts;
 use crate::once::Once;
+use crate::process::Ending;
 use crate::restart::{self, Restart};
 use crate::stack::Stacks;
 use crate::{COMMIT, NAME, VERSION};
@@ -72,7 +73,7 @@ impl Handler for Report {
         let stack_guard = cpus::current().stack_guard();
         let cause = Exception { vector, error_code, fault_address, stack_guard };
         let place = if frame.is_from_program() { ", while a program was running" } else { "" };
-        crash(format_args!("{cause}{place}\n{HardwareErrors}{frame}"))
+        crash(KERNEL, format_args!("{cause}{place}\n{HardwareErrors}{frame}"))
     }
 
     fn interrupt(vector: u8) {
@@ -99,14 +100,22 @@ impl fmt::Display for HardwareErrors {
 
 #[panic_handler]
 fn panic(info: &PanicInfo) -> ! {
-    crash(format_args!("{info}"))
+    crash(KERNEL, format_args!("{info}"))
 }
 
-fn crash(report: fmt::Arguments) -> ! {
+/// Without the first program there is nobody to start others or to look after them, so this is as serious
+/// as a failure of the kernel (docs/adr/0013).
+pub fn first_program_ended(ending: &Ending) -> ! {
+    crash("ALISIO CANNOT GO ON", format_args!("its first program {ending}"))
+}
+
+const KERNEL: &str = "KERNEL PANIC";
+
+fn crash(what: &str, report: fmt::Arguments) -> ! {
     stop(|| {
         // SAFETY: neither this function nor the others that were running continue.
         unsafe { console::begin_report(Style::Alert) };
-        println!("KERNEL PANIC: {report}");
+        println!("{what}: {report}");
         // A photo may only have this.
         println!("on CPU {}, in {NAME} {VERSION} ({COMMIT})", cpus::current().number);
         // What follows is for the user, not for the report.

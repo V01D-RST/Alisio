@@ -8,10 +8,12 @@ use alisio_abi::probe::*;
 use alisio_abi::program::*;
 use alisio_elf::ElfError;
 use alisio_elf::image::ImageError;
+use system::birth::{First, Given, Own as OwnObjects, receive_own};
 use system::groups;
-use system::messages::{Own as OwnObjects, *};
+use system::messages::*;
+use system::names::Name;
 use system::objects::*;
-use system::programs::{self, Child, Limits, StartError};
+use system::programs::{Child, Limits, StartError, Starter};
 use system::waits::*;
 use system::{exit, log};
 
@@ -26,32 +28,32 @@ pub const FAILS: u64 = CHILDREN + 11;
 /// Enough for all of these.
 const LIMITS: Limits = Limits { memory: 4 << 20, threads: 40 };
 
-const ARCHIVE: u64 = 0x1_0000_0000;
-const PLACE: u64 = 0x2_0000_0000;
+pub const ARCHIVE: u64 = 0x1_0000_0000;
+pub const PLACE: u64 = 0x2_0000_0000;
 
-pub fn start_them(seed: u64, own: OwnObjects) {
-    let archive = programs::archive(&own, ARCHIVE).expect("the kernel gives it");
-    let memory = own.first.expect("it is there").archive;
+pub fn start_them(seed: u64, first: First) {
+    let starter = Starter::new(&first, ARCHIVE, PLACE).expect("the kernel gives it");
+    let (memory, _) = first.archive.expect("it is there");
     for right in [Rights::WRITE, Rights::EXECUTE] {
         assert_eq!(copy(memory, right), Err(Error::NO_PERMISSION), "it is only to read");
     }
     if seed == 0 {
         // They end with this one, because nobody else has their groups.
         for _ in 0..3 {
-            let child = programs::start(own.space, PLACE, archive, "adder", 0, LIMITS);
+            let child = starter.start("adder", 0, LIMITS, Given::default());
             core::mem::forget(child.expect("it is right"));
         }
         return;
     }
-    check_what_cannot_start(own.space, archive);
-    check_groups(own.space, archive);
-    replace_those_that_fail(seed, own, archive);
+    check_what_cannot_start(starter);
+    check_groups(starter);
+    replace_those_that_fail(seed, first.own, starter);
 }
 
 /// How many handles this program has open, if the first places of the table are always the first
 /// to be used. For that, this leaves the free ones in the same order: the last one that is closed is
 /// the next one to be opened.
-fn open_handles() -> usize {
+pub fn open_handles() -> usize {
     const FIRST: u32 = 128;
     let others = [(); 2 * FIRST as usize].map(|()| create_event(0).expect("there is memory"));
     let is_one_of_the_first = |handle: &&Handle| handle.0 >> 1 & 0xffff < FIRST;
@@ -60,9 +62,15 @@ fn open_handles() -> usize {
     FIRST as usize - free
 }
 
-fn check_what_cannot_start(space: Handle, all: &[u8]) {
+fn check_what_cannot_start(starter: Starter) {
+    let Starter { space, archive: all, .. } = starter;
     let before = open_handles();
-    let start = |archive: &[u8], name| programs::start(space, PLACE, archive, name, 0, LIMITS).map(drop);
+    let start = |archive: &[u8], name| {
+        // What it would get is closed too.
+        let mut given = Given::default();
+        given.add(Name::new("event"), Owned::new(create_event(0).expect("there is memory")));
+        Starter { archive, ..starter }.start(name, 0, LIMITS, given).map(drop)
+    };
     assert_eq!(start(all, "nobody"), Err(StartError::Archive(ArchiveError::Missing)));
     assert_eq!(start(&all[..100], "adder"), Err(StartError::Archive(ArchiveError::Damaged)));
 
@@ -98,7 +106,8 @@ fn check_what_cannot_start(space: Handle, all: &[u8]) {
     copy[size_at(last)].copy_from_slice(&(1u64 << 38).to_le_bytes());
     for _ in 0..100 {
         assert_eq!(start(copy, "adder"), Err(StartError::Kernel(Error::OUT_OF_MEMORY)));
-        let occupied = programs::start(space, ARCHIVE, all, "adder", 0, LIMITS).map(drop);
+        let occupied = Starter { place: ARCHIVE, ..starter }.start("adder", 0, LIMITS, Given::default());
+        let occupied = occupied.map(drop);
         assert_eq!(occupied, Err(StartError::Kernel(Error::BAD_ADDRESS)));
     }
     // SAFETY: nothing uses it any more.
@@ -109,7 +118,7 @@ fn check_what_cannot_start(space: Handle, all: &[u8]) {
         (Limits { memory: 40 * PAGE, ..LIMITS }, Error::OUT_OF_MEMORY),
         (Limits { threads: 0, ..LIMITS }, Error::FULL),
     ] {
-        let result = programs::start(space, PLACE, all, "adder", 0, limits).map(drop);
+        let result = starter.start("adder", 0, limits, Given::default()).map(drop);
         assert_eq!(result, Err(StartError::Kernel(error)));
     }
     assert_eq!(start(all, "adder"), Ok(()), "there is nothing in the way");
@@ -117,9 +126,9 @@ fn check_what_cannot_start(space: Handle, all: &[u8]) {
 }
 
 /// What each program uses counts for its group, and it ends when nobody has it any more.
-fn check_groups(space: Handle, archive: &[u8]) {
+fn check_groups(starter: Starter) {
     let what = FAILS | (GOES_ON as u64) << DETAIL_SHIFT;
-    let child = programs::start(space, PLACE, archive, "probe", what, LIMITS).expect("there is memory");
+    let child = starter.start("probe", what, LIMITS, Given::default()).expect("there is memory");
     let Child { group, process, channel } = child;
     assert_eq!(groups::limit(group.get(), MEMORY), Ok(LIMITS.memory));
     assert_eq!(groups::limit(group.get(), THREADS), Ok(LIMITS.threads));
@@ -292,7 +301,7 @@ fn ask_one(channel: Handle, question: u64, number: u64) -> bool {
     }
 }
 
-fn replace_those_that_fail(seed: u64, own: OwnObjects, archive: &[u8]) {
+fn replace_those_that_fail(seed: u64, own: OwnObjects, starter: Starter) {
     const ENDINGS: u64 = 40;
     let before = open_handles();
     let mut random = Random(seed);
@@ -300,7 +309,7 @@ fn replace_those_that_fail(seed: u64, own: OwnObjects, archive: &[u8]) {
     let mut start = || {
         next += 1;
         let what = FAILS | next << DETAIL_SHIFT;
-        let child = programs::start(own.space, PLACE, archive, "probe", what, LIMITS);
+        let child = starter.start("probe", what, LIMITS, Given::default());
         (next, child.expect("there is memory"))
     };
     let publish = |index: usize, number: u64, channel: Handle| {

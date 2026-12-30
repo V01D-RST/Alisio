@@ -49,7 +49,7 @@ pub fn answer(mut caller: Caller, registers: &mut Registers) -> ControlFlow<()> 
         cpu::wait_for_checks();
         match number {
             EXIT => caller.exit(a),
-            LOG => caller.log(a, b),
+            LOG => caller.log(a, b, c),
             CLOSE => caller.close(a),
             COPY => caller.copy(a, b),
             CREATE_MEMORY => caller.create_memory(a, b),
@@ -161,16 +161,24 @@ impl Caller<'_> {
         Ok(0)
     }
 
-    /// STUB: see `alisio_abi::program::LOG`.
-    fn log(&self, address: u64, len: u64) -> Answer {
+    fn log(&self, machine: u64, address: u64, len: u64) -> Answer {
         if len > LOG_LIMIT {
             return Err(Error::BAD_ARGUMENT);
+        }
+        // The programs of the tests have nobody else to tell.
+        let is_test = cfg!(feature = "qemu") && machine == 0;
+        if !is_test {
+            let pick = |object: &Object| matches!(object, Object::Machine).then_some(());
+            self.process.handles.lock().get(to_handle(machine)?, Rights::WRITE, pick)?;
         }
         let mut text = [0; LOG_LIMIT as usize];
         let text = &mut text[..len as usize];
         self.view.read(address, text)?;
         let text = str::from_utf8(text).map_err(|_| Error::BAD_ARGUMENT)?;
-        println!("{}: {}", self.process.name, OneLine(text));
+        match is_test {
+            true => println!("{}: {}", self.process.name, OneLine(text)),
+            false => println!("{}", OneLine(text)),
+        }
         Ok(0)
     }
 

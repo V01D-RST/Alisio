@@ -4,6 +4,7 @@
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::arch::asm;
+use core::cell::Cell;
 use core::hint::black_box;
 use core::ops::Range;
 use core::sync::atomic::{AtomicU64, Ordering};
@@ -30,6 +31,9 @@ use crate::{cpus, crash, time};
 pub fn run(test: &str, file: &'static [u8], others: &'static [u8]) {
     let test = match test {
         "failures" => return failures(file, others),
+        "services" => return services(file, others, 0),
+        "deaf-service" => return services(file, others, 1),
+        "absent-services" => return services(file, others, 2),
         "calls" => calls,
         "registers" => registers,
         "faults" => faults,
@@ -683,6 +687,16 @@ fn failures(file: &'static [u8], others: &'static [u8]) {
     without_leaks(5, || run(0));
     without_leaks(1, || all_at_once(1, run));
     println!("self-test: nothing was left of those that failed");
+}
+
+fn services(file: &'static [u8], others: &'static [u8], detail: u64) {
+    let is_first = Cell::new(true);
+    without_leaks(1, || {
+        // It takes a while, and any program leaves the same behind the first time.
+        let (what, detail) = if is_first.take() { (HELLO, 0) } else { (SERVICES, detail) };
+        expect_success(load(file, what, detail).with_others(others).expect("there is memory").run());
+    });
+    println!("self-test: services left nothing behind");
 }
 
 /// Several threads change and copy a space at once. What the CPU would see must be what the kernel
