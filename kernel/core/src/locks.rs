@@ -1,11 +1,35 @@
-//! Values that many can reach, and that only whoever has a certain [`Key`] can use. The key is inside
-//! a lock, so that lock protects them, wherever they are. They can go from one key to another.
+//! The locks that the kernel gives to the logic, and what they protect.
 //!
-//! Each use checks the key. A mistake stops the system, instead of letting two CPUs change the same.
+//! A lock usually has what it protects inside. A [`Shared`] value is somewhere else, where many can
+//! reach it, but only whoever has a certain [`Key`] can use it. The key is inside a lock, so that lock
+//! protects it. It can go from one key to another. Each use checks the key: a mistake stops the
+//! system, instead of letting two CPUs change the same.
 #![allow(unsafe_code)]
 
 use core::cell::UnsafeCell;
+use core::ops::DerefMut;
 use core::sync::atomic::{AtomicUsize, Ordering};
+
+/// The kernel has some, and the tests have others.
+pub trait Locks: Sized {
+    type Lock<T: Send>: Exclusive<T> + Send + Sync;
+
+    /// Before using something that others can change, and that has no lock. Only for tests.
+    fn pause() {}
+}
+
+/// A lock with what it protects inside.
+pub trait Exclusive<T> {
+    type Guard<'a>: DerefMut<Target = T>
+    where
+        Self: 'a;
+
+    fn new(value: T) -> Self;
+    /// Waits until nobody else has it.
+    fn lock(&self) -> Self::Guard<'_>;
+}
+
+pub type Guard<'a, W, T> = <<W as Locks>::Lock<T> as Exclusive<T>>::Guard<'a>;
 
 /// It is different from the others because of where it is, so it must take up some room. If it
 /// moves, it loses what it had.

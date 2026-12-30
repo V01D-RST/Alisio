@@ -108,7 +108,7 @@ impl Shared {
         shared.channels.sort_by_key(|[end, _]| Arc::as_ptr(&end.channel).addr());
         let mut waits = shared.waits();
         for (number, importance) in case.importance.iter().enumerate() {
-            let id = ThreadId::for_tests(number as u32);
+            let id = Id(number as u32);
             shared.world.0.importance.lock().unwrap().insert(id, *importance);
             waits.start(&shared.threads[number], id);
         }
@@ -126,7 +126,7 @@ impl Shared {
 
     fn importance(&self) -> String {
         let importance = self.world.0.importance.lock().unwrap();
-        let letter = |number| if importance[&ThreadId::for_tests(number)] == Normal { 'N' } else { 'b' };
+        let letter = |number| if importance[&Id(number)] == Normal { 'N' } else { 'b' };
         (0..self.threads.len() as u32).map(letter).collect()
     }
 

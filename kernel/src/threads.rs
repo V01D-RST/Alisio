@@ -1,7 +1,7 @@
 //! Threads of the kernel. `alisio_kcore::scheduler` decides which one runs on each CPU, and
 //! this obeys: it changes stacks, sets the timers and interrupts the other CPUs.
 //!
-//! The lock is held while a CPU changes from one thread to another, and the new one releases
+//! The lock of a CPU is held while it changes from one thread to another, and the new one releases
 //! it. Until then, no other CPU can touch the thread that is leaving, nor its stack.
 
 use alloc::collections::TryReserveError;
@@ -10,31 +10,51 @@ use core::ops::Range;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use alisio_arch::{context, cpu};
+use alisio_kcore::locks::Locks;
 pub use alisio_kcore::scheduler::ThreadId;
-use alisio_kcore::scheduler::{Importance, Place, Scheduler};
+use alisio_kcore::scheduler::{Held, Importance, Place, Scheduler, World};
 use alisio_paging::MapError;
 
-use crate::lock::{Guard, Lock};
+use crate::lock::{self, Counted, Counts, Lock};
+use crate::once::Once;
 use crate::program::Presence;
 use crate::{cpus, interrupts, memory, stack, time};
 
-static THREADS: Lock<Option<Threads>> = Lock::new(None);
-/// Ticks of the clock that the CPUs have waited for it.
-static WAITED: AtomicU64 = AtomicU64::new(0);
+/// Its locks can be dropped in any order, so it is only used with interrupts off.
+static SCHEDULER: Once<Scheduler<Kernel>> = Once::new();
+static STACKS: Lock<Stacks> = Lock::new(Stacks { free: Vec::new(), count: 0 });
 
-struct Threads {
-    scheduler: Scheduler<Thread>,
-    /// In the order of their numbers. `None` for those that do not run threads.
-    cpus: Vec<Option<Activity>>,
-    /// Stacks of threads that ended. There is always room here for all of them.
-    free_stacks: Vec<Range<u64>>,
-    stacks: usize,
+struct Stacks {
+    /// Of threads that ended. There is always room here for all of them.
+    free: Vec<Range<u64>>,
+    /// How many there are, in total.
+    count: usize,
+}
+
+struct Kernel;
+
+impl Counts for Kernel {
+    fn waited() -> &'static AtomicU64 {
+        static WAITED: AtomicU64 = AtomicU64::new(0);
+        &WAITED
+    }
+}
+
+impl Locks for Kernel {
+    type Lock<T: Send> = Counted<T, Self>;
+}
+
+impl World for Kernel {
+    type Thread = Thread;
+    type Cpu = Activity;
 }
 
 struct Thread {
     /// Where [`context::switch`] left it, if it is not running.
     stack_pointer: u64,
     stack: Range<u64>,
+    /// It only has to stop using its stack.
+    has_ended: bool,
     /// Who waits until it ends.
     joiner: Option<ThreadId>,
     program: Option<ProgramThread>,
@@ -44,8 +64,10 @@ struct Thread {
 #[derive(Clone, Copy)]
 struct ProgramThread(*mut Presence);
 
-// SAFETY: only the CPU that changes the thread uses it, with the lock held.
+// SAFETY: only the CPU where the thread is uses it, with the lock held.
 unsafe impl Send for ProgramThread {}
+// SAFETY: the same.
+unsafe impl Sync for ProgramThread {}
 
 /// What a CPU is really doing: for a moment, it can be different from what was decided.
 #[derive(Default)]
@@ -83,25 +105,26 @@ impl Handle {
 
     /// Waits until the thread ends.
     pub fn join(self) {
-        loop {
-            let mut threads = lock();
-            let this = threads.current();
-            let Some(thread) = threads.scheduler.get_mut(self.0) else { return };
+        let this = current();
+        let is_running = |thread: &mut Thread| {
             thread.joiner = Some(this);
-            block(threads, None);
+            !thread.has_ended
+        };
+        while with(self.0, is_running) == Some(true) {
+            park(None);
         }
     }
 }
 
 /// Ticks of the clock that the CPUs have waited to change something here.
 pub fn waited() -> u64 {
-    WAITED.load(Ordering::Relaxed)
+    Kernel::waited().load(Ordering::Relaxed)
 }
 
-/// Before any CPU runs threads, but after `time::start`.
-pub fn start() {
-    let scheduler = Scheduler::new(time::ticks_in(1000));
-    *THREADS.lock() = Some(Threads { scheduler, cpus: Vec::new(), free_stacks: Vec::new(), stacks: 0 });
+/// Before any CPU runs threads, but after `time::start`. There will be up to this many CPUs.
+pub fn start(cpus: usize) {
+    let scheduler = Scheduler::new(time::ticks_in(1000), cpus);
+    SCHEDULER.set(scheduler.unwrap_or_else(|_| panic!("there must be memory to start")));
 }
 
 /// From here on, this CPU runs threads. The stack that it is using is for when it has none.
@@ -110,15 +133,10 @@ pub fn start() {
 /// Only once in each CPU, after `interrupts::receive` and `time::start_here`, and its timer
 /// must have no other use.
 pub unsafe fn run(place: Place) -> ! {
-    let number = cpus::current().number;
-    let mut threads = lock();
-    if threads.cpus.len() <= number {
-        threads.cpus.resize_with(number + 1, || None);
-    }
-    threads.cpus[number] = Some(Activity::default());
-    let joined = threads.scheduler.join(number, place, cpu::timestamp());
-    joined.expect("there must be memory to start");
-    reschedule(threads);
+    lock::without_interrupts(|| {
+        let (this, now) = (cpus::current().number, cpu::timestamp());
+        reschedule(scheduler().join(this, place, Activity::default(), now, &mut call));
+    });
     loop {
         // Interrupts do all the work: they change to a thread, and come back here when there
         // are none.
@@ -131,15 +149,6 @@ pub unsafe fn run(place: Place) -> ! {
 pub fn spawn<F: FnOnce() + Send + 'static>(importance: Importance, job: F) -> Result<Handle, OutOfMemory> {
     const { assert!(size_of::<F>() <= 1024, "it would take too much of the stack") };
     let stack = new_stack()?;
-    let mut threads = lock();
-    let thread = Thread { stack_pointer: 0, stack: stack.clone(), joiner: None, program: None };
-    let id = match threads.scheduler.add(importance, thread) {
-        Ok(id) => id,
-        Err(e) => {
-            threads.free_stacks.push(stack);
-            return Err(e.into());
-        }
-    };
     // The job goes at the end of the stack, because boxes stop the kernel if there is no
     // memory for them.
     let place = (stack.end - size_of::<F>() as u64) & !(align_of::<F>().max(16) as u64 - 1);
@@ -149,28 +158,39 @@ pub fn spawn<F: FnOnce() + Send + 'static>(importance: Importance, job: F) -> Re
         place.write(job);
         context::prepare(place.cast(), begin::<F>, place)
     };
-    threads.scheduler.get_mut(id).expect("it has just been added").stack_pointer = stack_pointer;
-    threads.wake(id);
-    reschedule(threads);
-    Ok(Handle(id))
+    let thread =
+        Thread { stack_pointer, stack: stack.clone(), has_ended: false, joiner: None, program: None };
+    let added = lock::without_interrupts(|| scheduler().add(importance, thread, cpus::current().number));
+    match added {
+        Ok(id) => {
+            wake(id);
+            Ok(Handle(id))
+        }
+        Err(e) => {
+            // SAFETY: it has just been written there, and no thread will take it.
+            drop(unsafe { place.read() });
+            STACKS.lock().free.push(stack);
+            Err(e.into())
+        }
+    }
 }
 
 /// How many stacks there have been at once, at most: they are kept for other threads.
 #[cfg(feature = "qemu")]
 pub fn stacks() -> usize {
-    lock().stacks
+    STACKS.lock().count
 }
 
 fn new_stack() -> Result<Range<u64>, OutOfMemory> {
-    let mut threads = lock();
-    if let Some(stack) = threads.free_stacks.pop() {
+    let mut stacks = STACKS.lock();
+    if let Some(stack) = stacks.free.pop() {
         return Ok(stack);
     }
-    let number = threads.stacks;
+    let number = stacks.count;
     // They are never unmapped: other CPUs could still remember where they were.
-    threads.free_stacks.try_reserve(number + 1)?;
-    threads.stacks += 1;
-    drop(threads);
+    stacks.free.try_reserve(number + 1)?;
+    stacks.count += 1;
+    drop(stacks);
     let stack = stack::of_thread(number);
     memory::map_stack(&stack)?;
     Ok(stack)
@@ -178,59 +198,69 @@ fn new_stack() -> Result<Range<u64>, OutOfMemory> {
 
 /// The first code of each thread.
 extern "sysv64" fn begin<F: FnOnce()>(job: *mut F) -> ! {
-    // SAFETY: whoever changed to this thread left it locked, with interrupts off. They have
-    // handlers. The job is where `spawn` left it, only for this thread.
+    // SAFETY: this comes from `context::switch`, and interrupts have handlers. The job is where
+    // `spawn` left it, only for this thread.
     let job = unsafe {
-        THREADS.unlock(true);
+        arrive();
+        cpu::enable_interrupts();
         job.read()
     };
     job();
-    let mut threads = lock();
-    let thread = threads.scheduler.exit(cpus::current().number, cpu::timestamp());
-    // This is still using the stack, but nobody can take it until the lock is released.
-    threads.free_stacks.push(thread.stack);
-    if let Some(joiner) = thread.joiner {
-        threads.wake(joiner);
+    let end = |thread: &mut Thread| {
+        thread.has_ended = true;
+        thread.joiner.take()
+    };
+    if let Some(joiner) = with(current(), end).expect("it is running") {
+        wake(joiner);
     }
-    reschedule(threads);
+    lock::without_interrupts(|| {
+        let this = cpus::current();
+        let (thread, held) = scheduler().exit(this.number, cpu::timestamp(), &mut call);
+        // This is still using it, so whoever comes next will give it back.
+        this.ended_stack.store(thread.stack.start, Ordering::Relaxed);
+        reschedule(held);
+    });
     unreachable!("a thread that had ended is running");
 }
 
 /// The thread that is running this.
 pub fn current() -> ThreadId {
-    lock().current()
+    let running = lock::without_interrupts(|| scheduler().look(cpus::current().number).running());
+    running.expect("this is not a thread")
 }
 
 /// Blocks this thread until [`wake`], or until that time if there is one. It can also return
 /// for no reason, so what it waits for must be checked again. If the wake-up came before
 /// this, it returns at once.
 pub fn park(until: Option<u64>) {
-    block(lock(), until);
+    lock::without_interrupts(|| {
+        reschedule(scheduler().block(cpus::current().number, until, cpu::timestamp(), &mut call));
+    });
 }
 
 /// Ends the current [`park`] of a thread or, if it is not in one, the next.
 pub fn wake(id: ThreadId) {
-    let mut threads = lock();
-    threads.wake(id);
-    reschedule(threads);
+    if wake_soon(id) {
+        look_again();
+    }
 }
 
 /// Like [`wake`], for when something else is locked. Returns whether this CPU has to
 /// [`look_again`] once nothing is.
 pub fn wake_soon(id: ThreadId) -> bool {
-    lock().change(|scheduler, now, call| scheduler.wake(id, now, call))
+    change(|scheduler, this, now, call| scheduler.wake(id, this, now, call))
 }
 
 /// The same, to change what a thread is worth.
 pub fn set_importance(id: ThreadId, importance: Importance) -> bool {
-    lock().change(|scheduler, now, call| scheduler.set_importance(id, importance, now, call))
+    change(|scheduler, _, now, call| scheduler.set_importance(id, importance, now, call))
 }
 
 /// Something may have changed for this CPU.
 pub fn look_again() {
-    let mut threads = lock();
-    threads.look_again();
-    reschedule(threads);
+    lock::without_interrupts(|| {
+        reschedule(scheduler().update(cpus::current().number, cpu::timestamp(), &mut call));
+    });
 }
 
 pub fn sleep(microseconds: u64) {
@@ -247,18 +277,26 @@ pub fn sleep(microseconds: u64) {
 /// `presence` must be valid, and not used in any other way while interrupts are on, until
 /// [`leave_program`]. Its tables must have all of the kernel.
 pub unsafe fn enter_program(presence: *mut Presence) {
-    let mut threads = lock();
-    threads.current_thread().program = Some(ProgramThread(presence));
     // SAFETY: promised by the caller.
-    unsafe { use_tables_of(Some(ProgramThread(presence))) };
+    unsafe { change_program(Some(ProgramThread(presence))) };
 }
 
 /// This thread does not run a program any more, and does not use its tables.
 pub fn leave_program() {
-    let mut threads = lock();
-    threads.current_thread().program = None;
-    // SAFETY: they are the kernel's.
-    unsafe { use_tables_of(None) };
+    // SAFETY: the tables will be those of the kernel.
+    unsafe { change_program(None) };
+}
+
+/// # Safety
+/// As in [`enter_program`].
+unsafe fn change_program(program: Option<ProgramThread>) {
+    lock::without_interrupts(|| {
+        let mut held = scheduler().look(cpus::current().number);
+        let this = held.running().expect("this is not a thread");
+        held.thread(this).expect("it is running").program = program;
+        // SAFETY: promised by the caller.
+        unsafe { use_tables_of(program) };
+    });
 }
 
 /// Changes to the page tables of the thread that is about to run, if they are different.
@@ -283,110 +321,63 @@ unsafe fn use_tables_of(program: Option<ProgramThread>) {
 /// Something may have changed for this CPU: its timer went off, or another CPU says so.
 /// Only from the handler of that interrupt.
 pub fn on_interrupt(is_timer: bool) {
-    let mut threads = THREADS.lock_and_count(&WAITED);
-    let number = cpus::current().number;
-    let Some(state) = &mut *threads else { return };
-    let Some(Some(activity)) = state.cpus.get_mut(number) else { return };
+    // They can arrive before this CPU, or any of them, runs threads.
+    let Some(scheduler) = SCHEDULER.get() else { return };
+    let mut held = scheduler.update(cpus::current().number, cpu::timestamp(), &mut call);
+    let Some(activity) = held.own() else { return };
     #[cfg(feature = "qemu")]
     crate::selftest::INTERRUPTS.fetch_add(1, Ordering::Relaxed);
     if is_timer {
         activity.alarm = None;
     }
-    state.scheduler.update(number, cpu::timestamp(), &mut |cpu| call(cpu, number));
-    reschedule(Started(threads));
+    reschedule(held);
 }
 
-/// [`THREADS`] after [`start`].
-struct Started<'a>(Guard<'a, Option<Threads>>);
-
-fn lock() -> Started<'static> {
-    let threads = THREADS.lock_and_count(&WAITED);
-    assert!(threads.is_some(), "threads have not started");
-    Started(threads)
+fn scheduler() -> &'static Scheduler<Kernel> {
+    SCHEDULER.get().expect("threads have not started")
 }
 
-impl core::ops::Deref for Started<'_> {
-    type Target = Threads;
-    fn deref(&self) -> &Threads {
-        self.0.as_ref().expect("it was checked before")
-    }
+/// Changes something of a thread. `None` if it does not exist any more.
+fn with<R>(id: ThreadId, job: impl FnOnce(&mut Thread) -> R) -> Option<R> {
+    lock::without_interrupts(|| scheduler().with(id, job))
 }
 
-impl core::ops::DerefMut for Started<'_> {
-    fn deref_mut(&mut self) -> &mut Threads {
-        self.0.as_mut().expect("it was checked before")
-    }
+/// Makes a CPU look at what was decided for it. If it is this one, once it receives interrupts.
+fn call(cpu: usize) {
+    interrupts::wake(cpus::get(cpu).apic_id());
 }
 
-/// Makes `cpu` look at what was decided for it, unless it is this one.
-fn call(cpu: usize, this: usize) {
-    if cpu != this {
-        interrupts::wake(cpus::get(cpu).apic_id());
-    }
-}
-
-impl Threads {
-    fn current_thread(&mut self) -> &mut Thread {
-        let id = self.current();
-        self.scheduler.get_mut(id).expect("it is running")
-    }
-
-    fn current(&self) -> ThreadId {
-        let activity = self.cpus[cpus::current().number].as_ref();
-        activity.and_then(|activity| activity.running).expect("this is not a thread")
-    }
-
-    fn wake(&mut self, id: ThreadId) {
-        if self.change(|scheduler, now, call| scheduler.wake(id, now, call)) {
-            self.look_again();
-        }
-    }
-
-    /// Changes something that can matter to several CPUs, and tells the others. Returns whether
-    /// this one has to look again too. What it runs does not change until then.
-    fn change(&mut self, job: impl FnOnce(&mut Scheduler<Thread>, u64, &mut dyn FnMut(usize))) -> bool {
+/// Changes something that can matter to several CPUs, and tells the others. Returns whether
+/// this one has to look again too. What it runs does not change until then.
+fn change(job: impl FnOnce(&Scheduler<Kernel>, usize, u64, &mut dyn FnMut(usize))) -> bool {
+    lock::without_interrupts(|| {
         let this = cpus::current().number;
         let mut this_too = false;
-        job(&mut self.scheduler, cpu::timestamp(), &mut |cpu| {
-            this_too |= cpu == this;
-            call(cpu, this);
-        });
+        let mut call_others = |cpu| if cpu == this { this_too = true } else { call(cpu) };
+        job(scheduler(), this, cpu::timestamp(), &mut call_others);
         this_too
-    }
-
-    /// What this CPU runs can be another thread, so [`reschedule`] must follow before anything is
-    /// unlocked.
-    fn look_again(&mut self) {
-        let this = cpus::current().number;
-        self.scheduler.update(this, cpu::timestamp(), &mut |cpu| call(cpu, this));
-    }
+    })
 }
 
-fn block(mut threads: Started, until: Option<u64>) {
-    threads.scheduler.block(cpus::current().number, until, cpu::timestamp());
-    reschedule(threads);
-}
-
-/// Makes this CPU do what was decided for it. Returns when this thread runs again, perhaps on
-/// another CPU.
-fn reschedule(mut threads: Started) {
+/// Makes this CPU, whose lock is `held`, do what was decided for it. Only with interrupts off. It
+/// returns when this thread runs again, perhaps on another CPU.
+fn reschedule(mut held: Held<'static, Kernel>) {
     let this = cpus::current();
-    let Threads { scheduler, cpus, .. } = &mut *threads;
+    let (alarm, next) = (held.alarm(), held.running());
     // The first CPU starts threads before it runs them.
-    let Some(Some(activity)) = cpus.get_mut(this.number) else { return };
-    let alarm = scheduler.alarm(this.number);
+    let Some(activity) = held.own() else { return };
     if activity.alarm != alarm {
         activity.alarm = alarm;
         time::set_alarm(alarm);
     }
-    let next = scheduler.running(this.number);
     let previous = core::mem::replace(&mut activity.running, next);
     if next == previous {
         return;
     }
+    let (idle, idle_stack_pointer) = (&raw mut activity.idle_stack_pointer, activity.idle_stack_pointer);
     let mut nowhere = 0; // for a thread that has ended
-    let from = match previous.map(|id| scheduler.get_mut(id)) {
-        None => &raw mut activity.idle_stack_pointer,
+    let from = match previous.map(|id| held.thread(id)) {
+        None => idle,
         Some(Some(thread)) => {
             if let Some(program) = thread.program {
                 // SAFETY: the thread is still on this CPU, and interrupts are off.
@@ -397,21 +388,36 @@ fn reschedule(mut threads: Started) {
         Some(None) => &raw mut nowhere,
     };
     let (to, stack_start, program) = match next {
-        None => (activity.idle_stack_pointer, this.stacks.main.start, None),
+        None => (idle_stack_pointer, this.stacks.main.start, None),
         Some(id) => {
-            let thread = scheduler.get_mut(id).expect("only threads that exist are chosen");
+            let thread = held.thread(id).expect("a CPU only runs the threads that it has");
             (thread.stack_pointer, thread.stack.start, thread.program)
         }
     };
     this.stack_start.store(stack_start, Ordering::Relaxed);
     // SAFETY: `enter_program` was told so.
     unsafe { use_tables_of(program) };
-    let interrupts_were_on = threads.0.leave_locked();
-    // SAFETY: both pointers are inside the lock, and it is held until this has finished with
+    held.into_guard().leave_locked();
+    // SAFETY: both pointers are protected by the lock, which is held until this has finished with
     // them. Each stack pointer is used once: before the next time, the thread leaves another.
-    // The lock is held by this CPU, which may not be the one that was running this before.
     unsafe {
         context::switch(from, to);
-        THREADS.unlock(interrupts_were_on);
+        arrive();
+    }
+}
+
+/// Whoever comes to a CPU does what the thread that left it could not do.
+///
+/// # Safety
+/// Only right after [`context::switch`].
+unsafe fn arrive() {
+    // It may not be the one where this was before.
+    let this = cpus::current();
+    // SAFETY: whoever changed to this left it locked, in this CPU.
+    unsafe { scheduler().lock_of(this.number).unlock(false) };
+    let ended = this.ended_stack.load(Ordering::Relaxed);
+    if ended != 0 {
+        this.ended_stack.store(0, Ordering::Relaxed);
+        STACKS.lock().free.push(stack::starting_at(ended));
     }
 }

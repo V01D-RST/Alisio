@@ -10,6 +10,10 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::Mutex;
 use std::{boxed::Box, vec};
 
+/// Which thread it is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct Id(u32);
+
 /// What a message can carry here.
 #[derive(Clone)]
 enum Thing {
@@ -23,14 +27,22 @@ struct Fake(Arc<Computer>);
 
 #[derive(Default)]
 struct Computer {
-    woken: Mutex<Vec<ThreadId>>,
-    importance: Mutex<HashMap<ThreadId, Importance>>,
+    woken: Mutex<Vec<Id>>,
+    importance: Mutex<HashMap<Id, Importance>>,
     memory: Mutex<HashMap<u64, u64>>,
+}
+
+impl Locks for Fake {
+    type Lock<T: Send> = interleavings::Lock<T>;
+
+    fn pause() {
+        interleavings::pause();
+    }
 }
 
 impl World for Fake {
     type Object = Thing;
-    type Lock<T: Send> = interleavings::Lock<T>;
+    type Thread = Id;
 
     fn as_reply(object: &Thing) -> Option<&Arc<Reply<Self>>> {
         if let Thing::Reply(reply) = object { Some(reply) } else { None }
@@ -40,30 +52,13 @@ impl World for Fake {
         interleavings::pause();
         self.0.memory.lock().unwrap().get(&place).copied().unwrap_or(0)
     }
-    fn wake(&mut self, thread: ThreadId) {
+    fn wake(&mut self, thread: Id) {
         self.0.woken.lock().unwrap().push(thread);
-        interleavings::wake(thread.slot());
+        interleavings::wake(thread.0 as usize);
     }
-    fn set_importance(&mut self, thread: ThreadId, importance: Importance) {
+    fn set_importance(&mut self, thread: Id, importance: Importance) {
         let before = self.0.importance.lock().unwrap().insert(thread, importance);
         assert_ne!(before, Some(importance), "it already was");
-    }
-    fn pause() {
-        interleavings::pause();
-    }
-}
-
-impl<T> Exclusive<T> for interleavings::Lock<T> {
-    type Guard<'a>
-        = interleavings::Guard<'a, T>
-    where
-        Self: 'a;
-
-    fn new(value: T) -> Self {
-        Self::new(value)
-    }
-    fn lock(&self) -> Self::Guard<'_> {
-        self.lock()
     }
 }
 
@@ -83,7 +78,7 @@ impl Sim {
 
     fn thread(&mut self, importance: Importance) -> Thread {
         let thread = Arc::new(Waiter::new(importance));
-        let id = ThreadId::for_tests(self.threads);
+        let id = Id(self.threads);
         self.threads += 1;
         self.set_importance(id, importance);
         self.waits.start(&thread, id);
@@ -91,7 +86,7 @@ impl Sim {
     }
 
     /// How it is before anybody lends it anything.
-    fn set_importance(&self, id: ThreadId, importance: Importance) {
+    fn set_importance(&self, id: Id, importance: Importance) {
         self.waits.world.0.importance.lock().unwrap().insert(id, importance);
     }
 
@@ -126,7 +121,7 @@ impl Sim {
     }
 
     /// Those that have been woken up since the last time.
-    fn woken(&mut self) -> Vec<ThreadId> {
+    fn woken(&mut self) -> Vec<Id> {
         core::mem::take(&mut self.waits.world.0.woken.lock().unwrap())
     }
 
@@ -134,7 +129,7 @@ impl Sim {
         self.importance_of(thread.state.lock().id.unwrap())
     }
 
-    fn importance_of(&self, id: ThreadId) -> Importance {
+    fn importance_of(&self, id: Id) -> Importance {
         self.waits.world.0.importance.lock().unwrap()[&id]
     }
 
@@ -226,7 +221,7 @@ fn an_event_that_clears_by_itself_is_for_one_thread() {
     sim.park(&a, vec![on(&event)]);
     sim.park(&b, vec![on(&event)]);
     sim.waits.signal(&event);
-    assert_eq!(sim.woken(), [ThreadId::for_tests(0)], "the first one that came");
+    assert_eq!(sim.woken(), [Id(0)], "the first one that came");
     assert_ready(sim.outcome(&a), 0);
     assert_outcome!(sim.outcome(&b), None);
     sim.waits.signal(&event);
@@ -311,7 +306,7 @@ fn who_gives_up_does_not_take_anything_later() {
     sim.park(&b, vec![on(&events[1])]);
     assert_outcome!(sim.give_up(&a), Some(Outcome::TimedOut));
     sim.waits.signal(&events[1]);
-    assert_eq!(sim.woken(), [ThreadId::for_tests(1)]);
+    assert_eq!(sim.woken(), [Id(1)]);
     sim.waits.signal(&events[0]);
     assert_eq!(sim.woken(), []);
     // If both things happen, what it was waiting for counts.
@@ -394,7 +389,7 @@ fn a_message_goes_to_who_has_waited_the_longest() {
     sim.park(&watcher, vec![Element::Message(right.clone())]);
     sim.send(&left, 1).unwrap();
     sim.send(&left, 2).unwrap();
-    assert_eq!(sim.woken(), [0, 1].map(ThreadId::for_tests), "there was nothing left to see");
+    assert_eq!(sim.woken(), [0, 1].map(Id), "there was nothing left to see");
     assert_number(sim.outcome(&b), 2);
     assert_number(sim.outcome(&a), 1);
     sim.send(&left, 3).unwrap();
@@ -527,7 +522,7 @@ fn words_wake_up_only_those_that_wait_for_them() {
     assert_eq!(sim.waits.wake(Word { memory: 2, offset: 8 }, 10, Owner::Thread(None)), 0);
     assert_eq!(sim.waits.wake(word(8), 0, Owner::Thread(None)), 0);
     assert_eq!(sim.waits.wake(word(8), 2, Owner::Thread(None)), 2);
-    assert_eq!(sim.woken(), [0, 1].map(ThreadId::for_tests), "in order");
+    assert_eq!(sim.woken(), [0, 1].map(Id), "in order");
     assert_ready(sim.outcome(&a), 0);
     assert_ready(sim.outcome(&b), 1);
     assert_eq!(sim.waits.wake(word(4), 1, Owner::Thread(None)), 0, "it does not wait any more");
@@ -549,9 +544,9 @@ fn waiters_can_be_moved_to_another_word() {
     assert_outcome!(sim.waits.requeue(&value(1), word(2000), 1, 9, nobody()), Err(Changed));
     assert_eq!(sim.woken(), []);
     assert_outcome!(sim.waits.requeue(&value(0), word(2000), 1, 2, nobody()), Ok((1, 2)));
-    assert_eq!(sim.woken(), [ThreadId::for_tests(0)]);
+    assert_eq!(sim.woken(), [Id(0)]);
     assert_eq!(sim.waits.wake(word(8), 9, nobody()), 1);
-    assert_eq!(sim.woken(), [ThreadId::for_tests(3)]);
+    assert_eq!(sim.woken(), [Id(3)]);
     assert_eq!(sim.waits.wake(word(2000), 1, nobody()), 1);
     assert_ready(sim.outcome(&b), 0);
     assert_outcome!(sim.give_up(&c), Some(Outcome::TimedOut));
@@ -579,11 +574,11 @@ fn nobody_is_skipped_when_a_thread_leaves_a_line() {
         sim.give_up(threads[leaves]);
         sim.waits.signal(&other);
         let first = (0..4).find(|i| *i != leaves).unwrap();
-        assert_eq!(sim.woken(), [ThreadId::for_tests(first as u32)]);
+        assert_eq!(sim.woken(), [Id(first as u32)]);
         assert_ready(sim.outcome(threads[first]), 1);
         sim.waits.signal(&one);
         let rest: Vec<_> = (0..4).filter(|i| ![leaves, first].contains(i)).collect();
-        assert_eq!(sim.woken(), [0, 1].map(|i| ThreadId::for_tests(rest[i] as u32)));
+        assert_eq!(sim.woken(), [0, 1].map(|i| Id(rest[i] as u32)));
         rest.iter().for_each(|i| assert_ready(sim.outcome(threads[*i]), 0));
     }
     // With words, which only are there while somebody waits.
@@ -780,7 +775,7 @@ fn a_loan_can_come_before_the_thread() {
     let client = sim.thread(Normal);
     let late = Arc::new(Waiter::new(Background));
     sim.park(&client, vec![same_with_owner(4, 0, &late)]);
-    let id = ThreadId::for_tests(77);
+    let id = Id(77);
     sim.set_importance(id, Background);
     sim.waits.start(&late, id);
     assert_eq!(sim.importance_of(id), Normal);

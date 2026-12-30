@@ -127,7 +127,6 @@ extern "sysv64" fn kernel_main(boot_info: *const BootInfo) -> ! {
     unsafe {
         let apic = interrupts::start(&controllers, processor);
         time::start(processor, acpi_clock, apic);
-        threads::start();
         startup::start_all(&controllers, regions, apic);
         program::prepare_this_cpu();
     }

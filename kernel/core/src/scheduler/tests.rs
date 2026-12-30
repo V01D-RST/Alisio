@@ -3,10 +3,35 @@
 extern crate std;
 use super::Importance::{Background, Normal};
 use super::*;
+use crate::interleavings;
 use std::collections::BTreeSet;
+use std::marker::PhantomData;
 use std::{vec, vec::Vec};
 
+mod concurrent;
+
 const MS: u64 = 1_000_000;
+
+/// A kernel that keeps a `T` about each thread.
+struct Fake<T>(PhantomData<T>);
+
+impl<T: 'static> Locks for Fake<T> {
+    type Lock<U: Send> = interleavings::Lock<U>;
+
+    fn pause() {
+        interleavings::pause();
+    }
+}
+
+impl<T: Send + Sync + 'static> World for Fake<T> {
+    type Thread = T;
+    type Cpu = ();
+}
+
+/// With all the CPUs, but none of them has joined.
+fn scheduler<T: Send + Sync + 'static>(cpus: usize) -> Scheduler<Fake<T>> {
+    Scheduler::new(MS, cpus).unwrap()
+}
 
 /// xorshift64, enough to mix things up.
 struct Random(u64);
@@ -33,6 +58,8 @@ enum Habit {
     Job(u64),
     /// The same, but another one like it takes over.
     Relay(u64),
+    /// Work this long, wake up that thread, and a moment later, wait until it does the same.
+    Turns(u64, usize),
 }
 
 struct Thread {
@@ -44,10 +71,15 @@ struct Thread {
     ready_since: Option<u64>,
     longest_wait: u64,
     alive: bool,
+    /// How many times it has been seen in another CPU.
+    moves: u32,
+    cpu: usize,
+    /// Of [`Habit::Turns`], once it has woken up the other one.
+    is_leaving: bool,
 }
 
 struct Machine {
-    scheduler: Scheduler<usize>,
+    scheduler: Scheduler<Fake<usize>>,
     places: Vec<Place>,
     now: u64,
     random: Random,
@@ -56,13 +88,22 @@ struct Machine {
     doing: Vec<Option<usize>>,
     /// Interrupts on their way to each CPU: when they arrive.
     calls: Vec<Option<u64>>,
+    /// How many of them were for another CPU.
+    interrupts: usize,
+    /// The CPU that does everything now.
+    this: usize,
+}
+
+/// The clocks of two CPUs are not exactly the same, and each one reads its own before it has the lock.
+const fn ahead(cpu: usize) -> u64 {
+    [7000, 0, 10_000, 3000][cpu % 4]
 }
 
 impl Machine {
     fn new(places: &[Place]) -> Self {
-        let mut scheduler = Scheduler::new(MS);
+        let scheduler = scheduler(places.len());
         for (cpu, place) in places.iter().enumerate() {
-            scheduler.join(cpu, *place, 0).unwrap();
+            scheduler.join(cpu, *place, (), 0, &mut |_| ());
         }
         Self {
             scheduler,
@@ -72,14 +113,26 @@ impl Machine {
             threads: vec![],
             doing: vec![None; places.len()],
             calls: vec![None; places.len()],
+            interrupts: 0,
+            this: 0,
         }
     }
 
     fn add(&mut self, importance: Importance, habit: Habit) -> usize {
         let number = self.threads.len();
-        let id = self.scheduler.add(importance, number).unwrap();
-        let mut thread =
-            Thread { id, habit, left: 0, got: 0, ready_since: None, longest_wait: 0, alive: true };
+        let id = self.scheduler.add(importance, number, 0).unwrap();
+        let mut thread = Thread {
+            id,
+            habit,
+            left: 0,
+            got: 0,
+            ready_since: None,
+            longest_wait: 0,
+            alive: true,
+            moves: 0,
+            cpu: 0,
+            is_leaving: false,
+        };
         thread.left = self.more_work(habit);
         self.threads.push(thread);
         self.wake(number);
@@ -89,14 +142,16 @@ impl Machine {
     fn more_work(&mut self, habit: Habit) -> u64 {
         match habit {
             Habit::Hog => u64::MAX,
-            Habit::Sleeper(work, _) | Habit::Job(work) | Habit::Relay(work) => work,
+            Habit::Sleeper(work, _) | Habit::Job(work) | Habit::Relay(work) | Habit::Turns(work, _) => work,
             Habit::Restless(work, _) => 1 + self.random.below(work),
         }
     }
 
     fn wake(&mut self, number: usize) {
-        let id = self.threads[number].id;
-        self.with(|scheduler, now, call| scheduler.wake(id, now, call));
+        let Some(Thread { id, .. }) = self.threads.get(number) else { return };
+        let id = *id;
+        let this = self.this;
+        self.with(|scheduler, now, call| scheduler.wake(id, this, now, call));
     }
 
     fn set_importance(&mut self, number: usize, importance: Importance) {
@@ -105,25 +160,30 @@ impl Machine {
     }
 
     /// Runs something that may interrupt CPUs, which takes a while.
-    fn with<R>(&mut self, f: impl FnOnce(&mut Scheduler<usize>, u64, &mut dyn FnMut(usize)) -> R) -> R {
+    fn with<R>(&mut self, f: impl FnOnce(&Scheduler<Fake<usize>>, u64, &mut dyn FnMut(usize)) -> R) -> R {
         let (calls, random, now) = (&mut self.calls, &mut self.random, self.now);
         let mut call = |cpu: usize| {
+            self.interrupts += usize::from(cpu != self.this);
             let arrival = now + 1000 + random.below(20_000);
             calls[cpu] = Some(calls[cpu].map_or(arrival, |earlier| earlier.min(arrival)));
         };
-        let result = f(&mut self.scheduler, now, &mut call);
+        let result = f(&self.scheduler, now + ahead(self.this), &mut call);
         self.note_who_waits();
         result
     }
 
     fn decided(&mut self, cpu: usize) -> Option<usize> {
-        let id = self.scheduler.running(cpu)?;
-        Some(*self.scheduler.get_mut(id).expect("it exists"))
+        let id = self.scheduler.look(cpu).running()?;
+        Some(self.scheduler.with(id, |number| *number).expect("it exists"))
     }
 
     /// The CPU does what was decided for it.
     fn obey(&mut self, cpu: usize) {
         self.doing[cpu] = self.decided(cpu);
+        if let Some(thread) = self.doing[cpu] {
+            let thread = &mut self.threads[thread];
+            thread.moves += u32::from(core::mem::replace(&mut thread.cpu, cpu) != cpu);
+        }
         let doing: Vec<_> = self.doing.iter().flatten().collect();
         assert_eq!(doing.iter().collect::<BTreeSet<_>>().len(), doing.len(), "in two CPUs: {doing:?}");
     }
@@ -158,7 +218,7 @@ impl Machine {
         while self.now < end {
             let next_event = |cpu: usize| {
                 let work_ends = self.doing[cpu].map(|t| self.now.saturating_add(self.threads[t].left));
-                [self.calls[cpu], self.scheduler.alarm(cpu), work_ends].into_iter().flatten().min()
+                [self.calls[cpu], self.scheduler.look(cpu).alarm(), work_ends].into_iter().flatten().min()
             };
             let events = (0..self.places.len()).filter_map(|cpu| Some((next_event(cpu)?, cpu)));
             let (time, cpu) = events.min().unwrap_or((end, 0));
@@ -173,15 +233,17 @@ impl Machine {
             if time >= end {
                 break;
             }
+            self.this = cpu;
             match self.doing[cpu] {
                 Some(number) if self.threads[number].left == 0 => self.finish_work(cpu, number),
                 _ => {
                     self.calls[cpu] = None;
-                    self.with(|scheduler, now, call| scheduler.update(cpu, now, call));
+                    self.with(|scheduler, now, call| drop(scheduler.update(cpu, now, call)));
                 }
             }
             self.obey(cpu);
         }
+        concurrent::check(&self.scheduler);
     }
 
     fn finish_work(&mut self, cpu: usize, number: usize) {
@@ -189,7 +251,7 @@ impl Machine {
         // An interrupt could have arrived first, and this thread could have lost its CPU.
         if self.decided(cpu) != Some(number) {
             self.threads[number].left = 1;
-            return self.with(|scheduler, now, call| scheduler.update(cpu, now, call));
+            return self.with(|scheduler, now, call| drop(scheduler.update(cpu, now, call)));
         }
         self.threads[number].left = self.more_work(habit);
         let sleep = match habit {
@@ -200,12 +262,23 @@ impl Machine {
                 if matches!(habit, Habit::Relay(_)) {
                     self.add(Normal, habit);
                 }
-                assert_eq!(self.with(|scheduler, now, _| scheduler.exit(cpu, now)), number);
+                assert_eq!(self.with(|scheduler, now, call| scheduler.exit(cpu, now, call).0), number);
+                return;
+            }
+            Habit::Turns(work, other) => {
+                if self.threads[number].is_leaving {
+                    self.threads[number].is_leaving = false;
+                    self.with(|scheduler, now, call| drop(scheduler.block(cpu, None, now, call)));
+                } else {
+                    (self.threads[number].is_leaving, self.threads[number].left) = (true, work);
+                    self.wake(other);
+                }
                 return;
             }
             Habit::Hog => unreachable!(),
         };
-        assert!(self.with(|scheduler, now, _| scheduler.block(cpu, Some(now + sleep), now)));
+        self.with(|scheduler, now, call| drop(scheduler.block(cpu, Some(now + sleep), now, call)));
+        assert_ne!(self.decided(cpu), Some(number));
     }
 
     fn got(&self, threads: &[usize]) -> Vec<u64> {
@@ -262,7 +335,7 @@ fn threads_that_never_stop_share_the_cpus_fairly() {
         assert!(got.iter().sum::<u64>() > (6_000 * u64::from(cpus) - 1) * MS);
         let longest = machine.threads.iter().map(|t| t.longest_wait).max().unwrap();
         let turns = u64::from(threads.div_ceil(cpus));
-        assert!(longest <= turns * 4 * MS, "{threads} in {cpus}: waited {} us", longest / 1000);
+        assert!(longest <= turns * 4 * MS + 100_000, "{threads} in {cpus}: waited {} us", longest / 1000);
     }
 }
 
@@ -356,7 +429,8 @@ fn a_thread_moves_when_a_better_core_is_left_free() {
         assert_eq!(machine.whereabouts(hog), before);
         machine.run_for(20 * MS);
         assert_eq!(machine.whereabouts(hog), 'P');
-        assert!(machine.threads[hog].longest_wait == 0);
+        // Only until the other CPU came for it.
+        assert!(machine.threads[hog].longest_wait <= 21_000);
     }
     // But a background one stays where it uses less energy.
     let mut machine = Machine::new(&lenovo());
@@ -454,7 +528,8 @@ fn a_thread_can_become_important_at_any_moment() {
         machine.run_for(100 * MS);
         let (got, wait) = (machine.got(&[quiet])[0] - before, machine.threads[quiet].longest_wait);
         assert!((35 * MS..=45 * MS).contains(&got), "round {round}: {} ms", got / MS);
-        assert!(wait <= 10 * MS, "round {round}: it waited {} ms", wait / MS);
+        // It can be the first of the five to have its turn, and the last one the next time.
+        assert!(wait <= 12 * MS, "round {round}: it waited {} ms", wait / MS);
 
         let before = machine.got(&[quiet])[0];
         machine.set_importance(quiet, Background);
@@ -515,18 +590,24 @@ fn a_thread_cannot_save_up_what_it_could_not_use() {
 }
 
 #[test]
-fn a_thread_that_sleeps_a_lot_runs_as_soon_as_it_wakes_up() {
-    let mut machine = Machine::new(&equal(4));
-    for _ in 0..12 {
-        machine.add(Normal, Habit::Hog);
+fn threads_that_sleep_a_lot_run_as_soon_as_they_wake_up() {
+    // Those that wake up at once, perhaps where they all were the last time.
+    for count in 1..=4 {
+        let mut machine = Machine::new(&equal(4));
+        for _ in 0..12 {
+            machine.add(Normal, Habit::Hog);
+        }
+        let sleepers: Vec<_> =
+            (0..count).map(|_| machine.add(Normal, Habit::Sleeper(MS / 2, 20 * MS))).collect();
+        machine.run_for(1000 * MS); // the hogs are in the middle of their turns by now
+        machine.threads.iter_mut().for_each(|thread| thread.longest_wait = 0);
+        machine.run_for(5_000 * MS);
+        for sleeper in sleepers {
+            let Thread { longest_wait, got, .. } = machine.threads[sleeper];
+            assert!(longest_wait <= MS / 10, "{count}: it waited {} us", longest_wait / 1000);
+            assert!(got > 125 * MS);
+        }
     }
-    let sleeper = machine.add(Normal, Habit::Sleeper(MS / 10, 20 * MS));
-    machine.run_for(1000 * MS); // the hogs are in the middle of their turns by now
-    machine.threads[sleeper].longest_wait = 0;
-    machine.run_for(10_000 * MS);
-    let longest = machine.threads[sleeper].longest_wait;
-    assert!(longest <= MS / 10, "it waited {} us", longest / 1000);
-    assert!(machine.got(&[sleeper])[0] > 45 * MS);
 }
 
 /// Sleeping for a moment must not be a way to get more than the others.
@@ -579,8 +660,8 @@ fn a_thread_comes_back_to_the_same_cpu_if_it_can() {
     let mut machine = Machine::new(&hp());
     let sleepers = [0; 3].map(|_| machine.add(Normal, Habit::Restless(MS, 3 * MS)));
     machine.run_for(MS / 10);
-    let ids = sleepers.map(|sleeper| machine.threads[sleeper].id.slot as usize);
-    let cpus = |machine: &Machine| ids.map(|id| machine.scheduler.threads[id].cpu);
+    let ids = sleepers.map(|sleeper| machine.threads[sleeper].id);
+    let cpus = |machine: &Machine| ids.map(|id| machine.scheduler.find(id).unwrap().number);
     let first = cpus(&machine);
     for _ in 0..500 {
         machine.run_for(MS);
@@ -588,31 +669,148 @@ fn a_thread_comes_back_to_the_same_cpu_if_it_can() {
     }
 }
 
+/// The one that has just been woken up does not need another CPU: it is going to have that one at once.
+#[test]
+fn two_threads_that_take_turns_stay_together() {
+    for (hogs, quiet) in [(1, 0), (3, 0), (1, 2), (3, 5)] {
+        let mut machine = Machine::new(&equal(2));
+        for _ in 0..hogs {
+            machine.add(Normal, Habit::Hog);
+        }
+        for _ in 0..quiet {
+            machine.add(Background, Habit::Hog);
+        }
+        let first = machine.threads.len();
+        // The second one cannot be woken up before it exists.
+        let pair = [first + 1, first].map(|other| machine.add(Normal, Habit::Turns(1000, other)));
+        machine.run_for(300 * MS);
+        for thread in pair.map(|number| &machine.threads[number]) {
+            assert!(thread.got > 100 * MS, "{hogs}, {quiet}: {} ms", thread.got / MS);
+            // Sometimes they have to, to be fair with the others.
+            assert!(thread.moves <= 100, "{hogs}, {quiet}: {} moves", thread.moves);
+        }
+    }
+}
+
+/// They do not need each other's CPUs, so they must not interrupt them.
+#[test]
+fn as_many_pairs_as_cpus_do_not_need_interrupts() {
+    for (cpus, pairs) in [(1, 1), (2, 2), (4, 4), (16, 16), (4, 6)] {
+        let mut machine = Machine::new(&equal(cpus));
+        for _ in 0..pairs {
+            let next = machine.threads.len();
+            let _ = [next + 1, next].map(|other| machine.add(Normal, Habit::Turns(1000, other)));
+        }
+        machine.run_for(5 * MS);
+        machine.interrupts = 0;
+        machine.run_for(10 * MS);
+        assert!(machine.interrupts <= 10, "{pairs} in {cpus}: {} interrupts", machine.interrupts);
+    }
+}
+
+/// Two that sleep a lot wake up where they were, one after the other. The CPU of the second one runs the
+/// first one, but the other CPU runs something that deserves it less.
+#[test]
+fn a_thread_that_wakes_up_goes_where_it_is_worth_more() {
+    let scheduler = scheduler(2);
+    let join = |cpu| drop(scheduler.join(cpu, equal(2)[cpu], (), 0, &mut |_| ()));
+    let wake_up_at = [58 * MS, 58 * MS + 1];
+    join(0);
+    let sleepers = wake_up_at.map(|until| {
+        let sleeper = scheduler.add(Normal, (), 0).unwrap();
+        scheduler.wake(sleeper, 0, 0, &mut |_| ());
+        scheduler.block(0, Some(until), 0, &mut |_| ());
+        sleeper
+    });
+    join(1);
+    for cpu in [0, 1, 0] {
+        let hog = scheduler.add(Normal, (), cpu).unwrap();
+        scheduler.wake(hog, cpu, 0, &mut |_| ());
+    }
+    for turn in 1..20 {
+        for cpu in 0..2 {
+            scheduler.update(cpu, turn * 3 * MS, &mut |_| ());
+        }
+    }
+    let mut called = vec![];
+    for now in wake_up_at {
+        scheduler.update(0, now, &mut |cpu| called.push(cpu));
+    }
+    assert_eq!(called, [1]);
+    scheduler.update(1, wake_up_at[1], &mut |_| ());
+    assert_eq!([0, 1].map(|cpu| running(&scheduler, cpu)), sleepers.map(Some));
+}
+
+/// Whoever made it important is waiting for it.
+#[test]
+fn a_waiting_thread_that_becomes_important_runs_at_once() {
+    let scheduler = scheduler(1);
+    scheduler.join(0, equal(1)[0], (), 0, &mut |_| ());
+    let [hog, quiet] = [0; 2].map(|_| scheduler.add(Background, (), 0).unwrap());
+    for id in [hog, quiet] {
+        scheduler.wake(id, 0, 0, &mut |_| ());
+    }
+    assert_eq!((running(&scheduler, 0), scheduler.is_ready(quiet)), (Some(hog), true));
+    let mut called = vec![];
+    scheduler.set_importance(quiet, Normal, MS, &mut |cpu| called.push(cpu));
+    assert_eq!(called, [0]);
+    scheduler.update(0, MS + 1000, &mut |_| ());
+    assert_eq!(running(&scheduler, 0), Some(quiet));
+}
+
+/// What a CPU must be doing.
+fn running<T: Send + Sync + 'static>(scheduler: &Scheduler<Fake<T>>, cpu: usize) -> Option<ThreadId> {
+    scheduler.look(cpu).running()
+}
+
+/// Whether the thread of the first CPU does, instead of going on.
+fn blocks<T: Send + Sync + 'static>(scheduler: &Scheduler<Fake<T>>, until: Option<u64>, now: u64) -> bool {
+    let before = running(scheduler, 0);
+    scheduler.block(0, until, now, &mut |_| ()).running() != before
+}
+
+/// The clock of the first CPU is behind that of the one that gives it something to do.
+#[test]
+fn a_thread_can_end_before_it_started() {
+    let scheduler = scheduler(2);
+    for (cpu, place) in equal(2).into_iter().enumerate() {
+        scheduler.join(cpu, place, (), 0, &mut |_| ());
+    }
+    let id = scheduler.add(Normal, (), 0).unwrap();
+    for round in 1..10 {
+        let mut called = vec![];
+        scheduler.wake(id, 1, round * 10_000, &mut |cpu| called.push(cpu));
+        assert_eq!((called, running(&scheduler, 0)), (vec![0], Some(id)));
+        scheduler.update(0, round * 10_000 - 7000, &mut |_| ());
+        assert!(blocks(&scheduler, None, round * 10_000 - 5000));
+    }
+}
+
 /// Being interrupted once does not protect a CPU from the next time.
 #[test]
 fn a_cpu_can_be_called_again() {
-    let mut scheduler = Scheduler::new(MS);
-    let hog = scheduler.add(Normal, ()).unwrap();
-    scheduler.join(0, equal(1)[0], 0).unwrap();
-    scheduler.wake(hog, 0, &mut |_| ());
-    let other = scheduler.add(Normal, ()).unwrap();
-    scheduler.wake(other, 0, &mut |_| ());
+    let scheduler = scheduler(1);
+    let hog = scheduler.add(Normal, (), 0).unwrap();
+    scheduler.join(0, equal(1)[0], (), 0, &mut |_| ());
+    scheduler.wake(hog, 0, 0, &mut |_| ());
+    let other = scheduler.add(Normal, (), 0).unwrap();
+    scheduler.wake(other, 0, 0, &mut |_| ());
     let mut now = 0;
     for round in 0..10 {
-        while scheduler.running(0) != Some(other) {
+        while running(&scheduler, 0) != Some(other) {
             now += 3 * MS;
             scheduler.update(0, now, &mut |_| ());
         }
-        assert!(scheduler.block(0, None, now));
+        assert!(blocks(&scheduler, None, now));
         now += 20 * MS;
         scheduler.update(0, now, &mut |_| ());
         // Somebody else needs the CPU for a while, so that there is something to owe.
         let mut called = 0;
-        scheduler.wake(other, now, &mut |_| called += 1);
+        scheduler.wake(other, 0, now, &mut |_| called += 1);
         assert_eq!(called, 1, "round {round}");
         now += MS / 100;
         scheduler.update(0, now, &mut |_| ());
-        assert_eq!(scheduler.running(0), Some(other), "round {round}");
+        assert_eq!(running(&scheduler, 0), Some(other), "round {round}");
     }
 }
 
@@ -620,75 +818,75 @@ fn a_cpu_can_be_called_again() {
 #[test]
 fn a_wake_up_that_comes_too_early_is_not_lost() {
     let mut called = vec![];
-    let mut scheduler = Scheduler::new(MS);
-    scheduler.join(0, equal(1)[0], 0).unwrap();
-    let id = scheduler.add(Normal, 'a').unwrap();
-    assert_eq!(scheduler.running(0), None);
-    scheduler.wake(id, 0, &mut |cpu| called.push(cpu));
-    assert_eq!((scheduler.running(0), &called[..]), (Some(id), &[0][..]));
-    scheduler.wake(id, 1, &mut |_| panic!("it is awake"));
-    scheduler.wake(id, 2, &mut |_| panic!("it is awake"));
-    assert!(!scheduler.block(0, None, 3), "it was told to go on");
-    assert_eq!(scheduler.running(0), Some(id));
-    assert!(scheduler.block(0, None, 4), "but only once");
-    assert_eq!(scheduler.running(0), None);
-    scheduler.wake(id, 5, &mut |_| ());
-    assert_eq!(scheduler.running(0), Some(id));
+    let scheduler = scheduler(1);
+    scheduler.join(0, equal(1)[0], (), 0, &mut |_| ());
+    let id = scheduler.add(Normal, 'a', 0).unwrap();
+    assert_eq!(running(&scheduler, 0), None);
+    scheduler.wake(id, 0, 0, &mut |cpu| called.push(cpu));
+    assert_eq!((running(&scheduler, 0), &called[..]), (Some(id), &[0][..]));
+    scheduler.wake(id, 0, 1, &mut |_| panic!("it is awake"));
+    scheduler.wake(id, 0, 2, &mut |_| panic!("it is awake"));
+    assert!(!blocks(&scheduler, None, 3), "it was told to go on");
+    assert_eq!(running(&scheduler, 0), Some(id));
+    assert!(blocks(&scheduler, None, 4), "but only once");
+    assert_eq!(running(&scheduler, 0), None);
+    scheduler.wake(id, 0, 5, &mut |_| ());
+    assert_eq!(running(&scheduler, 0), Some(id));
 }
 
 #[test]
 fn sleeping_ends_on_time_or_when_somebody_says_so() {
-    let mut scheduler = Scheduler::new(MS);
-    scheduler.join(0, equal(1)[0], 0).unwrap();
-    let id = scheduler.add(Normal, 'a').unwrap();
-    scheduler.wake(id, 0, &mut |_| ());
-    assert!(!scheduler.block(0, Some(100), 100), "it is already time");
-    assert!(scheduler.block(0, Some(200), 100));
-    assert_eq!((scheduler.running(0), scheduler.alarm(0)), (None, Some(200)));
+    let scheduler = scheduler(1);
+    scheduler.join(0, equal(1)[0], (), 0, &mut |_| ());
+    let id = scheduler.add(Normal, 'a', 0).unwrap();
+    scheduler.wake(id, 0, 0, &mut |_| ());
+    assert!(!blocks(&scheduler, Some(100), 100), "it is already time");
+    assert!(blocks(&scheduler, Some(200), 100));
+    assert_eq!((running(&scheduler, 0), scheduler.look(0).alarm()), (None, Some(200)));
     scheduler.update(0, 199, &mut |_| ());
-    assert_eq!((scheduler.running(0), scheduler.alarm(0)), (None, Some(200)));
+    assert_eq!((running(&scheduler, 0), scheduler.look(0).alarm()), (None, Some(200)));
     scheduler.update(0, 200, &mut |_| ());
-    assert_eq!(scheduler.running(0), Some(id));
+    assert_eq!(running(&scheduler, 0), Some(id));
 
-    assert!(scheduler.block(0, Some(MS), 300));
-    scheduler.wake(id, 400, &mut |_| ());
-    assert_eq!(scheduler.running(0), Some(id));
+    assert!(blocks(&scheduler, Some(MS), 300));
+    scheduler.wake(id, 0, 400, &mut |_| ());
+    assert_eq!(running(&scheduler, 0), Some(id));
     // The time that it was going to sleep until has been forgotten.
-    assert!(scheduler.block(0, None, 500));
-    assert_eq!(scheduler.alarm(0), None);
+    assert!(blocks(&scheduler, None, 500));
+    assert_eq!(scheduler.look(0).alarm(), None);
     scheduler.update(0, 2 * MS, &mut |_| ());
-    assert_eq!(scheduler.running(0), None);
+    assert_eq!(running(&scheduler, 0), None);
 }
 
 #[test]
 fn a_thread_that_ended_is_not_mistaken_for_a_new_one() {
-    let mut scheduler = Scheduler::new(MS);
-    scheduler.join(0, equal(1)[0], 0).unwrap();
-    let old = scheduler.add(Normal, 'a').unwrap();
-    scheduler.wake(old, 0, &mut |_| ());
-    assert_eq!(scheduler.exit(0, 1), 'a');
-    assert_eq!((scheduler.running(0), scheduler.get_mut(old)), (None, None));
-    let new = scheduler.add(Normal, 'b').unwrap();
+    let scheduler = scheduler(1);
+    scheduler.join(0, equal(1)[0], (), 0, &mut |_| ());
+    let old = scheduler.add(Normal, 'a', 0).unwrap();
+    scheduler.wake(old, 0, 0, &mut |_| ());
+    assert_eq!(scheduler.exit(0, 1, &mut |_| ()).0, 'a');
+    assert_eq!((running(&scheduler, 0), scheduler.with(old, |data| *data)), (None, None));
+    let new = scheduler.add(Normal, 'b', 0).unwrap();
     assert_ne!(old, new);
-    scheduler.wake(old, 2, &mut |_| panic!("it does not exist"));
-    assert_eq!((scheduler.running(0), scheduler.get_mut(old)), (None, None));
-    assert_eq!(scheduler.get_mut(new), Some(&mut 'b'));
+    scheduler.wake(old, 0, 2, &mut |_| panic!("it does not exist"));
+    assert_eq!((running(&scheduler, 0), scheduler.with(old, |data| *data)), (None, None));
+    assert_eq!(scheduler.with(new, |data| *data), Some('b'));
     assert!(!scheduler.is_ready(new) && !scheduler.is_ready(old));
 }
 
 /// CPUs join while the system starts, and some numbers may be missing.
 #[test]
 fn only_the_cpus_that_have_joined_are_used() {
-    let mut scheduler = Scheduler::new(MS);
-    let ids = [0; 3].map(|_| scheduler.add(Normal, ()).unwrap());
+    let scheduler = scheduler(10);
+    let ids = [0; 3].map(|_| scheduler.add(Normal, (), 0).unwrap());
     for id in ids {
-        scheduler.wake(id, 0, &mut |_| panic!("there is nobody"));
+        scheduler.wake(id, 0, 0, &mut |_| panic!("there is nobody"));
     }
     assert!(ids.iter().all(|id| scheduler.is_ready(*id)));
-    scheduler.join(3, equal(4)[3], 10).unwrap();
-    assert!(scheduler.running(3).is_some());
-    scheduler.join(1, equal(4)[1], 20).unwrap();
-    assert!(scheduler.running(1).is_some());
-    assert_eq!((scheduler.running(0), scheduler.running(2), scheduler.running(9)), (None, None, None));
+    scheduler.join(3, equal(4)[3], (), 10, &mut |_| ());
+    assert!(running(&scheduler, 3).is_some());
+    scheduler.join(1, equal(4)[1], (), 20, &mut |_| ());
+    assert!(running(&scheduler, 1).is_some());
+    assert_eq!((running(&scheduler, 0), running(&scheduler, 2), running(&scheduler, 9)), (None, None, None));
     assert_eq!(ids.iter().filter(|id| scheduler.is_ready(**id)).count(), 1);
 }

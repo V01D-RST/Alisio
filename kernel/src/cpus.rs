@@ -57,6 +57,8 @@ pub struct PerCpu {
     pub ticks: Ticks,
     /// Where the stack that it is using starts.
     pub stack_start: AtomicU64,
+    /// Where the stack of a thread that has just ended here starts, until nobody uses it. Or 0.
+    pub ended_stack: AtomicU64,
     /// What it had to say when it stopped.
     hardware_error: Lock<Option<HardwareError>>,
 }
@@ -79,6 +81,7 @@ impl PerCpu {
             forget_asked: AtomicU64::new(0),
             forget_done: AtomicU64::new(0),
             ticks: Ticks::new(),
+            ended_stack: AtomicU64::new(0),
             hardware_error: Lock::new(None),
         }
     }

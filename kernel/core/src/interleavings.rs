@@ -27,6 +27,8 @@ use std::string::String;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::vec::Vec;
 
+use crate::locks::Exclusive;
+
 /// Where the threads can give way.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Grain {
@@ -433,6 +435,21 @@ impl<T> Lock<T> {
             here().expect("it was already locked").give_way(State::Locked(self.address()));
         }
         Guard(self, PhantomData)
+    }
+}
+
+impl<T> Exclusive<T> for Lock<T> {
+    type Guard<'a>
+        = Guard<'a, T>
+    where
+        T: 'a;
+
+    fn new(value: T) -> Self {
+        Self::new(value)
+    }
+
+    fn lock(&self) -> Guard<'_, T> {
+        self.lock()
     }
 }
 

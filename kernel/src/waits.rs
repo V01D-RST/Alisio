@@ -6,10 +6,11 @@
 use alloc::sync::Arc;
 use core::sync::atomic::{AtomicU8, AtomicU16, AtomicU32, AtomicU64, Ordering};
 
+use alisio_kcore::locks::{Key, Locks};
 use alisio_kcore::scheduler::{Importance, ThreadId};
-use alisio_kcore::waits::{self, BUCKETS, Bucket, Exclusive, Key, Table, Waits, Word, WordSize, World};
+use alisio_kcore::waits::{self, BUCKETS, Bucket, Table, Waits, Word, WordSize, World};
 
-use crate::lock::{self, Guard, Lock};
+use crate::lock::{self, Counted, Counts};
 use crate::process::{Object, Process};
 use crate::space::word_in_kernel;
 use crate::{threads, time};
@@ -26,33 +27,6 @@ pub type End = waits::End<Threads>;
 
 static TABLE: Table<Threads> =
     Table { buckets: [const { Counted::new(Bucket::new()) }; BUCKETS], loans: Counted::new(Key::new()) };
-/// Ticks of the clock that the CPUs have waited for any of the locks of the logic.
-static WAITED: AtomicU64 = AtomicU64::new(0);
-
-/// A lock of the logic.
-pub struct Counted<T>(Lock<T>);
-
-impl<T> Counted<T> {
-    const fn new(value: T) -> Self {
-        Self(Lock::new(value))
-    }
-}
-
-impl<T> Exclusive<T> for Counted<T> {
-    type Guard<'a>
-        = Guard<'a, T>
-    where
-        T: 'a;
-
-    fn new(value: T) -> Self {
-        Self::new(value)
-    }
-
-    #[track_caller]
-    fn lock(&self) -> Guard<'_, T> {
-        self.0.lock_and_count(&WAITED)
-    }
-}
 
 /// What the logic needs from the rest of the kernel.
 pub struct Threads {
@@ -60,9 +34,20 @@ pub struct Threads {
     look_again: bool,
 }
 
+impl Counts for Threads {
+    fn waited() -> &'static AtomicU64 {
+        static WAITED: AtomicU64 = AtomicU64::new(0);
+        &WAITED
+    }
+}
+
+impl Locks for Threads {
+    type Lock<T: Send> = Counted<T, Self>;
+}
+
 impl World for Threads {
     type Object = Object;
-    type Lock<T: Send> = Counted<T>;
+    type Thread = ThreadId;
 
     fn as_reply(object: &Object) -> Option<&Arc<waits::Reply<Self>>> {
         if let Object::Reply(reply) = object { Some(&reply.0) } else { None }
@@ -93,7 +78,7 @@ impl World for Threads {
 
 /// Ticks of the clock that the CPUs have waited to change something here.
 pub fn waited() -> u64 {
-    WAITED.load(Ordering::Relaxed)
+    Threads::waited().load(Ordering::Relaxed)
 }
 
 /// Runs something that can start or end waits.

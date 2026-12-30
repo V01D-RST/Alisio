@@ -3,8 +3,8 @@
 
 use alloc::sync::Arc;
 
-use super::shared::Key;
 use super::{Entry, Wait, Word, World};
+use crate::locks::Key;
 
 pub struct Line<W: World> {
     first: Option<Spot<W>>,

@@ -8,9 +8,9 @@
 
 use alloc::sync::Arc;
 
-use super::shared::{Key, Shared};
-use super::{Exclusive, Waiter, World};
-use crate::scheduler::{Importance, ThreadId};
+use super::{Waiter, World};
+use crate::locks::{Exclusive, Key, Shared};
+use crate::scheduler::Importance;
 
 /// What a reply or a word knows about loans.
 pub struct Debt<W: World> {
@@ -33,7 +33,7 @@ pub struct Tab<W: World> {
 /// What a thread in the background owes, with the same lock.
 pub struct Credit<W: World> {
     /// While it exists.
-    id: Option<ThreadId>,
+    id: Option<W::Thread>,
     /// How many of the things that others wait for make it important.
     lenders: usize,
     /// Where it lends that.
@@ -132,7 +132,7 @@ impl<W: World> Loans<'_, W> {
     }
 
     /// Somebody could have lent it something before it existed.
-    pub fn start(&mut self, waiter: &Waiter<W>, id: ThreadId) {
+    pub fn start(&mut self, waiter: &Waiter<W>, id: W::Thread) {
         self.with(|loans| {
             let credit = of(&waiter.credit, loans.key);
             credit.id = Some(id);

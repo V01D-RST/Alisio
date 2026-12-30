@@ -25,7 +25,6 @@
 
 mod line;
 mod loans;
-mod shared;
 #[cfg(test)]
 mod tests;
 mod words;
@@ -34,48 +33,32 @@ use alloc::collections::LinkedList;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::fmt;
-use core::ops::DerefMut;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use alisio_abi::program::{MAX_CONDITIONS, MAX_QUEUED, Rights};
 
-use crate::scheduler::{Importance, ThreadId};
+use crate::locks::{Exclusive, Guard, Key, Locks, Shared};
+use crate::scheduler::Importance;
 use line::{Line, Links, Spot};
 use loans::{Credit, Debt, Loans};
-pub use shared::Key;
-use shared::Shared;
 pub use words::{BUCKETS, Bucket, Table};
 
 /// What the kernel does for this.
-pub trait World: Sized {
+pub trait World: Locks {
     /// What a message can carry.
     type Object: Send;
-    type Lock<T: Send>: Exclusive<T> + Send + Sync;
+    /// Which thread it is.
+    type Thread: Copy + Send + Sync;
 
     /// The reply that an object is, if it is one.
     fn as_reply(object: &Self::Object) -> Option<&Arc<Reply<Self>>>;
     /// What a word has now.
     fn read(&self, word: Word, place: u64, size: WordSize) -> u64;
     /// It must look at [`Waits::finish`]. This can be with something locked.
-    fn wake(&mut self, thread: ThreadId);
+    fn wake(&mut self, thread: Self::Thread);
     /// The same.
-    fn set_importance(&mut self, thread: ThreadId, importance: Importance);
-    /// Before using something that others can change, and that has no lock. Only for tests.
-    fn pause() {}
+    fn set_importance(&mut self, thread: Self::Thread, importance: Importance);
 }
-
-/// A lock with what it protects inside.
-pub trait Exclusive<T> {
-    type Guard<'a>: DerefMut<Target = T>
-    where
-        Self: 'a;
-
-    fn new(value: T) -> Self;
-    /// Waits until nobody else has it.
-    fn lock(&self) -> Self::Guard<'_>;
-}
-
-type Guard<'a, W, T> = <<W as World>::Lock<T> as Exclusive<T>>::Guard<'a>;
 
 pub struct Message<W: World> {
     pub bytes: Vec<u8>,
@@ -114,7 +97,7 @@ pub struct Waiter<W: World> {
 
 struct WaiterState<W: World> {
     /// While it exists.
-    id: Option<ThreadId>,
+    id: Option<W::Thread>,
     /// Until [`Waits::finish`].
     wait: Option<Arc<Wait<W>>>,
     status: Status<W>,
@@ -217,7 +200,7 @@ impl<W: World> Wait<W> {
     }
 
     /// Ends it, unless something else did. Returns which thread has to be woken up.
-    fn end(self: &Arc<Self>, outcome: Outcome<W>) -> Option<ThreadId> {
+    fn end(self: &Arc<Self>, outcome: Outcome<W>) -> Option<W::Thread> {
         let mut state = self.waiter.state.lock();
         if !state.is_pending(self) {
             return None;
@@ -236,7 +219,7 @@ impl<W: World> Wait<W> {
         can
     }
 
-    fn conclude(&self, outcome: Outcome<W>) -> Option<ThreadId> {
+    fn conclude(&self, outcome: Outcome<W>) -> Option<W::Thread> {
         let mut state = self.waiter.state.lock();
         state.status = Status::Over(outcome);
         state.id
@@ -553,7 +536,7 @@ impl<'a, W: World> Waits<'a, W> {
     }
 
     /// The thread exists, with its own importance.
-    pub fn start(&mut self, waiter: &Waiter<W>, id: ThreadId) {
+    pub fn start(&mut self, waiter: &Waiter<W>, id: W::Thread) {
         waiter.state.lock().id = Some(id);
         if waiter.own == Importance::Background {
             self.loans().start(waiter, id);
@@ -616,7 +599,7 @@ impl<'a, W: World> Waits<'a, W> {
 
     /// Takes everything if it is all ready. Otherwise, it enters the line of something that is not.
     /// Returns who has to be woken up, if the wait is over because of this.
-    fn try_all(&mut self, wait: &Arc<Wait<W>>, enters: bool) -> Option<ThreadId> {
+    fn try_all(&mut self, wait: &Arc<Wait<W>>, enters: bool) -> Option<W::Thread> {
         let mut held: [_; MAX_CONDITIONS] = [const { None }; MAX_CONDITIONS];
         for (place, index) in held.iter_mut().zip(&wait.locks) {
             *place = Some(Held::new(&wait.entries[usize::from(*index)].element));
@@ -643,7 +626,7 @@ impl<'a, W: World> Waits<'a, W> {
 
     /// Ends a wait with one of its elements, which is ready, unless it was over. Then nothing changes.
     /// Returns who has to be woken up.
-    fn give(&mut self, held: &mut Held<W>, wait: &Arc<Wait<W>>, index: usize) -> Option<ThreadId> {
+    fn give(&mut self, held: &mut Held<W>, wait: &Arc<Wait<W>>, index: usize) -> Option<W::Thread> {
         let (Element::Take(end), Held::Channel(channel)) = (&wait.entries[index].element, &mut *held) else {
             let id = wait.end(Outcome::Ready(index))?;
             held.consume();

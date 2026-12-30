@@ -9,10 +9,12 @@
 
 use core::cell::UnsafeCell;
 use core::hint::spin_loop;
+use core::marker::PhantomData;
 use core::ops::{Deref, DerefMut};
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use alisio_arch::cpu;
+use alisio_kcore::locks::Exclusive;
 
 pub struct Lock<T> {
     /// Odd while it is held. It never goes back, so that those that wait see progress.
@@ -134,6 +136,44 @@ impl<T> Drop for Guard<'_, T> {
     fn drop(&mut self) {
         // SAFETY: this is the guard, and it ends here.
         unsafe { self.lock.unlock(self.interrupts_were_on) };
+    }
+}
+
+/// Where some locks add how long the CPUs have waited for them.
+pub trait Counts {
+    /// In ticks of the clock.
+    fn waited() -> &'static AtomicU64;
+}
+
+/// A lock for the logic of `alisio_kcore`.
+pub struct Counted<T, C>(Lock<T>, PhantomData<fn() -> C>);
+
+impl<T, C> Counted<T, C> {
+    pub const fn new(value: T) -> Self {
+        Self(Lock::new(value), PhantomData)
+    }
+
+    /// # Safety
+    /// As in [`Lock::unlock`].
+    pub unsafe fn unlock(&self, interrupts_were_on: bool) {
+        // SAFETY: promised by the caller.
+        unsafe { self.0.unlock(interrupts_were_on) };
+    }
+}
+
+impl<T, C: Counts> Exclusive<T> for Counted<T, C> {
+    type Guard<'a>
+        = Guard<'a, T>
+    where
+        Self: 'a;
+
+    fn new(value: T) -> Self {
+        Self::new(value)
+    }
+
+    #[track_caller]
+    fn lock(&self) -> Guard<'_, T> {
+        self.0.lock_and_count(C::waited())
     }
 }
 

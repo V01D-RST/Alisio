@@ -9,8 +9,8 @@ use core::sync::atomic::Ordering;
 
 use super::line::{Line, Spot};
 use super::loans::Debt;
-use super::shared::Key;
-use super::{Changed, Element, Exclusive, Outcome, Owner, Wait, Waiter, Waits, Word, World};
+use super::{Changed, Element, Outcome, Owner, Wait, Waiter, Waits, Word, World};
+use crate::locks::{Exclusive, Key};
 
 /// Two words that are not the same share a lock once in as many times as this.
 pub const BUCKETS: usize = 256;
