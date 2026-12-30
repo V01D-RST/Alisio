@@ -6,7 +6,6 @@ use super::*;
 use crate::interleavings::{Grain, Job, Reason, operation, outcomes, park, shared_locks};
 use std::boxed::Box;
 use std::cell::Cell;
-use std::format;
 use std::string::String;
 
 #[derive(Clone, Copy, Debug)]
@@ -20,6 +19,8 @@ enum Action {
     Worth(usize, Importance),
     Start(usize),
     Exit,
+    /// There will be no more threads in this group.
+    Close(usize),
 }
 use Action::*;
 
@@ -32,6 +33,10 @@ struct Computer {
     /// How far each one has got.
     next: Vec<Cell<usize>>,
     ids: Vec<Cell<Option<ThreadId>>>,
+    /// The group of each thread, and those that there are. The first one means none.
+    groups: Vec<usize>,
+    shares: Vec<ShareId>,
+    is_closed: Vec<Cell<bool>>,
     /// Somebody has woken up this thread since it last did anything.
     is_owed: Vec<Cell<bool>>,
     /// What each CPU is really doing.
@@ -50,11 +55,19 @@ impl Computer {
     /// Each CPU starts with the thread that has its number, if there is one. The rest are blocked, one in
     /// each CPU.
     fn new(places: &[Place], threads: &[(Importance, &[Action])]) -> Self {
-        let this = Self {
+        Self::in_groups(places, threads, &vec![0; threads.len()])
+    }
+
+    /// The same, with the group of each thread.
+    fn in_groups(places: &[Place], threads: &[(Importance, &[Action])], groups: &[usize]) -> Self {
+        let mut this = Self {
             scheduler: scheduler(places.len() + 1),
             programs: threads.iter().map(|(_, program)| program.to_vec()).collect(),
             next: threads.iter().map(|_| Cell::new(0)).collect(),
             ids: threads.iter().map(|_| Cell::new(None)).collect(),
+            groups: groups.to_vec(),
+            shares: vec![ShareId::NONE],
+            is_closed: (0..=*groups.iter().max().unwrap()).map(|_| Cell::new(false)).collect(),
             is_owed: threads.iter().map(|_| Cell::new(false)).collect(),
             doing: places.iter().map(|_| Cell::new(None)).collect(),
             calls: places.iter().map(|_| Cell::new(false)).collect(),
@@ -66,8 +79,12 @@ impl Computer {
         for (cpu, place) in places.iter().enumerate() {
             this.scheduler.join(cpu, *place, (), 0, &mut |_| ());
         }
+        for _ in 1..this.is_closed.len() {
+            this.shares.push(this.scheduler.add_share().unwrap());
+        }
         for (number, (importance, _)) in threads.iter().enumerate() {
-            let id = this.scheduler.add(*importance, number, number % places.len()).unwrap();
+            let share = this.shares[groups[number]];
+            let id = this.scheduler.add(*importance, share, number, number % places.len()).unwrap();
             this.ids[number].set(Some(id));
         }
         for (cpu, doing) in this.doing.iter().enumerate().take(threads.len()) {
@@ -87,6 +104,7 @@ impl Computer {
             let mut cpu = self.scheduler.find(id).unwrap();
             slot.thread.get_mut(&mut cpu.key).data = None;
             slot.cpu.store(NOWHERE, Ordering::Relaxed);
+            self.scheduler.shares.leave(self.shares[self.groups[*thread]]);
             slot.thread.free(&mut cpu.key);
             self.scheduler.free.lock().push(id.slot);
         }
@@ -184,7 +202,7 @@ impl Computer {
                 }
             }
             Start(other) => {
-                let id = scheduler.add(Normal, other, cpu).unwrap();
+                let id = scheduler.add(Normal, self.shares[self.groups[other]], other, cpu).unwrap();
                 self.ids[other].set(Some(id));
                 scheduler.wake(id, cpu, now, &mut call);
             }
@@ -193,12 +211,25 @@ impl Computer {
                 assert_eq!(Some(number), self.doing[cpu].get());
                 self.obey(cpu, held);
             }
+            Close(group) => {
+                self.is_closed[group].set(true);
+                scheduler.remove_share(self.shares[group]);
+            }
         }
     }
 
     /// Nothing else is going to happen until some time passes.
     fn check(&self) {
         check(&self.scheduler);
+        let is_alive =
+            |id: &Cell<Option<ThreadId>>| id.get().is_some_and(|id| self.scheduler.find(id).is_some());
+        let groups = self.ids.iter().zip(&self.groups).filter(|(id, _)| is_alive(id));
+        let used: BTreeSet<_> = groups.map(|(_, group)| *group).collect();
+        let in_use =
+            (1..self.shares.len()).filter(|group| used.contains(group) || !self.is_closed[*group].get());
+        // They are made all at once.
+        let all = if self.shares.len() == 1 { 0 } else { 63 };
+        assert_eq!(self.scheduler.shares.free() + in_use.count(), all, "groups");
         let mut waiting = 0;
         for (number, id) in self.ids.iter().enumerate() {
             let Some(id) = id.get() else { continue };
@@ -240,19 +271,25 @@ pub fn check<T: Send + Sync + 'static>(scheduler: &Scheduler<Fake<T>>) {
         if let Some(slot) = cpu.running {
             expect(&mut cpu.key, slot, &|state| state == State::Running);
         }
-        for (position, (used, slot)) in cpu.ready.entries().enumerate() {
-            expect(&mut cpu.key, slot, &|state| state == State::Ready);
-            let thread = threads.thread(&mut cpu.key, slot);
-            assert_eq!((thread.used, thread.position), (used, position));
+        let ready = cpu.ready.check(threads, &mut cpu.key);
+        for (part, own, slot) in &ready {
+            expect(&mut cpu.key, *slot, &|state| state == State::Ready);
+            let claim = threads.thread(&mut cpu.key, *slot).claim(0);
+            assert_eq!((claim.part, claim.own), (*part, *own));
         }
-        for (position, (until, slot)) in cpu.sleeping.entries().enumerate() {
+        for (until, slot) in cpu.sleeping.check(threads, &mut cpu.key) {
             expect(&mut cpu.key, slot, &|state| state == State::Sleeping(until));
-            assert_eq!(threads.thread(&mut cpu.key, slot).position, position);
         }
         assert_eq!(scheduler.board.is_free(number), cpu.is_free(), "CPU {number}");
-        assert_eq!(scheduler.board.announced(number), cpu.least_used_ready());
+        let announced = scheduler.board.announced(number);
+        assert_eq!(announced.is_some(), !ready.is_empty());
+        if let Some(claim) = announced {
+            // Not always the first one: what the others of its share have used changes all the time.
+            let is_right = |slot: u32| threads.slot(slot).thread.get(&cpu.key).claim(0) == claim;
+            assert!(cpu.ready.firsts().any(is_right), "{claim:?} waits in CPU {number}");
+        }
         assert!(!cpu.is_free() || !cpu.is_scarce, "nobody waits here");
-        assert_eq!(cpu.waiting.since.is_some(), cpu.ready.first().is_some());
+        assert_eq!(cpu.waiting.since.is_some(), !cpu.ready.is_empty());
         scarce += u32::from(cpu.is_scarce);
     }
     assert_eq!(scheduler.scarce.lock().0, scarce);
@@ -345,6 +382,29 @@ fn a_thread_can_end_while_others_use_it() {
     assert_eq!(found, ["dbc"]);
 }
 
+/// The last one leaves its place to other groups, and that can be anybody.
+#[test]
+fn a_group_ends_while_its_threads_do() {
+    let threads: [(Importance, &[Action]); 4] =
+        [(Normal, &[Exit]), (Normal, &[Exit]), (Normal, &[Start(3), Close(1)]), (Normal, &[Exit])];
+    let setup = || Computer::in_groups(&equal(3), &threads, &[1, 1, 0, 1]).without(&[3]);
+    // The last one starts wherever there is a place for it.
+    let found = explore(2, setup);
+    assert!(found.iter().all(|cpus| cpus.replace('-', "") == "c"), "{found:?}");
+}
+
+/// All of them use the same numbers, and those of its group are not the only ones that wait.
+#[test]
+fn threads_of_several_groups_wait_in_all_the_cpus() {
+    let pass = &[Pass(3 * MS), Pass(3 * MS)];
+    let threads: [(Importance, &[Action]); 6] =
+        [(Normal, &[Wake(3), Wake(4), Wake(5)]), (Normal, pass), HOG, HOG, HOG, (Background, &[Exit])];
+    for groups in [[1, 1, 1, 1, 2, 1], [1, 2, 0, 1, 2, 0]] {
+        let found = explore(1, || Computer::in_groups(&equal(3), &threads, &groups));
+        assert!(found.iter().all(|cpus| !cpus.contains('-')), "{found:?}");
+    }
+}
+
 /// Two CPUs need room for another thread, and there is none.
 #[test]
 fn two_threads_start_when_there_is_no_room() {
@@ -352,7 +412,7 @@ fn two_threads_start_when_there_is_no_room() {
         let threads: [(Importance, &[Action]); 4] = [(Normal, &[Start(2)]), (Normal, &[Start(3)]), HOG, HOG];
         let computer = Computer::new(&equal(2), &threads).without(&[2, 3]);
         while computer.scheduler.free.lock().len() > 1 {
-            computer.scheduler.add(Normal, 99, 0).unwrap();
+            computer.scheduler.add(Normal, ShareId::NONE, 99, 0).unwrap();
         }
         computer
     };
@@ -441,8 +501,10 @@ fn programs_at_random_always_work() {
             .collect();
         let threads: Vec<_> =
             threads.iter().map(|(importance, program)| (*importance, &program[..])).collect();
-        std::println!("seed {seed}: {cpus} CPUs of {:?}, {threads:?}", &places[..cpus]);
-        explore(1, || Computer::new(&places[..cpus], &threads));
+        // Half of the times, there are no groups.
+        let groups: Vec<_> = (0..count).map(|_| (seed % 2 * random.below(3)) as usize).collect();
+        std::println!("seed {seed}: {cpus} CPUs of {:?}, {threads:?} in {groups:?}", &places[..cpus]);
+        explore(1, || Computer::in_groups(&places[..cpus], &threads, &groups));
     }
 }
 

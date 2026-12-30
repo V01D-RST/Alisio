@@ -66,6 +66,7 @@ pub fn be_a_child(what: u64, detail: u64, given: Handle) {
         FAILS => failures::answer_some_and_fail(detail, given),
         groups::WRITES_LATER => groups::write_later(),
         groups::GREEDY => groups::be_greedy(detail, given),
+        groups::BUSY => groups::be_busy(detail, given),
         _ => panic!("nobody knows how to be the child {what}"),
     }
 }

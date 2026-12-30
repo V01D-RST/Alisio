@@ -6,7 +6,7 @@ use super::*;
 use crate::interleavings;
 use std::collections::BTreeSet;
 use std::marker::PhantomData;
-use std::{vec, vec::Vec};
+use std::{format, vec, vec::Vec};
 
 mod concurrent;
 
@@ -64,6 +64,7 @@ enum Habit {
 
 struct Thread {
     id: ThreadId,
+    share: ShareId,
     habit: Habit,
     left: u64,
     /// Time that it has really been running.
@@ -119,10 +120,21 @@ impl Machine {
     }
 
     fn add(&mut self, importance: Importance, habit: Habit) -> usize {
+        self.add_in(ShareId::NONE, importance, habit)
+    }
+
+    /// So many threads that never stop, in a new group.
+    fn group(&mut self, importance: Importance, count: usize) -> (ShareId, Vec<usize>) {
+        let share = self.scheduler.add_share().unwrap();
+        (share, (0..count).map(|_| self.add_in(share, importance, Habit::Hog)).collect())
+    }
+
+    fn add_in(&mut self, share: ShareId, importance: Importance, habit: Habit) -> usize {
         let number = self.threads.len();
-        let id = self.scheduler.add(importance, number, 0).unwrap();
+        let id = self.scheduler.add(importance, share, number, 0).unwrap();
         let mut thread = Thread {
             id,
+            share,
             habit,
             left: 0,
             got: 0,
@@ -263,7 +275,7 @@ impl Machine {
             Habit::Job(_) | Habit::Relay(_) => {
                 self.threads[number].alive = false;
                 if matches!(habit, Habit::Relay(_)) {
-                    self.add(Normal, habit);
+                    self.add_in(self.threads[number].share, Normal, habit);
                 }
                 assert_eq!(self.with(|scheduler, now, call| scheduler.exit(cpu, now, call).0), number);
                 return;
@@ -361,14 +373,17 @@ fn nobody_is_forgotten_whatever_the_threads_do() {
         let mut machine = Machine::new(&places);
         machine.random = Random(seed);
         let hogs: Vec<_> = (0..places.len()).map(|_| machine.add(Normal, Habit::Hog)).collect();
-        for _ in 0..places.len() * 2 {
-            machine.add(Normal, Habit::Restless(2 * MS, 8 * MS));
-            machine.add(Background, Habit::Restless(5 * MS, 5 * MS));
+        let shares = [0; 3].map(|_| machine.scheduler.add_share().unwrap());
+        for number in 0..places.len() * 2 {
+            let share = [ShareId::NONE, shares[0]][number % 2];
+            machine.add_in(share, Normal, Habit::Restless(2 * MS, 8 * MS));
+            machine.add_in(shares[number % 3], Background, Habit::Restless(5 * MS, 5 * MS));
         }
         for _ in 0..200 {
             let work = machine.random.below(20 * MS);
             let importance = if work.is_multiple_of(4) { Background } else { Normal };
-            machine.add(importance, Habit::Job(1 + work));
+            let share = [ShareId::NONE, shares[1], shares[2]][machine.random.below(3) as usize];
+            machine.add_in(share, importance, Habit::Job(1 + work));
             let any = machine.random.below(machine.threads.len() as u64) as usize;
             if any >= hogs.len() {
                 machine.set_importance(any, if work.is_multiple_of(3) { Background } else { Normal });
@@ -376,13 +391,16 @@ fn nobody_is_forgotten_whatever_the_threads_do() {
             let pause = machine.random.below(40 * MS);
             machine.run_for(pause);
         }
-        // Those in the background only get a small share of what is left.
-        machine.run_for(if places.len() < 3 { 3_000 * MS } else { 1_000 * MS });
+        // Those in the background only get a small share of what is left, and those of a group have the
+        // same as one of them alone.
+        machine.run_for(if places.len() < 3 { 6_000 * MS } else { 1_000 * MS });
         let unfinished = machine.threads.iter().filter(|t| t.alive && matches!(t.habit, Habit::Job(_)));
         assert_eq!(unfinished.count(), 0);
+        // In the background, all the threads of a group take turns for a small share of one CPU.
+        let limit = if places.len() == 1 { 4_000 * MS } else { 1_000 * MS };
         for (number, thread) in machine.threads.iter().enumerate() {
             let waits = thread.ready_since.map_or(0, |since| machine.now - since).max(thread.longest_wait);
-            assert!(waits < 1000 * MS, "seed {seed}: thread {number} waited {} ms", waits / MS);
+            assert!(waits < limit, "seed {seed}: thread {number} waited {} ms", waits / MS);
         }
         let got = machine.got(&hogs);
         assert!(spread(&got) <= 30 * MS, "seed {seed}: {got:?}");
@@ -720,14 +738,14 @@ fn a_thread_that_wakes_up_goes_where_it_is_worth_more() {
     let wake_up_at = [58 * MS, 58 * MS + 1];
     join(0);
     let sleepers = wake_up_at.map(|until| {
-        let sleeper = scheduler.add(Normal, (), 0).unwrap();
+        let sleeper = scheduler.add(Normal, ShareId::NONE, (), 0).unwrap();
         scheduler.wake(sleeper, 0, 0, &mut |_| ());
         scheduler.block(0, Some(until), 0, &mut |_| ());
         sleeper
     });
     join(1);
     for cpu in [0, 1, 0] {
-        let hog = scheduler.add(Normal, (), cpu).unwrap();
+        let hog = scheduler.add(Normal, ShareId::NONE, (), cpu).unwrap();
         scheduler.wake(hog, cpu, 0, &mut |_| ());
     }
     for turn in 1..20 {
@@ -749,7 +767,7 @@ fn a_thread_that_wakes_up_goes_where_it_is_worth_more() {
 fn a_waiting_thread_that_becomes_important_runs_at_once() {
     let scheduler = scheduler(1);
     scheduler.join(0, equal(1)[0], (), 0, &mut |_| ());
-    let [hog, quiet] = [0; 2].map(|_| scheduler.add(Background, (), 0).unwrap());
+    let [hog, quiet] = [0; 2].map(|_| scheduler.add(Background, ShareId::NONE, (), 0).unwrap());
     for id in [hog, quiet] {
         scheduler.wake(id, 0, 0, &mut |_| ());
     }
@@ -759,6 +777,208 @@ fn a_waiting_thread_that_becomes_important_runs_at_once() {
     assert_eq!(called, [0]);
     scheduler.update(0, MS + 1000, &mut |_| ());
     assert_eq!(running(&scheduler, 0), Some(quiet));
+}
+
+/// How much of a CPU each one has had, in hundredths.
+fn hundredths(machine: &mut Machine, groups: &[&[usize]], time: u64) -> Vec<u64> {
+    let total = |machine: &Machine| groups.iter().map(|g| machine.got(g).iter().sum::<u64>()).collect();
+    let before: Vec<u64> = total(machine);
+    machine.run_for(time);
+    let after: Vec<u64> = total(machine);
+    after.iter().zip(before).map(|(after, before)| (after - before) * 100 / time).collect()
+}
+
+/// They compete as one thread for each CPU, however many they are.
+#[test]
+fn a_group_does_not_get_more_for_having_more_threads() {
+    // The CPUs, the threads of each group, and what each one must get.
+    let cases: [(u32, &[usize], &[u64]); 8] = [
+        (1, &[100, 1], &[50, 50]),
+        (1, &[40, 4, 10], &[33, 33, 33]),
+        (2, &[100, 1], &[133, 67]),
+        (4, &[300, 1], &[320, 80]),
+        (4, &[200, 8], &[200, 200]),
+        (4, &[100, 2, 1], &[229, 114, 57]),
+        // With fewer threads than CPUs, it is as if there were no groups.
+        (4, &[3, 2], &[240, 160]),
+        (8, &[7, 7, 7], &[267, 267, 267]),
+    ];
+    for (cpus, groups, expected) in cases {
+        for is_first_alone in [false, true] {
+            let mut machine = Machine::new(&equal(cpus));
+            let mut threads: Vec<_> =
+                groups.iter().skip(1).map(|count| machine.group(Normal, *count).1).collect();
+            // It is the same for threads that are in no group, if there are few.
+            if is_first_alone && groups[1..].iter().all(|count| *count <= cpus as usize) {
+                machine = Machine::new(&equal(cpus));
+                threads = groups[1..]
+                    .iter()
+                    .map(|count| (0..*count).map(|_| machine.add(Normal, Habit::Hog)).collect())
+                    .collect();
+            }
+            machine.run_for(100 * MS);
+            // This one comes later, all at once.
+            threads.insert(0, machine.group(Normal, groups[0]).1);
+            machine.run_for(300 * MS);
+            let threads: Vec<&[usize]> = threads.iter().map(|group| &group[..]).collect();
+            let got = hundredths(&mut machine, &threads, 3_000 * MS);
+            let is_right = got.iter().zip(expected).all(|(got, right)| got.abs_diff(*right) <= 3);
+            assert!(is_right, "{groups:?} in {cpus} CPUs: {got:?}, and not {expected:?}");
+        }
+    }
+}
+
+#[test]
+fn the_threads_of_a_group_share_what_it_gets() {
+    for (places, count) in [(equal(1), 10), (equal(4), 30), (hp(), 40), (lenovo(), 50)] {
+        let mut machine = Machine::new(&places);
+        let (_, many) = machine.group(Normal, count);
+        machine.group(Normal, 3);
+        machine.run_for(6_000 * MS);
+        let got = machine.got(&many);
+        assert!(spread(&got) <= 15 * MS, "{count} in {}: {got:?}", places.len());
+    }
+}
+
+/// Each one ends before it has paid for its time, but the group pays.
+#[test]
+fn many_short_threads_in_a_row_do_not_give_a_group_more() {
+    for (cpus, work) in [(1, MS / 10), (1, MS), (4, MS / 10), (4, MS), (4, 5 * MS)] {
+        let mut machine = Machine::new(&equal(cpus));
+        let share = machine.scheduler.add_share().unwrap();
+        for _ in 0..5 * cpus {
+            machine.add_in(share, Normal, Habit::Relay(work));
+        }
+        let (_, alone) = machine.group(Normal, 1);
+        machine.run_for(300 * MS);
+        let got = hundredths(&mut machine, &[&alone], 2_000 * MS)[0];
+        let fair = 100 * u64::from(cpus) / (u64::from(cpus) + 1);
+        assert!(got.abs_diff(fair) <= 5, "with threads of {} us in {cpus}: {got} of {fair}", work / 1000);
+    }
+}
+
+/// Neither in its own group nor in another one.
+#[test]
+fn threads_that_sleep_a_lot_do_not_notice_a_big_group() {
+    let mut machine = Machine::new(&equal(4));
+    let (busy, _) = machine.group(Normal, 100);
+    let (other, _) = machine.group(Normal, 0);
+    let sleepers = [busy, other, ShareId::NONE]
+        .map(|share| machine.add_in(share, Normal, Habit::Sleeper(MS / 2, 20 * MS)));
+    machine.run_for(1_000 * MS);
+    machine.threads.iter_mut().for_each(|thread| thread.longest_wait = 0);
+    machine.run_for(5_000 * MS);
+    for sleeper in sleepers {
+        let Thread { longest_wait, got, .. } = machine.threads[sleeper];
+        assert!(longest_wait <= 2 * MS, "{sleeper}: it waited {} us", longest_wait / 1000);
+        assert!(got > 125 * MS);
+    }
+}
+
+/// What a group does in the background is not a reason for the rest of it to wait.
+#[test]
+fn the_background_of_a_group_counts_apart() {
+    let mut machine = Machine::new(&equal(2));
+    let (share, quiet) = machine.group(Background, 50);
+    let normal = [0; 2].map(|_| machine.add_in(share, Normal, Habit::Hog));
+    let (_, other) = machine.group(Normal, 2);
+    let (_, other_quiet) = machine.group(Background, 2);
+    machine.run_for(2_000 * MS);
+    let got = hundredths(&mut machine, &[&normal, &other, &quiet, &other_quiet], 20_000 * MS);
+    assert!(got[0].abs_diff(got[1]) <= 3, "{got:?}");
+    assert!(got[2].abs_diff(got[3]) <= 2, "{got:?}");
+    let ratio = got[0] / got[2];
+    assert!((12..=20).contains(&ratio), "{got:?}");
+}
+
+/// Those that become important join the rest of their group, and leave it later.
+#[test]
+fn the_threads_of_a_group_can_change_their_importance() {
+    let mut machine = Machine::new(&equal(2));
+    let (_, many) = machine.group(Background, 20);
+    let (_, alone) = machine.group(Normal, 1);
+    machine.run_for(100 * MS);
+    for round in 0..20 {
+        for (index, thread) in many.iter().enumerate() {
+            machine.set_importance(*thread, if (index + round) % 4 == 0 { Background } else { Normal });
+            machine.run_for(machine.now % 3 * MS / 3);
+        }
+        let got = hundredths(&mut machine, &[&alone], 200 * MS)[0];
+        assert!((60..=75).contains(&got), "round {round}: {got}");
+    }
+    many.iter().for_each(|thread| machine.set_importance(*thread, Background));
+    machine.run_for(100 * MS);
+    let got = hundredths(&mut machine, &[&alone], 1_000 * MS)[0];
+    assert!(got > 97, "{got}");
+}
+
+/// A group that did nothing for long is not owed for it, nor pays for the time that nobody wanted.
+#[test]
+fn a_group_cannot_save_up_what_it_did_not_use() {
+    let mut machine = Machine::new(&equal(2));
+    let (_, old) = machine.group(Normal, 2);
+    let (late, _) = machine.group(Normal, 0);
+    machine.run_for(10_000 * MS);
+    let new: Vec<_> = (0..20).map(|_| machine.add_in(late, Normal, Habit::Hog)).collect();
+    let got = hundredths(&mut machine, &[&old, &new], 300 * MS);
+    assert!(got[0].abs_diff(got[1]) <= 8, "{got:?}");
+}
+
+#[test]
+fn a_group_leaves_its_place_to_another_one() {
+    let scheduler = scheduler::<()>(1);
+    scheduler.join(0, equal(1)[0], (), 0, &mut |_| ());
+    let first = scheduler.add_share().unwrap();
+    let free = scheduler.shares.free();
+    let thread = scheduler.add(Normal, first, (), 0).unwrap();
+    scheduler.remove_share(first);
+    assert_eq!(scheduler.shares.free(), free, "it still has a thread");
+    scheduler.wake(thread, 0, 0, &mut |_| ());
+    scheduler.exit(0, 50 * MS, &mut |_| ());
+    assert_eq!(scheduler.shares.free(), free + 1);
+    // More than there is room for at first, twice.
+    for _ in 0..2 {
+        let shares: Vec<_> = (0..300).map(|_| scheduler.add_share().unwrap()).collect();
+        assert_eq!(shares.iter().map(|share| format!("{share:?}")).collect::<BTreeSet<_>>().len(), 300);
+        shares.into_iter().for_each(|share| scheduler.remove_share(share));
+    }
+}
+
+/// Whatever comes and goes, and from any place.
+#[test]
+fn a_queue_always_gives_the_lowest_one() {
+    let threads: Threads<()> = Threads(Growing::new());
+    threads.0.grow(|| Slot { cpu: AtomicU32::new(0), thread: Shared::new(super::Thread::new()) }).unwrap();
+    let mut key = Key::new();
+    let count = threads.0.next().start as u32;
+    (0..count).for_each(|thread| _ = threads.slot(thread).thread.give(&mut key));
+    for seed in 1..=200 {
+        let mut random = Random(seed);
+        let (mut queue, mut expected) = (Queue::default(), BTreeSet::new());
+        let mut orders = vec![None; count as usize];
+        // Some times with many equal ones, and in the order in which they come.
+        let limit = [2, 50, u64::MAX][seed as usize % 3];
+        for step in 0..1000 {
+            let thread = random.below(count.into()) as u32;
+            let leaving = if random.below(3) == 0 { queue.first().map(|(_, first)| first) } else { None };
+            let thread = leaving.unwrap_or(thread);
+            match orders[thread as usize].take() {
+                Some(order) => {
+                    queue.remove(&threads, &mut key, thread);
+                    assert!(expected.remove(&(order, thread)));
+                }
+                None => {
+                    let order = if seed % 5 == 0 { step } else { random.below(limit) };
+                    queue.add(&threads, &mut key, thread, order);
+                    orders[thread as usize] = Some(order);
+                    expected.insert((order, thread));
+                }
+            }
+            let found = queue.check(&threads, &mut key);
+            assert_eq!(found.into_iter().collect::<BTreeSet<_>>(), expected);
+            assert_eq!(queue.first().map(|(order, _)| order), expected.first().map(|(order, _)| *order));
+        }
+    }
 }
 
 /// What a CPU must be doing.
@@ -779,7 +999,7 @@ fn a_thread_can_end_before_it_started() {
     for (cpu, place) in equal(2).into_iter().enumerate() {
         scheduler.join(cpu, place, (), 0, &mut |_| ());
     }
-    let id = scheduler.add(Normal, (), 0).unwrap();
+    let id = scheduler.add(Normal, ShareId::NONE, (), 0).unwrap();
     for round in 1..10 {
         let mut called = vec![];
         scheduler.wake(id, 1, round * 10_000, &mut |cpu| called.push(cpu));
@@ -793,10 +1013,10 @@ fn a_thread_can_end_before_it_started() {
 #[test]
 fn a_cpu_can_be_called_again() {
     let scheduler = scheduler(1);
-    let hog = scheduler.add(Normal, (), 0).unwrap();
+    let hog = scheduler.add(Normal, ShareId::NONE, (), 0).unwrap();
     scheduler.join(0, equal(1)[0], (), 0, &mut |_| ());
     scheduler.wake(hog, 0, 0, &mut |_| ());
-    let other = scheduler.add(Normal, (), 0).unwrap();
+    let other = scheduler.add(Normal, ShareId::NONE, (), 0).unwrap();
     scheduler.wake(other, 0, 0, &mut |_| ());
     let mut now = 0;
     for round in 0..10 {
@@ -823,7 +1043,7 @@ fn a_wake_up_that_comes_too_early_is_not_lost() {
     let mut called = vec![];
     let scheduler = scheduler(1);
     scheduler.join(0, equal(1)[0], (), 0, &mut |_| ());
-    let id = scheduler.add(Normal, 'a', 0).unwrap();
+    let id = scheduler.add(Normal, ShareId::NONE, 'a', 0).unwrap();
     assert_eq!(running(&scheduler, 0), None);
     scheduler.wake(id, 0, 0, &mut |cpu| called.push(cpu));
     assert_eq!((running(&scheduler, 0), &called[..]), (Some(id), &[0][..]));
@@ -841,7 +1061,7 @@ fn a_wake_up_that_comes_too_early_is_not_lost() {
 fn sleeping_ends_on_time_or_when_somebody_says_so() {
     let scheduler = scheduler(1);
     scheduler.join(0, equal(1)[0], (), 0, &mut |_| ());
-    let id = scheduler.add(Normal, 'a', 0).unwrap();
+    let id = scheduler.add(Normal, ShareId::NONE, 'a', 0).unwrap();
     scheduler.wake(id, 0, 0, &mut |_| ());
     assert!(!blocks(&scheduler, Some(100), 100), "it is already time");
     assert!(blocks(&scheduler, Some(200), 100));
@@ -865,11 +1085,11 @@ fn sleeping_ends_on_time_or_when_somebody_says_so() {
 fn a_thread_that_ended_is_not_mistaken_for_a_new_one() {
     let scheduler = scheduler(1);
     scheduler.join(0, equal(1)[0], (), 0, &mut |_| ());
-    let old = scheduler.add(Normal, 'a', 0).unwrap();
+    let old = scheduler.add(Normal, ShareId::NONE, 'a', 0).unwrap();
     scheduler.wake(old, 0, 0, &mut |_| ());
     assert_eq!(scheduler.exit(0, 1, &mut |_| ()).0, 'a');
     assert_eq!((running(&scheduler, 0), scheduler.with(old, |data| *data)), (None, None));
-    let new = scheduler.add(Normal, 'b', 0).unwrap();
+    let new = scheduler.add(Normal, ShareId::NONE, 'b', 0).unwrap();
     assert_ne!(old, new);
     scheduler.wake(old, 0, 2, &mut |_| panic!("it does not exist"));
     assert_eq!((running(&scheduler, 0), scheduler.with(old, |data| *data)), (None, None));
@@ -881,7 +1101,7 @@ fn a_thread_that_ended_is_not_mistaken_for_a_new_one() {
 #[test]
 fn only_the_cpus_that_have_joined_are_used() {
     let scheduler = scheduler(10);
-    let ids = [0; 3].map(|_| scheduler.add(Normal, (), 0).unwrap());
+    let ids = [0; 3].map(|_| scheduler.add(Normal, ShareId::NONE, (), 0).unwrap());
     for id in ids {
         scheduler.wake(id, 0, 0, &mut |_| panic!("there is nobody"));
     }

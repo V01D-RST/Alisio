@@ -9,7 +9,7 @@ use core::ops::Bound;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use alisio_abi::program::{Error, MAX_DEPTH, Status};
-use alisio_kcore::scheduler::ThreadId;
+use alisio_kcore::scheduler::{ShareId, ThreadId};
 
 use crate::accounts::{self, AccountId};
 use crate::lock::Lock;
@@ -22,6 +22,9 @@ use crate::{threads, waits};
 pub struct Group {
     id: u64,
     pub account: AccountId,
+    /// Of the CPUs. Only the groups just below the first one have their own, and all that is inside shares
+    /// it.
+    pub share: ShareId,
     parent: Option<Arc<Group>>,
     /// How many contain it.
     depth: usize,
@@ -51,9 +54,19 @@ impl Group {
         if depth > MAX_DEPTH {
             return Err(Error::FULL);
         }
+        let account = accounts::open(parent.map_or(AccountId::KERNEL, |parent| parent.account))?;
+        let share = match parent {
+            None => ShareId::NONE,
+            Some(parent) if parent.depth > 0 => parent.share,
+            Some(_) => threads::add_share().map_err(|_| {
+                accounts::close(account);
+                Error::OUT_OF_MEMORY
+            })?,
+        };
         let group = Arc::new(Self {
             id: LAST.fetch_add(1, Ordering::Relaxed) + 1,
-            account: accounts::open(parent.map_or(AccountId::KERNEL, |parent| parent.account))?,
+            account,
+            share,
             parent: parent.cloned(),
             depth,
             members: Lock::new(Members::default()),
@@ -168,6 +181,9 @@ impl Group {
 impl Drop for Group {
     fn drop(&mut self) {
         accounts::close(self.account);
+        if self.depth == 1 {
+            threads::remove_share(self.share);
+        }
     }
 }
 

@@ -11,8 +11,8 @@ use core::sync::atomic::{AtomicU64, Ordering};
 
 use alisio_arch::{context, cpu};
 use alisio_kcore::locks::Locks;
-pub use alisio_kcore::scheduler::ThreadId;
 use alisio_kcore::scheduler::{Held, Importance, Place, Scheduler, World};
+pub use alisio_kcore::scheduler::{ShareId, ThreadId};
 use alisio_paging::MapError;
 
 use crate::accounts::{self, AccountId, Resource};
@@ -166,19 +166,22 @@ pub unsafe fn run(place: Place) -> ! {
 
 /// Starts a thread of the kernel.
 pub fn spawn(importance: Importance, job: impl FnOnce() + Send + 'static) -> Result<Handle, SpawnError> {
-    spawn_for(AccountId::KERNEL, importance, job)
+    spawn_for(AccountId::KERNEL, ShareId::NONE, importance, job)
 }
 
-/// Starts a thread for which somebody else pays. The caller must have a `Room` there.
+/// Starts a thread for which somebody else pays. The caller must have a `Room` there, and the share must
+/// be open.
 pub fn spawn_for(
     owner: AccountId,
+    share: ShareId,
     importance: Importance,
     job: impl FnOnce() + Send + 'static,
 ) -> Result<Handle, SpawnError> {
     accounts::try_charge(owner, Resource::Threads, 1).map_err(|_| SpawnError::TooMany)?;
     accounts::charge(owner, Resource::Pages, stack::THREAD_PAGES);
     // The kernel keeps its lists, and stacks for others.
-    accounts::under(AccountId::KERNEL, || add(owner, importance, job)).inspect_err(|_| give_back(owner))
+    accounts::under(AccountId::KERNEL, || add(owner, share, importance, job))
+        .inspect_err(|_| give_back(owner))
 }
 
 /// What [`spawn_for`] charged for a thread that is not there any more.
@@ -187,8 +190,19 @@ fn give_back(owner: AccountId) {
     accounts::give_back(owner, Resource::Pages, stack::THREAD_PAGES);
 }
 
+/// For threads that must not get more CPU for being many, until [`remove_share`].
+pub fn add_share() -> Result<ShareId, TryReserveError> {
+    accounts::under(AccountId::KERNEL, || lock::without_interrupts(|| scheduler().add_share()))
+}
+
+/// There will be no more threads in it.
+pub fn remove_share(share: ShareId) {
+    lock::without_interrupts(|| scheduler().remove_share(share));
+}
+
 fn add<F: FnOnce() + Send + 'static>(
     owner: AccountId,
+    share: ShareId,
     importance: Importance,
     job: F,
 ) -> Result<Handle, SpawnError> {
@@ -212,7 +226,8 @@ fn add<F: FnOnce() + Send + 'static>(
         account: owner,
         owner,
     };
-    let added = lock::without_interrupts(|| scheduler().add(importance, thread, cpus::current().number));
+    let added =
+        lock::without_interrupts(|| scheduler().add(importance, share, thread, cpus::current().number));
     match added {
         Ok(id) => {
             wake(id);

@@ -7,7 +7,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use alisio_abi::probe::*;
 use alisio_abi::program::*;
 use system::groups::*;
-use system::messages::{create_channel, receive_own, send};
+use system::messages::{Own, create_channel, receive_own, send};
 use system::objects::*;
 use system::waits::*;
 use system::{call, log};
@@ -21,6 +21,9 @@ pub const WRITES_LATER: u64 = CHILDREN + 12;
 /// Asks for something without stopping: the detail says what. In the memory that its parent has left,
 /// it counts how many it has got, and then how many times it could not have more.
 pub const GREEDY: u64 = CHILDREN + 13;
+/// Works without stopping: the detail says how. In the memory that its parent has left, each kind counts
+/// what it does.
+pub const BUSY: u64 = CHILDREN + 14;
 
 /// Where this program and its children have what they share.
 const SHARED: u64 = 0x5800_0000;
@@ -38,6 +41,7 @@ pub fn use_them(process: Handle, space: Handle) {
     what_others_keep(space);
     no_memory_to_write(space);
     greed(space);
+    many_threads(space);
     no_memory_for_another_system(space);
     log!("self-test: groups only had what they could, and nothing was left of them");
 }
@@ -142,14 +146,19 @@ fn nested() {
     close_all(groups.into_iter().skip(1).chain([empty]));
 }
 
-/// A child that is [`GREEDY`], with that memory. It starts when it gets its own process and space through
-/// the channel that this gives.
-fn start_greedy(group: Handle, space: Handle, memory: Handle, what: u64) -> (Handle, Handle, Letter) {
+/// A child of that kind, with that memory. It starts when it gets its own process and space through the
+/// channel that this gives.
+fn start_with_its_own(
+    group: Handle,
+    space: Handle,
+    memory: Handle,
+    [kind, what]: [u64; 2],
+) -> (Handle, Handle, Letter) {
     let child = create_space_in(group).expect("there is memory");
     map(child, SHARED, memory, 0, PAGE, RW).expect("the space was empty");
     let its_space = copy(child, first_rights::SPACE).expect("the same rights");
     let [channel, its_channel] = create_channel().expect("there is memory");
-    let process = start_child_in(group, child, space, GREEDY, what, Some(its_channel));
+    let process = start_child_in(group, child, space, kind, what, Some(its_channel));
     let its_process = copy(process, first_rights::PROCESS).expect("the same rights");
     let mut letter = Letter::EMPTY;
     letter.write(&[], &[its_process, its_space]);
@@ -338,7 +347,7 @@ fn greed(space: Handle) {
     for (index, (name, _)) in WANTS.iter().enumerate() {
         counts.iter().for_each(|count| count.store(0, Ordering::Relaxed));
         let group = open_group_with(LIMIT_OF_MEMORY, LIMIT_OF_THREADS);
-        let start = || start_greedy(group, space, memory, index as u64);
+        let start = || start_with_its_own(group, space, memory, [GREEDY, index as u64]);
         // The first one would leave nothing to start the second one.
         let children = [start(), start()].map(|(process, channel, letter)| {
             send(channel, &letter).expect("there is room");
@@ -376,6 +385,85 @@ fn greed(space: Handle) {
     assert!(now[0] <= own[0] + KEPT && now[1] <= own[1], "{own:?} before, {now:?} after");
 }
 
+/// What [`BUSY`] can be. The number is the word where each one counts, far from the others.
+const ALONE: u64 = 0;
+const MANY: u64 = 64;
+const SHORT: u64 = 128;
+
+/// A group gets the same time with many threads, or if it starts others without stopping, as with one in
+/// each CPU.
+fn many_threads(space: Handle) {
+    const TIME: u64 = 2 * SECOND;
+    let memory = create_memory(PAGE).expect("there is memory");
+    map(space, SHARED, memory, 0, PAGE, RW).expect("nothing uses these addresses");
+    let kinds = [ALONE, MANY, SHORT];
+    let groups = kinds.map(|kind| {
+        let group = open_group_with(NO_LIMIT, 101);
+        let (process, channel, letter) = start_with_its_own(group, space, memory, [BUSY, kind]);
+        send(channel, &letter).expect("there is room");
+        close_all([process, channel]);
+        group
+    });
+    let count = || kinds.map(|kind| at_here_word(kind as usize).load(Ordering::Relaxed));
+    let limit = soon();
+    while count().contains(&0) || used(groups[1], THREADS) != Ok(101) {
+        assert!(now() < limit, "somebody does nothing: {:?}", count());
+        sleep(10 * MS);
+    }
+    let before = count();
+    sleep(TIME);
+    let after = count();
+    for group in groups {
+        kill(group).expect("it can");
+        wait_for(ConditionKind::ENDED, group, soon()).expect("it ends soon");
+        empties(group);
+    }
+    close_all(groups);
+    // SAFETY: nothing else uses it.
+    unsafe { unmap(space, SHARED, PAGE) }.expect("it is there");
+    close(memory).expect("it is open");
+    let [alone, many, short] = [0, 1, 2].map(|index| after[index] - before[index]);
+    let shares = [alone, short].map(|work| work * 100 / many);
+    log!("one thread did {} % of what 100 of another group did, and short ones, {} %", shares[0], shares[1]);
+    // There are 4 CPUs, so the first one should be 25. Making threads is work too, and it is not counted.
+    assert!((15..=40).contains(&shares[0]) && shares[1] <= 120, "{alone}, {many} and {short}");
+}
+
+/// Counts something in a word each time that it has worked for a while.
+#[unsafe(naked)]
+extern "sysv64" fn work_for_ever(word: &AtomicU64) -> ! {
+    naked_asm!("2: mov ecx, 10000", "3: dec ecx", "jnz 3b", "lock inc qword ptr [rdi]", "jmp 2b")
+}
+
+/// The same, once.
+#[unsafe(naked)]
+extern "sysv64" fn work_and_end(word: &AtomicU64) -> ! {
+    naked_asm!(
+        "mov ecx, 10000", "2: dec ecx", "jnz 2b", "lock inc qword ptr [rdi]", "mov eax, {}", "syscall",
+        "ud2", const EXIT_THREAD
+    )
+}
+
+/// See [`BUSY`].
+pub fn be_busy(kind: u64, channel: Handle) {
+    let Own { process, .. } = wait_for_own(channel);
+    let word = at_here_word(kind as usize);
+    let start = |code: extern "sysv64" fn(&AtomicU64) -> !| {
+        start_with_number(process, code as *const () as u64, &raw const *word as u64)
+    };
+    if kind == SHORT {
+        loop {
+            // Sometimes there are as many as there can be.
+            start(work_and_end).into_iter().for_each(|thread| close(thread).expect("it is open"));
+        }
+    }
+    if kind == MANY {
+        (0..100).for_each(|_| _ = start(work_for_ever).expect("there is room"));
+        wait_any(&[], NEVER).expect("nothing ends this");
+    }
+    work_for_ever(word);
+}
+
 /// What any program does.
 fn work(space: Handle) {
     let child = start_child(space, EXITS, 5, None);
@@ -387,10 +475,14 @@ fn work(space: Handle) {
     close_all([child, memory, one, other]);
 }
 
+fn wait_for_own(channel: Handle) -> Own {
+    wait_for(ConditionKind::MESSAGE, channel, soon()).expect("whoever started this sends it");
+    receive_own(channel).expect("it is there")
+}
+
 /// See [`GREEDY`].
 pub fn be_greedy(what: u64, channel: Handle) {
-    wait_for(ConditionKind::MESSAGE, channel, soon()).expect("whoever started this sends it");
-    let own = receive_own(channel).expect("it is there");
+    let own = wait_for_own(channel);
     WANTS[what as usize].1(own.process, own.space)
 }
 
@@ -435,7 +527,11 @@ extern "sysv64" fn end_without_stack() -> ! {
 }
 
 fn start_without_stack(process: Handle, code: extern "sysv64" fn() -> !) -> Result<Handle, Error> {
-    let start = Start { code: code as *const () as u64, ..Start::default() };
+    start_with_number(process, code as *const () as u64, 0)
+}
+
+fn start_with_number(process: Handle, code: u64, number: u64) -> Result<Handle, Error> {
+    let start = Start { code, number, ..Start::default() };
     // SAFETY: that code does not need one.
     unsafe { start_thread(process, start) }
 }

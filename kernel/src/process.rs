@@ -301,9 +301,11 @@ impl Process {
             process.leave(true);
         };
         // If there cannot be another thread, everything that the job had is dropped.
-        threads::spawn_for(self.account(), importance, job).map(drop).map_err(|error| match error {
-            SpawnError::OutOfMemory => Error::OUT_OF_MEMORY,
-            SpawnError::TooMany => Error::FULL,
+        threads::spawn_for(self.account(), self.group.share, importance, job).map(drop).map_err(|error| {
+            match error {
+                SpawnError::OutOfMemory => Error::OUT_OF_MEMORY,
+                SpawnError::TooMany => Error::FULL,
+            }
         })
     }
 

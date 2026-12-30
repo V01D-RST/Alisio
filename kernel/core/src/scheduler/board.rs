@@ -6,11 +6,11 @@
 use core::marker::PhantomData;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
-use super::{Importance, MAX_CPUS, Place, price};
+use super::{Claim, Importance, MAX_CPUS, Part, Place, price};
 use crate::locks::Locks;
 
-/// In [`Board::announced`], if nobody waits.
-pub const NOBODY: u64 = u64::MAX;
+/// In [`Announced::used`], if there is no thread.
+const NOBODY: u64 = u64::MAX;
 
 /// Each one in a part of the memory of its own: when a CPU changes it, those that read others do not
 /// have to ask for it again. Intel CPUs bring two lines of 64 bytes at once.
@@ -26,12 +26,12 @@ pub struct Board<W> {
     cores: [AtomicU32; MAX_CPUS],
     /// And these change all the time.
     now: Apart<Now>,
-    /// The least that a thread that waits in each CPU has used, or [`NOBODY`]. Those that want to do
-    /// something else have to look at all of them.
-    waiting: [Apart<AtomicU64>; MAX_CPUS],
-    /// What the thread that each CPU runs has used, minus what the clock of `scarcity` says as many
-    /// times as its price. So it is right for as long as it runs.
-    claims: Apart<[AtomicU64; MAX_CPUS]>,
+    /// Of those that wait in each CPU, the one that deserves it the most. Those that want to do something
+    /// else have to look at all of them.
+    waiting: [Apart<Announced>; MAX_CPUS],
+    /// The thread that each CPU runs. What it has used is minus what the clock of `scarcity` says as many
+    /// times as its price, so it is right for as long as it runs.
+    running: [Apart<Announced>; MAX_CPUS],
     /// For how long there have been threads without a CPU. While there are, it is this value less than
     /// the clock, and it has [`RUNS`].
     scarcity: Apart<AtomicU64>,
@@ -39,6 +39,32 @@ pub struct Board<W> {
     /// used less than this are owed something, and those that have used more, owe.
     level: AtomicU64,
     locks: PhantomData<fn() -> W>,
+}
+
+/// A [`Claim`] without what the others of its share have used, which changes all the time. If it
+/// changes while somebody reads it, the result can be some of each.
+struct Announced {
+    used: AtomicU64,
+    own: AtomicU64,
+    part: AtomicU32,
+}
+
+impl Announced {
+    const fn nobody() -> Self {
+        Self { used: AtomicU64::new(NOBODY), own: AtomicU64::new(0), part: AtomicU32::new(Part::NONE.0) }
+    }
+
+    fn read(&self) -> Option<Claim> {
+        let used = self.used.load(Ordering::SeqCst);
+        let (own, part) = (self.own.load(Ordering::Relaxed), self.part.load(Ordering::Relaxed));
+        (used != NOBODY).then_some(Claim { used, own, part: Part(part) })
+    }
+
+    fn write(&self, claim: Claim, order: Ordering) {
+        self.own.store(claim.own, Ordering::Relaxed);
+        self.part.store(claim.part.0, Ordering::Relaxed);
+        self.used.store(claim.used, order);
+    }
 }
 
 struct Now {
@@ -87,8 +113,8 @@ impl<W: Locks> Board<W> {
             siblings: [const { AtomicU64::new(0) }; MAX_CPUS],
             cores: [const { AtomicU32::new(0) }; MAX_CPUS],
             now: Apart(Now { free, background, called }),
-            waiting: [const { Apart(AtomicU64::new(NOBODY)) }; MAX_CPUS],
-            claims: Apart([const { AtomicU64::new(0) }; MAX_CPUS]),
+            waiting: [const { Apart(Announced::nobody()) }; MAX_CPUS],
+            running: [const { Apart(Announced::nobody()) }; MAX_CPUS],
             scarcity: Apart(AtomicU64::new(0)),
             level: AtomicU64::new(level),
             locks: PhantomData,
@@ -140,22 +166,25 @@ impl<W: Locks> Board<W> {
         was_called
     }
 
-    /// What the first one of those that wait in `cpu` has used. If there is a new one, whoever does this
-    /// must then look for a free CPU: see [`Self::set_free`].
-    pub fn announce(&self, cpu: usize, used: u64) {
+    /// The first one of those that wait in `cpu`. If there was nobody, whoever does this must then look for
+    /// a free CPU: see [`Self::set_free`].
+    pub fn announce(&self, cpu: usize, first: Option<Claim>) {
         W::pause();
         let waiting = &self.waiting[cpu].0;
-        match waiting.load(Ordering::Relaxed) {
-            before if before == used => (),
+        let before = waiting.read();
+        match first {
+            _ if first == before => (),
+            None => waiting.used.store(NOBODY, Ordering::Release),
             // Only this one has to be seen by a CPU that becomes free now.
-            NOBODY => waiting.store(used, Ordering::SeqCst),
-            _ => waiting.store(used, Ordering::Release),
+            Some(first) if before.is_none() => waiting.write(first, Ordering::SeqCst),
+            Some(first) => waiting.write(first, Ordering::Release),
         }
     }
 
-    pub fn announced(&self, cpu: usize) -> u64 {
+    /// As it was when it was announced: see [`Shares::complete`](super::share::Shares::complete).
+    pub fn announced(&self, cpu: usize) -> Option<Claim> {
         W::pause();
-        self.waiting[cpu].0.load(Ordering::SeqCst)
+        self.waiting[cpu].0.read()
     }
 
     /// How long there have been threads without a CPU, in total.
@@ -183,29 +212,42 @@ impl<W: Locks> Board<W> {
     }
 
     /// `scarcity` is the reading for which that is what it deserves.
-    pub fn set_claim(&self, cpu: usize, claim: u64, importance: Importance, scarcity: u64, patience: u64) {
+    pub fn set_claim(&self, cpu: usize, claim: Claim, importance: Importance, scarcity: u64, patience: u64) {
         W::pause();
-        let claim = claim.wrapping_sub(scarcity.wrapping_mul(price(importance)));
+        let paid = scarcity.wrapping_mul(price(importance));
+        let new = [claim.used, claim.own].map(|used| used.wrapping_sub(paid));
+        let Announced { used, own, part } = &self.running[cpu].0;
         // A little less or more does not matter, and writing slows the others down.
-        if self.claims.0[cpu].load(Ordering::Relaxed).wrapping_sub(claim).cast_signed().unsigned_abs()
-            > patience / 4
-        {
-            self.claims.0[cpu].store(claim, Ordering::Relaxed);
+        let is_similar = |place: &AtomicU64, new: u64| {
+            place.load(Ordering::Relaxed).wrapping_sub(new).cast_signed().unsigned_abs() <= patience / 4
+        };
+        for (place, new) in [used, own].into_iter().zip(new) {
+            if !is_similar(place, new) {
+                place.store(new, Ordering::Relaxed);
+            }
+        }
+        if part.load(Ordering::Relaxed) != claim.part.0 {
+            part.store(claim.part.0, Ordering::Relaxed);
         }
     }
 
-    /// The CPU whose thread deserves it the least, and how much that one has used.
-    pub fn highest_claim(&self, now: u64) -> Option<(u64, usize)> {
+    /// The threads that are running, and where. It leaves out the CPUs that have been called. If they
+    /// change meanwhile, the result can be anything, so it must be checked.
+    pub fn claims(&self, now: u64) -> impl Iterator<Item = (Claim, usize)> {
         let scarcity = self.scarcity(now);
         let Now { background, called, .. } = &self.now.0;
         let background = background.load(Ordering::Relaxed);
-        let claims = each(self.busy() & !called.load(Ordering::Relaxed)).map(|cpu| {
-            let importance = importance_in(background, cpu);
-            let claim = self.claims.0[cpu].load(Ordering::Relaxed);
-            // If they change meanwhile, the result can be anything, but it is always checked.
-            (claim.wrapping_add(scarcity.wrapping_mul(price(importance))), cpu)
-        });
-        claims.max()
+        each(self.busy() & !called.load(Ordering::Relaxed)).map(move |cpu| {
+            let paid = scarcity.wrapping_mul(price(importance_in(background, cpu)));
+            let Announced { used, own, part } = &self.running[cpu].0;
+            let [used, own] = [used, own].map(|used| used.load(Ordering::Relaxed).wrapping_add(paid));
+            (Claim { used, own, part: Part(part.load(Ordering::Relaxed)) }, cpu)
+        })
+    }
+
+    /// How many CPUs have joined.
+    pub fn count(&self) -> u32 {
+        self.joined.load(Ordering::Relaxed).count_ones()
     }
 
     #[cfg(test)]
