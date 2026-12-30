@@ -47,9 +47,9 @@ use program::Program;
 use restart::Restart;
 use time::AcpiClock;
 
-/// Time to take a photo of a crash, in case the report cannot be saved. `crash-delay=` on
-/// the command line changes it.
-const CRASH_DELAY_S: u32 = 60;
+/// Time to scan the codes with the log, or to take a photo, in case it cannot be saved.
+/// `crash-delay=` on the command line changes it.
+const CRASH_DELAY_S: u32 = 180;
 
 /// Called by [`stack::_start`] on the kernel's own stack.
 extern "sysv64" fn kernel_main(boot_info: *const BootInfo) -> ! {
@@ -122,9 +122,8 @@ extern "sysv64" fn kernel_main(boot_info: *const BootInfo) -> ! {
         }
     );
     let wants_log = cmdline::value(cmdline, "report") == Some("always");
-    let saves_log = wants_log && can_restart && has_places;
-    if wants_log && !saves_log {
-        println!("report=always: the log cannot be saved either");
+    if wants_log && !(can_restart && has_places) {
+        println!("report=always: the log cannot be saved either, it will be on screen");
     }
     // SAFETY: this only happens once, and `usable_bytes` has checked the map. From here on,
     // the kernel uses free memory only through this allocator.
@@ -147,10 +146,10 @@ extern "sysv64" fn kernel_main(boot_info: *const BootInfo) -> ! {
     let programs = unsafe { [info.first_program, info.other_programs].map(|file| from_loader::<u8>(file)) };
     let times = [info.loader_start, kernel_start];
     let first = threads::spawn(Importance::Normal, move || {
-        let went_well = first_thread(programs, times);
+        let went_well = first_thread(programs, times, notes);
         qemu::exit(if went_well { EXIT_SUCCESS } else { EXIT_FAILURE });
-        if saves_log {
-            crash::restart_to_save_log(if went_well { Reason::Requested } else { Reason::Crash });
+        if wants_log {
+            crash::end_with_log(if went_well { Reason::Requested } else { Reason::Crash });
         }
         println!("Hold the power button for 10 seconds to turn the computer off.");
     });
@@ -166,9 +165,14 @@ const COMMIT: &str = match option_env!("ALISIO_COMMIT") {
     None => "dev",
 };
 
-/// `first` is the file with the first program, and `others` the archive that it gets. The last two
-/// are what the clock said when the loader and the kernel started. Returns whether all went well.
-fn first_thread([first, others]: [&'static [u8]; 2], [loader_start, kernel_start]: [u64; 2]) -> bool {
+/// `first` is the file with the first program, and `others` the archive that it gets. After them
+/// are what the clock said when the loader and the kernel started, and what the loader had to tell.
+/// Returns whether all went well.
+fn first_thread(
+    [first, others]: [&'static [u8]; 2],
+    [loader_start, kernel_start]: [u64; 2],
+    loader_notes: &str,
+) -> bool {
     #[cfg(feature = "qemu")]
     selftest::run_with_threads(first, others);
 
@@ -195,6 +199,7 @@ fn first_thread([first, others]: [&'static [u8]; 2], [loader_start, kernel_start
     let [threads, waits] = [threads::waited(), waits::waited()].map(time::microseconds);
     println!("measured: thread lock {threads} us, wait lock {waits} us");
     // Again: a photo of the screen only has the end.
+    println!("{loader_notes}");
     println!("{NAME} {VERSION} ({COMMIT}): boot complete, nothing else to do yet");
     true
 }

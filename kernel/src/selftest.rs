@@ -107,6 +107,11 @@ pub fn wrong_time(time: u64) -> u64 {
     if is_running("wrong-clock") && cpus::current().number == 2 { time + (1 << 32) } else { time }
 }
 
+/// A mistake while showing the codes with the log.
+pub fn break_codes() {
+    assert!(!is_running("broken-codes"), "requested while showing the codes");
+}
+
 /// Restarts leaving in the places for the log what firmware could leave, and two logs that are not
 /// the same.
 fn leave_damaged_logs(info: &BootInfo) {
@@ -169,7 +174,7 @@ pub fn run(info: &BootInfo, acpi_clock: Option<AcpiClock>) {
             println!("self-test: waiting for the hardware");
             cpu::halt_forever();
         }
-        "panic" => panic!("requested on the command line"),
+        "panic" | "broken-codes" => panic!("requested on the command line"),
         "stack-guard" => write_to((first.main.start - 1) as *mut u8),
         "busy-screen" => {
             let _console = CONSOLE.lock();

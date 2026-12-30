@@ -1,25 +1,35 @@
 //! Kernel log output: the serial port and the screen, whichever exist, and a copy in RAM. That one
-//! survives a restart, if the firmware does not mind.
+//! survives a restart, if the firmware does not mind, and goes to the screen as QR codes, in case it
+//! does.
 
 use core::fmt::{self, Write};
 
 use alisio_abi::boot::{DIRECT_MAP_BASE, FRAMEBUFFER_BASE, Framebuffer, PhysSlice};
-use alisio_abi::crash_log::{COPIES, CrashLog, Reason, SIZE};
+use alisio_abi::crash_log::{self, COPIES, CrashLog, Reason, SIZE};
 use alisio_arch::cpu;
 use alisio_arch::port::CpuPorts;
 use alisio_arch::serial::{COM1, Uart};
+use alisio_kcore::log_codes;
+use alisio_kcore::qr::Code;
 use alisio_kcore::terminal::{Canvas, Cell, Color, Style, Terminal};
 
 use crate::lock::Lock;
 
 /// Held during a whole message, so that those of different CPUs do not mix.
-pub static CONSOLE: Lock<Console> =
-    Lock::new(Console { serial: None, log: None, places: [PhysSlice::EMPTY; COPIES], screen: None });
+pub static CONSOLE: Lock<Console> = Lock::new(Console {
+    serial: None,
+    log: None,
+    sealed: None,
+    places: [PhysSlice::EMPTY; COPIES],
+    screen: None,
+});
 
 /// Where messages go: those of these that exist.
 pub struct Console {
     serial: Option<Uart<CpuPorts>>,
     log: Option<CrashLog<'static>>,
+    /// The same after it ends.
+    sealed: Option<&'static [u8]>,
     /// Where the loader looks for the log.
     places: [PhysSlice; COPIES],
     screen: Option<Terminal<'static, Screen>>,
@@ -51,6 +61,7 @@ pub fn seal_log(reason: Reason) -> bool {
     let mut console = CONSOLE.lock();
     let Some(log) = console.log.take() else { return false };
     let log = log.seal(reason);
+    console.sealed = Some(log);
     let places = console.places.iter().filter(|place| place.len as usize >= log.len());
     let copies = places.map(|place| {
         let start = (DIRECT_MAP_BASE + place.addr) as *mut u8;
@@ -60,6 +71,22 @@ pub fn seal_log(reason: Reason) -> bool {
     let saved = copies.count() > 0;
     cpu::write_back_caches();
     saved
+}
+
+/// Fills the screen with the whole log as QR codes, after [`seal_log`], except the last messages in the
+/// current style, `rows` at most. Returns whether there is room for any.
+pub fn show_codes(rows: usize) -> bool {
+    /// What the user has to know after this.
+    const ROWS_FOR_MORE: usize = 6;
+    /// Large for a stack.
+    static CODE: Lock<Code> = Lock::new(Code::EMPTY);
+    let mut console = CONSOLE.lock();
+    let Some(log) = console.sealed.and_then(crash_log::sealed) else { return false };
+    let Some(screen) = &mut console.screen else { return false };
+    #[cfg(feature = "qemu")]
+    crate::selftest::break_codes();
+    let top = screen.make_room(screen.rows_in_style().min(rows), ROWS_FOR_MORE);
+    log_codes::show(screen.canvas(), top, log.text, &mut CODE.lock())
 }
 
 /// Clears the screen and shows the log there from now on.
