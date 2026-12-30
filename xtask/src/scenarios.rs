@@ -286,6 +286,21 @@ const SCENARIOS: &[Scenario] = &[
         new_files: &[("/ALISIO/LOG01.TXT", SAVED_LOG), ("/ALISIO/LOG02.TXT", SAVED_LOG)],
         ..BOOT
     },
+    // As similar to the first test on a laptop as it gets here.
+    Scenario {
+        name: "what the laptops get works on a USB drive that is larger",
+        cmdline: "report=always crash-delay=1",
+        kernel: Kernel::Release,
+        cpus: "8,cores=4,threads=2",
+        memory_mib: 24 * 1024,
+        display: Display::FullHd,
+        drive: Drive::LargerUsb,
+        restarts: true,
+        end: End::TextSeen,
+        output: &["log is in \\ALISIO\\LOG01.TXT", "screen: 1920x1080", "ACPI tables: FACP", "8 working"],
+        new_files: &[("/ALISIO/LOG01.TXT", SAVED_LOG)],
+        ..BOOT
+    },
     Scenario {
         name: "the log is saved, if asked for, when the first program cannot run",
         cmdline: "report=always crash-delay=1",
@@ -1081,6 +1096,10 @@ fn run(scenario: &Scenario, artifacts: &Artifacts, release: &Artifacts) -> Resul
         Others::Missing => None,
     };
     write_image(&disk, &artifacts.loader, kernel, [program, others], scenario.cmdline)?;
+    if scenario.drive == Drive::LargerUsb {
+        // As after copying the image to a real one, which keeps what it had behind.
+        image::enlarge(&disk)?;
+    }
     let before = std::fs::read(&disk).map_err(|e| e.to_string())?;
     // The worst temptation: an internal disk that looks just like the USB drive.
     let decoy = scenario.restarts.then(|| dir.join(format!("{id}.decoy.img")));

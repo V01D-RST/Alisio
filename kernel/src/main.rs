@@ -30,6 +30,8 @@ mod time;
 mod view;
 mod waits;
 
+use core::fmt;
+
 use alisio_abi::boot::{BootInfo, DIRECT_MAP_BASE, MemoryRegion, PhysSlice};
 use alisio_abi::crash_log::Reason;
 use alisio_abi::qemu::{EXIT_FAILURE, EXIT_SUCCESS};
@@ -93,6 +95,10 @@ extern "sysv64" fn kernel_main(boot_info: *const BootInfo) -> ! {
         is_ram(regions, address, len as u64)
             .then(|| unsafe { core::slice::from_raw_parts((DIRECT_MAP_BASE + address) as *const u8, len) })
     };
+    let names = fmt::from_fn(|f| {
+        acpi::signatures(info.acpi_root, tables).try_for_each(|name| write!(f, " {}", name.escape_ascii()))
+    });
+    println!("ACPI tables:{names}");
     let computer = acpi::fixed_description(info.acpi_root, tables);
     let acpi_clock = computer.and_then(|c| c.timer).and_then(AcpiClock::new);
     let restart =
