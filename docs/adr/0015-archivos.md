@@ -1,6 +1,6 @@
 # 0015. Archivos: cómo se nombran, quién los ve y qué se garantiza
 
-**Propuesta el 2026-12-30. Espera la aprobación del usuario.** Es un diseño: no hay nada programado ni medido, salvo donde se dice.
+Aceptada el 2026-12-30. Es un diseño: no hay nada programado ni medido, salvo donde se dice.
 
 Trata de lo que ven los programas. El formato en el disco es la tarea 14, que también necesita aprobación. Los servicios de archivos se
 encuentran como dice la [0013](0013-servicios.md), y quién puede escribir en cada disco lo dice la [0014](0014-drivers.md).

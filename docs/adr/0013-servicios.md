@@ -1,6 +1,6 @@
 # 0013. Servicios: cómo se encuentran, cómo se habla con ellos y qué pasa si fallan
 
-**Propuesta el 2026-12-30. Espera la aprobación del usuario.** Es un diseño: no hay nada programado ni medido, salvo donde se dice.
+Aceptada el 2026-12-30. Es un diseño: no hay nada programado ni medido, salvo donde se dice.
 
 Concreta la [0003](0003-objetos-y-anillos.md) y la [0007](0007-interfaz-nativa.md) para la fase 2. Va junto con la [0014](0014-drivers.md),
 de drivers, y la [0015](0015-archivos.md), de archivos.

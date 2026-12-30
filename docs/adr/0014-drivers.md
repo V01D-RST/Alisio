@@ -1,6 +1,6 @@
 # 0014. Drivers: qué recibe cada uno y cómo se le frena
 
-**Propuesta el 2026-12-30. Espera la aprobación del usuario.** Es un diseño: no hay nada programado ni medido, salvo donde se dice.
+Aceptada el 2026-12-30. Es un diseño: no hay nada programado ni medido, salvo donde se dice.
 
 Concreta la [0001](0001-kernel-hibrido.md), que saca los drivers del kernel. Un driver es un servicio más: se arranca, se vigila y se habla
 con él como dice la [0013](0013-servicios.md).
