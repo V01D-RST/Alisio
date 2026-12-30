@@ -3,6 +3,7 @@
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use alisio_abi::program::*;
+use system::groups::OWN;
 use system::objects::*;
 use system::waits::*;
 use system::{call, exit, log};
@@ -256,7 +257,7 @@ fn check_shared_words(space: Handle) {
     let child = create_space().expect("there is memory");
     // Only to read: it does not need more to wait.
     map(child, HERE, memory, PAGE, PAGE, Rights::READ).expect("the space is empty");
-    let child = start_child_in(child, space, objects::WAITS_FOR_WORD, 0, None);
+    let child = start_child_in(OWN, child, space, objects::WAITS_FOR_WORD, 0, None);
     // SAFETY: it is there until the end of this function, and the other one only reads it.
     let [other, word] = unsafe { [&*(THERE as *const AtomicU32), &*((THERE + PAGE) as *const AtomicU32)] };
     let limit = soon();

@@ -8,6 +8,7 @@ use alisio_abi::program::*;
 use alisio_elf::image::{self, ImageError, Part};
 use alisio_elf::{Elf, ElfError};
 
+use crate::groups::{OWN, create_group, set_limit};
 use crate::messages::{Own, create_channel, send};
 use crate::objects::*;
 
@@ -38,8 +39,18 @@ impl From<Error> for StartError {
     }
 }
 
-/// A program that this one has started. It goes on even if this is forgotten.
+/// The most that a program can have, with everything that it starts.
+#[derive(Clone, Copy, Debug)]
+pub struct Limits {
+    /// In bytes. It includes what the kernel needs for it.
+    pub memory: u64,
+    pub threads: u64,
+}
+
+/// A program that this one has started.
 pub struct Child {
+    /// With that program, and nothing else. They end when nobody has this.
+    pub group: Owned,
     pub process: Owned,
     /// The other side is what it has got.
     pub channel: Owned,
@@ -58,7 +69,8 @@ pub fn archive(own: &Own, place: u64) -> Result<&'static [u8], StartError> {
     Ok(unsafe { core::slice::from_raw_parts(place as *const u8, len as usize) })
 }
 
-/// Starts the program with that name in the archive, or fails without leaving anything behind.
+/// Starts the program with that name in the archive, or fails without leaving anything behind. What it
+/// has counts for a group of its own.
 /// `space` is the one of this program, and there must be nothing at `place`, for a moment, in as
 /// many addresses as the program has.
 pub fn start(
@@ -67,18 +79,22 @@ pub fn start(
     archive: &[u8],
     name: &str,
     number: u64,
+    limits: Limits,
 ) -> Result<Child, StartError> {
     let file = archive::find(archive, name).map_err(StartError::Archive)?;
     let elf = Elf::parse(file).map_err(StartError::Corrupt)?;
     let parts = image::parts(&elf).map_err(StartError::Refused)?;
-    let its_space = Owned::new(create_space()?);
+    let group = Owned::new(create_group(OWN)?);
+    set_limit(group.get(), MEMORY, limits.memory)?;
+    set_limit(group.get(), THREADS, limits.threads)?;
+    let its_space = Owned::new(create_space_in(group.get())?);
     for Part { addresses, contents, rights } in parts {
         let size = addresses.end - addresses.start;
-        let memory = Owned::new(create_memory(size)?);
+        let memory = Owned::new(create_memory_in(group.get(), size)?);
         write(space, place, memory.get(), contents)?;
         map(its_space.get(), addresses.start, memory.get(), 0, size, rights)?;
     }
-    let process = Owned::new(create_process(its_space.get())?);
+    let process = Owned::new(create_process_in(group.get(), its_space.get())?);
     let [channel, its_channel] = create_channel()?.map(Owned::new);
     let its_process = Owned::new(copy(process.get(), first_rights::PROCESS)?);
     let mut letter = Letter::EMPTY;
@@ -91,7 +107,7 @@ pub fn start(
     let thread = unsafe { start_thread(process.get(), start) }?;
     its_channel.release();
     drop(Owned::new(thread));
-    Ok(Child { process, channel })
+    Ok(Child { group, process, channel })
 }
 
 /// Writes at the beginning of a memory that is not in this space.

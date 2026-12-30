@@ -184,6 +184,12 @@ const CLONES_DONE: &[&str] = &[
     "boot complete",
 ];
 
+const GROUPS_DONE: &[&str] = &[
+    "probe: self-test: groups only had what they could, and nothing was left of them",
+    "self-test: groups left nothing behind",
+    "boot complete",
+];
+
 const FAILURES_DONE: &[&str] = &[
     "probe: self-test: 40 programs failed; ",
     "self-test: nothing was left of those that failed",
@@ -984,6 +990,18 @@ const SCENARIOS: &[Scenario] = &[
         name: "each copy of a space only has what it should, with the kernel in sight",
         cmdline: "test=program-clones protection=none",
         output: CLONES_DONE,
+        ..PROGRAM
+    },
+    Scenario {
+        name: "groups have limits and leave nothing behind, with the kernel hidden",
+        cmdline: "test=program-groups protection=all",
+        output: GROUPS_DONE,
+        ..PROGRAM
+    },
+    Scenario {
+        name: "groups have limits and leave nothing behind, with the kernel in sight",
+        cmdline: "test=program-groups protection=none",
+        output: GROUPS_DONE,
         ..PROGRAM
     },
     Scenario {

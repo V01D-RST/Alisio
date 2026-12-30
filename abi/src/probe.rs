@@ -59,5 +59,8 @@ pub const GUESTS: u64 = 17;
 /// Makes copies of a space, and checks what each one has.
 pub const CLONES: u64 = 18;
 
+/// Starts programs in groups, some of which want everything, and closes them.
+pub const GROUPS: u64 = 19;
+
 /// From here on, what the program does when it is a child of itself.
 pub const CHILDREN: u64 = 100;

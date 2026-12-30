@@ -39,9 +39,14 @@ impl Caller<'_> {
                 match vector {
                     gateway::CALL => return Reason::CALL,
                     vector if interrupts::is_interrupt(vector) => (),
-                    PAGE_FAULT
-                        if is_write_to_protected(error_code) && space.allow_write(fault_address).is_ok() => {}
                     vector => {
+                        if vector == PAGE_FAULT && is_write_to_protected(error_code) {
+                            match space.allow_write(fault_address) {
+                                Ok(()) => continue,
+                                Err(Error::OUT_OF_MEMORY) => return Reason::MEMORY,
+                                Err(_) => (),
+                            }
+                        }
                         // Otherwise it is from before, perhaps of another program.
                         let fault_address = if vector == PAGE_FAULT { fault_address } else { 0 };
                         (guest.vector, guest.error_code, guest.fault_address) =

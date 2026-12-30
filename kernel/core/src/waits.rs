@@ -18,7 +18,8 @@
 //!
 //! They are always taken in this order: channels, replies, events, groups of words, threads, and loans.
 //! Those of the same kind, by their address. The memory allocator and the threads of the kernel come
-//! after all of them.
+//! after all of them. Before any other, only to put a side of a channel in a message, there is one for
+//! the whole system: two of them could be right one by one, and wrong together.
 //!
 //! Programs decide how many threads wait and for how many things. So nothing goes through a line
 //! looking for somebody: whoever is the first has what it wanted, or goes away.
@@ -52,12 +53,19 @@ pub trait World: Locks {
 
     /// The reply that an object is, if it is one.
     fn as_reply(object: &Self::Object) -> Option<&Arc<Reply<Self>>>;
+    /// The side of a channel that an object is, if it is one.
+    fn as_end(object: &Self::Object) -> Option<&End<Self>>;
     /// What a word has now.
     fn read(&self, word: Word, place: u64, size: WordSize) -> u64;
     /// It must look at [`Waits::finish`]. This can be with something locked.
     fn wake(&mut self, thread: Self::Thread);
     /// The same.
     fn set_importance(&mut self, thread: Self::Thread, importance: Importance);
+    /// Runs something whose memory is not of whoever waits: others may still need it when that one has
+    /// gone.
+    fn reserve_for_all<R>(&self, job: impl FnOnce() -> R) -> R {
+        job()
+    }
 }
 
 pub struct Message<W: World> {
@@ -78,7 +86,15 @@ impl<W: World> Message<W> {
     fn replies(&self) -> impl Iterator<Item = &Arc<Reply<W>>> {
         self.objects.iter().map(|(object, _)| object).chain(&self.reply).filter_map(W::as_reply)
     }
+
+    fn ends(&self) -> impl Iterator<Item = &End<W>> {
+        self.objects.iter().filter_map(|(object, _)| W::as_end(object))
+    }
 }
+
+/// How many messages, and sides of channels in them, can be looked at to know whether one would be inside
+/// itself.
+const MOST_NESTED: usize = 1024;
 
 /// One message, or none if somebody has taken it. As a list, it goes into a queue without using
 /// any memory.
@@ -496,6 +512,8 @@ impl<W: World> fmt::Debug for Outcome<W> {
 pub enum SendError {
     Full,
     Closed,
+    /// A side of a channel would be inside itself, or there are too many inside others to know.
+    Nested,
 }
 
 /// The word does not have that value any more.
@@ -729,8 +747,32 @@ impl<'a, W: World> Waits<'a, W> {
         notice.0.lock().is_active = false;
     }
 
+    /// Makes sure that `end` will not be inside itself once it has that message, because then nobody
+    /// could ever receive it, nor see it go away. It is so until this lock is released.
+    fn check_nesting(&self, end: &End<W>, parcel: &Parcel<W>) -> Result<Option<Guard<'a, W, ()>>, SendError> {
+        let mut inside: Vec<_> = parcel.iter().flat_map(Message::ends).cloned().collect();
+        if inside.is_empty() {
+            return Ok(None);
+        }
+        let guard = self.table.nesting.lock();
+        // Others can take messages out meanwhile, but not put more channels in.
+        let mut left = MOST_NESTED;
+        while let Some(next) = inside.pop() {
+            if next.side == end.side && next.is_same_channel(end) {
+                return Err(SendError::Nested);
+            }
+            let channel = next.channel.0.lock();
+            let inbox = &channel.sides[next.side].inbox;
+            let ends = inbox.iter().flat_map(Message::ends).count();
+            left = left.checked_sub(inbox.len() + ends).ok_or(SendError::Nested)?;
+            inside.extend(inbox.iter().flat_map(Message::ends).cloned());
+        }
+        Ok(Some(guard))
+    }
+
     /// Sends a message to the other side. If it cannot, it is still in the parcel.
     pub fn send(&mut self, end: &End<W>, parcel: &mut Parcel<W>) -> Result<(), SendError> {
+        let _nesting = self.check_nesting(&end.other(), parcel)?;
         let element = Element::Message(end.other());
         let mut channel = end.channel.0.lock();
         let other = &mut channel.sides[1 - end.side];
@@ -742,14 +784,16 @@ impl<'a, W: World> Waits<'a, W> {
         Ok(())
     }
 
-    /// As if whoever received a message never had. It is the next one again.
-    pub fn put_back(&mut self, end: &End<W>, mut parcel: Parcel<W>) {
+    /// As if whoever received a message never had. It is the next one again. If it cannot be there any
+    /// more, because of the channels that it has, it is still in the parcel.
+    pub fn put_back(&mut self, end: &End<W>, parcel: &mut Parcel<W>) {
+        let Ok(_nesting) = self.check_nesting(end, parcel) else { return };
         parcel.iter().flat_map(Message::replies).for_each(|reply| self.set_holder(reply, None));
         let element = Element::Message(end.clone());
         let mut channel = end.channel.0.lock();
         let inbox = &mut channel.sides[end.side].inbox;
         parcel.append(inbox);
-        *inbox = parcel;
+        core::mem::swap(parcel, inbox);
         self.settle(&element, Held::Channel(channel));
     }
 
@@ -766,6 +810,7 @@ impl<'a, W: World> Waits<'a, W> {
         if waiter.take_interruption() {
             return Ok(Some(Outcome::Interrupted));
         }
+        let _nesting = self.check_nesting(&end.other(), parcel)?;
         let entries = alloc::vec![Element::Answer(reply.clone()).into()];
         let wait = Arc::new(Wait::new(waiter.clone(), Mode::Any, entries));
         let element = Element::Message(end.other());

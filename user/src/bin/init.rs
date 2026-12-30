@@ -6,8 +6,8 @@
 use alisio_abi::program::*;
 use system::log;
 use system::messages::{ask, receive_own, send};
-use system::objects::{Owned, kill, status};
-use system::programs::{self, Child, StartError};
+use system::objects::{Owned, status};
+use system::programs::{self, Child, Limits, StartError};
 use system::waits::{after, wait_for};
 
 system::entry!(main);
@@ -15,6 +15,10 @@ system::entry!(main);
 /// Addresses that nothing else uses.
 const ARCHIVE: u64 = 0x1_0000_0000;
 const PLACE: u64 = 0x2_0000_0000;
+
+/// What each program can have: more than it needs, and much less than what there is.
+const ADDER: Limits = Limits { memory: 2 << 20, threads: 4 };
+const MEASURE: Limits = Limits { memory: 64 << 20, threads: 200 };
 
 const PAGE_FAULT: u8 = 14;
 
@@ -27,13 +31,14 @@ fn main(_: u64, channel: Handle) -> u32 {
     log!("hello from outside the kernel");
     let own = receive_own(channel).expect("the kernel left them there");
     let archive = programs::archive(&own, ARCHIVE);
-    let start = |name, number| programs::start(own.space, PLACE, archive?, name, number);
-    if let Err(error) = start("adder", 0).and_then(|first| talk(first, || start("adder", 0))) {
+    let start = |name, number, limits| programs::start(own.space, PLACE, archive?, name, number, limits);
+    let start_adder = || start("adder", 0, ADDER);
+    if let Err(error) = start_adder().and_then(|first| talk(first, start_adder)) {
         log!("another program cannot start: {error}");
         return 1;
     }
     let cpus = own.first.map_or(1, |first| first.cpus);
-    match measure(|number| start("measure", number), cpus) {
+    match measure(|number| start("measure", number, MEASURE), cpus) {
         Ok(Status::ENDED) => (),
         result => log!("the kernel could not be measured: {result:?}"),
     }
@@ -50,11 +55,8 @@ fn measure(start: impl Fn(u64) -> Result<Child, StartError>, cpus: u64) -> Resul
     send(child.channel.get(), &letter)?;
     // When that one ends, the other one sees that nobody can ask it anything, and it ends too.
     peer.channel.release();
-    let result = wait_for(ConditionKind::ENDED, child.process.get(), after(LIMIT));
-    if result.is_err() {
-        [&child.process, &peer.process].into_iter().for_each(|process| _ = kill(process.get()));
-    }
-    result?;
+    // If it takes longer, both end with this.
+    wait_for(ConditionKind::ENDED, child.process.get(), after(LIMIT))?;
     Ok(status(child.process.get())?)
 }
 
@@ -72,7 +74,7 @@ fn talk(first: Child, start: impl Fn() -> Result<Child, StartError>) -> Result<(
     let second = start()?;
     let total = add(&second, 5).and_then(|_| add(&second, 6));
     log!("a new one says that 5 and 6 are {}", total.expect("it answers"));
-    let Child { process, channel } = second;
+    let Child { group: _group, process, channel } = second;
     drop(channel);
     assert_eq!(ending(process), Status::exited(0));
     log!("it ended when nobody needed it");

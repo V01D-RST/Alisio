@@ -202,7 +202,7 @@ impl Actor<'_> {
             Op::PutBack(channel, side) => {
                 if let Some(message) = self.last.take() {
                     message.replies().for_each(|_| _ = self.questions.pop());
-                    waits.put_back(&shared.channels[*channel][*side], Parcel::from([message]));
+                    waits.put_back(&shared.channels[*channel][*side], &mut Parcel::from([message]));
                 }
                 String::new()
             }
@@ -565,6 +565,38 @@ fn the_owner_of_a_word_is_important_while_somebody_waits() {
     let first = vec![wait(0, 2, Any), Wake(1, 1, Owner::FirstWoken)];
     let ops = vec![first.clone(), first, vec![Requeue(0, 1, [1, 1], Owner::FirstWoken)]];
     assert_atomic(&chain([b, n, b], ops), 1);
+}
+
+/// Each one is right, but both cannot be.
+#[test]
+fn two_channels_do_not_get_inside_each_other_at_once() {
+    let setup = || Shared::new(&case([&[], &[]]));
+    let job = |cpu: usize| -> Job<Shared> {
+        Box::new(move |shared| {
+            let [this, other] = [&shared.channels[cpu], &shared.channels[1 - cpu]];
+            format!("{:?}", shared.waits().send(&this[0], &mut carrying(&[&other[1]])))
+        })
+    };
+    // What each one had was put back when the other one had sent its own.
+    let late: Job<Shared> = Box::new(|shared| {
+        let mut waits = shared.waits();
+        let [one, other] = &shared.channels;
+        waits.put_back(&one[1], &mut carrying(&[&other[1]]));
+        String::new()
+    });
+    let found = outcomes(Grain::Everything, 3, setup, &[job(0), job(1)], |shared, said| {
+        let inboxes = shared.channels.each_ref().map(|[end, _]| end.channel.0.lock().sides[1].inbox.len());
+        format!("{} {inboxes:?}", said.join(" "))
+    });
+    assert_eq!(
+        found.into_keys().collect::<Vec<_>>(),
+        ["Err(Nested) Ok(()) [0, 1]", "Ok(()) Err(Nested) [1, 0]"]
+    );
+    let found = outcomes(Grain::Everything, 3, setup, &[late, job(1)], |shared, _| {
+        let inboxes = shared.channels.each_ref().map(|[end, _]| end.channel.0.lock().sides[1].inbox.len());
+        format!("{inboxes:?}")
+    });
+    assert_eq!(found.into_keys().collect::<Vec<_>>(), ["[0, 1]", "[1, 0]"]);
 }
 
 /// With a single lock for everything, sixteen CPUs were slower than one, and nobody found out until it

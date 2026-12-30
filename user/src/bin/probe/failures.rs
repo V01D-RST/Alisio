@@ -8,9 +8,10 @@ use alisio_abi::probe::*;
 use alisio_abi::program::*;
 use alisio_elf::ElfError;
 use alisio_elf::image::ImageError;
+use system::groups;
 use system::messages::{Own as OwnObjects, *};
 use system::objects::*;
-use system::programs::{self, Child, StartError};
+use system::programs::{self, Child, Limits, StartError};
 use system::waits::*;
 use system::{exit, log};
 
@@ -22,6 +23,9 @@ use system::threads::{Own, Team};
 /// Answers a few questions and fails. The detail chooses how, and the rest of what it does.
 pub const FAILS: u64 = CHILDREN + 11;
 
+/// Enough for all of these.
+const LIMITS: Limits = Limits { memory: 4 << 20, threads: 40 };
+
 const ARCHIVE: u64 = 0x1_0000_0000;
 const PLACE: u64 = 0x2_0000_0000;
 
@@ -32,15 +36,15 @@ pub fn start_them(seed: u64, own: OwnObjects) {
         assert_eq!(copy(memory, right), Err(Error::NO_PERMISSION), "it is only to read");
     }
     if seed == 0 {
-        // They end when they see that nobody can ask them anything.
+        // They end with this one, because nobody else has their groups.
         for _ in 0..3 {
-            let child = programs::start(own.space, PLACE, archive, "adder", 0).expect("it is right");
-            child.process.release();
-            child.channel.release();
+            let child = programs::start(own.space, PLACE, archive, "adder", 0, LIMITS);
+            core::mem::forget(child.expect("it is right"));
         }
         return;
     }
     check_what_cannot_start(own.space, archive);
+    check_groups(own.space, archive);
     replace_those_that_fail(seed, own, archive);
 }
 
@@ -58,7 +62,7 @@ fn open_handles() -> usize {
 
 fn check_what_cannot_start(space: Handle, all: &[u8]) {
     let before = open_handles();
-    let start = |archive: &[u8], name| programs::start(space, PLACE, archive, name, 0).map(drop);
+    let start = |archive: &[u8], name| programs::start(space, PLACE, archive, name, 0, LIMITS).map(drop);
     assert_eq!(start(all, "nobody"), Err(StartError::Archive(ArchiveError::Missing)));
     assert_eq!(start(&all[..100], "adder"), Err(StartError::Archive(ArchiveError::Damaged)));
 
@@ -94,14 +98,38 @@ fn check_what_cannot_start(space: Handle, all: &[u8]) {
     copy[size_at(last)].copy_from_slice(&(1u64 << 38).to_le_bytes());
     for _ in 0..100 {
         assert_eq!(start(copy, "adder"), Err(StartError::Kernel(Error::OUT_OF_MEMORY)));
-        let occupied = programs::start(space, ARCHIVE, all, "adder", 0).map(drop);
+        let occupied = programs::start(space, ARCHIVE, all, "adder", 0, LIMITS).map(drop);
         assert_eq!(occupied, Err(StartError::Kernel(Error::BAD_ADDRESS)));
     }
     // SAFETY: nothing uses it any more.
     unsafe { unmap(space, HERE, size) }.expect("it is there");
     drop(memory);
+    for (limits, error) in [
+        (Limits { memory: PAGE, ..LIMITS }, Error::OUT_OF_MEMORY),
+        (Limits { memory: 40 * PAGE, ..LIMITS }, Error::OUT_OF_MEMORY),
+        (Limits { threads: 0, ..LIMITS }, Error::FULL),
+    ] {
+        let result = programs::start(space, PLACE, all, "adder", 0, limits).map(drop);
+        assert_eq!(result, Err(StartError::Kernel(error)));
+    }
     assert_eq!(start(all, "adder"), Ok(()), "there is nothing in the way");
     assert_eq!(open_handles(), before);
+}
+
+/// What each program uses counts for its group, and it ends when nobody has it any more.
+fn check_groups(space: Handle, archive: &[u8]) {
+    let what = FAILS | (GOES_ON as u64) << DETAIL_SHIFT;
+    let child = programs::start(space, PLACE, archive, "probe", what, LIMITS).expect("there is memory");
+    let Child { group, process, channel } = child;
+    assert_eq!(groups::limit(group.get(), MEMORY), Ok(LIMITS.memory));
+    assert_eq!(groups::limit(group.get(), THREADS), Ok(LIMITS.threads));
+    let used = groups::used(group.get(), MEMORY).expect("it is open");
+    assert!((20 * PAGE..LIMITS.memory).contains(&used), "it has {used} bytes");
+    assert_ne!(groups::used(group.get(), THREADS), Ok(0));
+    drop(group);
+    wait_for(ConditionKind::ENDED, process.get(), soon()).expect("it ends soon");
+    assert_eq!(status(process.get()), Ok(Status::KILLED));
+    wait_for(ConditionKind::CLOSED, channel.get(), soon()).expect("it has let go of everything");
 }
 
 /// Runs code that the CPU does not let programs run.
@@ -272,7 +300,8 @@ fn replace_those_that_fail(seed: u64, own: OwnObjects, archive: &[u8]) {
     let mut start = || {
         next += 1;
         let what = FAILS | next << DETAIL_SHIFT;
-        (next, programs::start(own.space, PLACE, archive, "probe", what).expect("there is memory"))
+        let child = programs::start(own.space, PLACE, archive, "probe", what, LIMITS);
+        (next, child.expect("there is memory"))
     };
     let publish = |index: usize, number: u64, channel: Handle| {
         NUMBERS[index].store(number, Ordering::Relaxed);
@@ -304,7 +333,7 @@ fn replace_those_that_fail(seed: u64, own: OwnObjects, archive: &[u8]) {
             }
             Err(error) => panic!("{error:?}"),
         };
-        let (number, Child { process, channel }) = &servers[index];
+        let (number, Child { process, channel, .. }) = &servers[index];
         let way = *number as usize % WAYS.len();
         assert_eq!(status(process.get()), Ok(WAYS[way].0), "way {way}");
         // When it is over, there is nothing left of it.
@@ -320,9 +349,9 @@ fn replace_those_that_fail(seed: u64, own: OwnObjects, archive: &[u8]) {
     (0..SERVERS).for_each(|index| publish(index, 0, Handle(0)));
     MUTEX.unlock();
     // Some may be waiting for an answer.
-    servers.iter().for_each(|(_, child)| kill(child.process.get()).expect("it can"));
+    drop(servers);
     team.join();
-    drop((servers, team));
+    drop(team);
     assert_eq!(open_handles(), before);
     let [answers, failures] = [0, 1].map(|index: usize| ANSWERS[index].load(Ordering::Relaxed));
     assert!(answers > 0 && failures > 0);

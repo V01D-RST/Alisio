@@ -116,7 +116,7 @@ En la fase 1, los programas de prueba se compilan junto con el kernel. La biblio
 
 ## Lo que queda abierto
 
-- **Qué pasa si falta memoria** cuando un programa usa la que ya había pedido. Se decide con `Group`, en la fase 2.
+- ~~Qué pasa si falta memoria cuando un programa usa la que ya había pedido.~~ Decidido en la [0012](0012-grupos.md).
 - **Prioridad para audio y vídeo.** Será un permiso que se concede, no algo que un programa se pueda poner solo.
 - **Programas de 32 bits de Windows.** Su código corre en el modo restringido, que tendrá que admitir 32 bits. Se detalla en la
   fase 8.

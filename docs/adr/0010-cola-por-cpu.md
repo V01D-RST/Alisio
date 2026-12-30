@@ -32,6 +32,10 @@ queda libre lo anuncia y después mira si alguien espera. Por mucho que coincida
 le lleva 1 ms de ventaja a los suyos. Un hilo paga el tiempo en que alguien ha esperado en su cola, que se sabe con exactitud, o en
 cualquiera, que se apunta solo si alguien espera durante mucho rato.
 
+También compara, sin esperar a que pasen los 3 ms, si el siguiente de su cola ha usado bastante más que los que están recibiendo CPU. Esto se
+añadió después. Si al comparar iba primero un hilo que solo necesitaba la CPU un instante, no se traía a nadie, y al terminar ese se ponía al que
+más había usado. Si se repetía en cada turno, ese hilo se adelantaba cientos de milisegundos y luego esperaba segundos.
+
 **Dónde va un hilo que despierta**
 
 1. A una CPU libre, si la hay; la mejor para él, como en la 0006.
@@ -45,7 +49,8 @@ portátiles tienen entre 8 y 16.
 ## Cómo se prueba
 
 - La simulación de la 0006, con los relojes de las CPU desfasados hasta 10 µs. Encontró dos fallos: una resta que detenía el kernel y un
-  hilo que recibía un 2 % de más.
+  hilo que recibía un 2 % de más. Desde que se corrigió lo anterior, también con interrupciones que llegan hasta 20 ms tarde, como en una
+  máquina virtual con poco sitio.
 - `scheduler/tests/concurrent.rs` prueba todos los órdenes posibles de varias CPU con hasta tres interrupciones en mal momento, y
   programas al azar. Encontró otro: una CPU avisada para un hilo recibía otro antes de llegar, y el primero esperaba con otra CPU libre.
 - Dos CPU con hilos distintos no pueden usar ningún candado en común. Tantas parejas de hilos como CPU no pueden necesitar interrupciones.

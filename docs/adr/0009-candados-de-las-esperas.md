@@ -32,6 +32,7 @@ interviene un hilo de segundo plano.
 Para esperar varias cosas a la vez (`ALL`) se cogen todos los candados juntos, y se toma todo o nada.
 
 **Orden.** Siempre el mismo, para que dos CPU no se esperen entre sí: canales, respuestas, eventos, grupos de palabras, hilos y préstamos.
+Antes de todos va el de meter un canal dentro de otro, que es uno para todo el sistema y casi nadie usa ([0012](0012-grupos.md)).
 Los del mismo tipo, por su dirección. Después van los de la cola de hilos, el montón y las páginas.
 
 **Filas sin `unsafe` repartido.** Cada elemento de una fila comprueba, en cada uso, que quien lo toca tiene el candado de esa fila

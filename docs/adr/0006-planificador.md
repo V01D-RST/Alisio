@@ -1,7 +1,7 @@
 # 0006. Una sola cola de hilos, reparto por tiempo usado y elección de núcleo
 
 Aceptada el 2026-12-29. Desde el 2026-12-30 ya no hay una sola cola, sino una por CPU: [0010](0010-cola-por-cpu.md). El reparto y la
-elección de núcleo siguen siendo los de aquí.
+elección de núcleo siguen siendo los de aquí, pero los hilos de un mismo programa comparten su parte: [0012](0012-grupos.md).
 
 ## Opciones
 

@@ -9,6 +9,7 @@ use system::waits::{after, now, on, wait_any, wait_for};
 use system::{call, exit, log};
 
 use crate::objects::{self, HERE, PAGE, RW, THERE, code, start_child};
+use crate::random::Random;
 use crate::team::{MS, close_all, soon};
 use system::threads::{Own, Team};
 
@@ -19,6 +20,8 @@ pub fn use_them(process: Handle, space: Handle) {
     check_memory(space);
     check_closing();
     check_nesting();
+    check_circles();
+    make_circles(process, space);
     check_calls(process, space);
     check_other_programs(space);
     log!("self-test: every message arrived once, whole and in order");
@@ -224,17 +227,89 @@ fn check_closing() {
 
 /// Channels inside of channels. The last handle frees them all.
 fn check_nesting() {
-    let [mut inner, first] = create_channel().expect("there is memory");
+    let [mut last, first] = create_channel().expect("there is memory");
     for _ in 0..5000 {
         let [left, right] = create_channel().expect("there is memory");
-        send(left, &letter(b"another one", &[inner])).expect("there is room");
-        close(left).expect("it is open");
-        inner = right;
+        send(last, &letter(b"another one", &[right])).expect("there is room");
+        close(last).expect("it is open");
+        last = left;
     }
-    assert!(!is_ready(ConditionKind::CLOSED, first));
-    close(inner).expect("it is open");
-    assert!(is_ready(ConditionKind::CLOSED, first), "the first one is closed too");
+    let [other, end] = create_channel().expect("there is memory");
+    assert_eq!(send(other, &letter(b"", &[first])), Err(Error::BAD_ARGUMENT), "it would take too long");
+    assert!(!is_ready(ConditionKind::CLOSED, last));
     close(first).expect("it is open");
+    assert!(is_ready(ConditionKind::CLOSED, last), "the last one is closed too");
+    close_all([last, other, end]);
+}
+
+/// Nobody could ever receive a channel that is inside itself, so it would never go away.
+fn check_circles() {
+    let sides = [(); 3].map(|()| create_channel().expect("there is memory"));
+    let put = |inside: usize, outside: usize| {
+        let given = copy(sides[inside][1], first_rights::CHANNEL).expect("the same rights");
+        let result = send(sides[outside][0], &letter(b"", &[given]));
+        assert_eq!(is_open(given), result.is_err());
+        if result.is_err() {
+            assert_eq!(ask(sides[outside][0], &mut letter(b"", &[given]), NEVER), result.map(drop));
+            close(given).expect("it is open");
+        }
+        result
+    };
+    assert_eq!([put(1, 0), put(0, 1)], [Ok(()), Err(Error::BAD_ARGUMENT)]);
+    assert_eq!([put(0, 2), put(2, 1)], [Ok(()), Err(Error::BAD_ARGUMENT)]);
+    let mut received = Letter::EMPTY;
+    take(sides[2][1], &mut received).expect("it is there");
+    close(received.handles[0]).expect("it is open");
+    assert_eq!([put(2, 1), put(0, 2)], [Ok(()), Err(Error::BAD_ARGUMENT)]);
+    close_all(sides.into_iter().flatten());
+}
+
+/// The same, with several threads that put any channel in any other. If some were inside themselves, this
+/// program would leave them behind.
+fn make_circles(process: Handle, space: Handle) {
+    const COUNT: usize = 4;
+    static SIDES: [[AtomicU32; 2]; COUNT] = [const { [const { AtomicU32::new(0) }; 2] }; COUNT];
+    static REFUSED: AtomicU32 = AtomicU32::new(0);
+    static LEFT_INSIDE: AtomicU32 = AtomicU32::new(0);
+    for place in &SIDES {
+        let sides = create_channel().expect("there is memory");
+        place.iter().zip(sides).for_each(|(place, side)| place.store(side.0, Ordering::Relaxed));
+    }
+    fn side(channel: u64, side: u64) -> Handle {
+        Handle(SIDES[channel as usize][side as usize].load(Ordering::Relaxed))
+    }
+    let work = |own: Own| {
+        let mut random = Random(own.number);
+        let mut received = Letter::EMPTY;
+        for _ in 0..2000 {
+            let (outside, inside) = (random.below(COUNT as u64), random.below(COUNT as u64));
+            let (from, sent) = (side(outside, random.below(2)), side(inside, random.below(2)));
+            if random.below(3) == 0 {
+                match take(from, &mut received) {
+                    Ok(()) => close(received.handles[0]).expect("it is open"),
+                    result => assert_eq!(result, Err(Error::TIMED_OUT)),
+                }
+            } else if outside != inside {
+                let given = copy(sent, first_rights::CHANNEL).expect("the same rights");
+                let result = send(from, &letter(b"", &[given]));
+                if result.is_err() {
+                    close(given).expect("it is open");
+                }
+                match result {
+                    Err(Error::BAD_ARGUMENT) => _ = REFUSED.fetch_add(1, Ordering::Relaxed),
+                    Ok(()) => _ = LEFT_INSIDE.fetch_add(1, Ordering::Relaxed),
+                    result => assert_eq!(result, Err(Error::FULL)),
+                }
+            }
+        }
+    };
+    let mut team = Team::new(process, space, 3);
+    (0..3).for_each(|number| _ = team.start(work, number));
+    team.join();
+    let counts = [&REFUSED, &LEFT_INSIDE].map(|count| count.load(Ordering::Relaxed));
+    log!("{} channels went inside others, and {} could not", counts[1], counts[0]);
+    assert!(counts.iter().all(|count| *count > 100), "{counts:?}");
+    close_all(SIDES.iter().flatten().map(|side| Handle(side.load(Ordering::Relaxed))));
 }
 
 /// What the threads of the calls need.

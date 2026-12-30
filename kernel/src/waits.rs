@@ -10,6 +10,7 @@ use alisio_kcore::locks::{Key, Locks};
 use alisio_kcore::scheduler::{Importance, ThreadId};
 use alisio_kcore::waits::{self, BUCKETS, Bucket, Table, Waits, Word, WordSize, World};
 
+use crate::accounts::{self, AccountId};
 use crate::lock::{self, Counted, Counts};
 use crate::process::{Object, Process};
 use crate::space::word_in_kernel;
@@ -25,8 +26,11 @@ pub type Parcel = waits::Parcel<Threads>;
 pub type Owner = waits::Owner<Threads>;
 pub type End = waits::End<Threads>;
 
-static TABLE: Table<Threads> =
-    Table { buckets: [const { Counted::new(Bucket::new()) }; BUCKETS], loans: Counted::new(Key::new()) };
+static TABLE: Table<Threads> = Table {
+    buckets: [const { Counted::new(Bucket::new()) }; BUCKETS],
+    loans: Counted::new(Key::new()),
+    nesting: Counted::new(()),
+};
 
 /// What the logic needs from the rest of the kernel.
 pub struct Threads {
@@ -53,6 +57,10 @@ impl World for Threads {
         if let Object::Reply(reply) = object { Some(&reply.0) } else { None }
     }
 
+    fn as_end(object: &Object) -> Option<&End> {
+        if let Object::Channel(channel) = object { Some(&channel.0) } else { None }
+    }
+
     fn read(&self, word: Word, place: u64, size: WordSize) -> u64 {
         // SAFETY: it is memory of the program that is calling, which it keeps meanwhile, and it is
         // aligned. Interrupts are off, because of the lock. Any CPU can be writing there.
@@ -73,6 +81,10 @@ impl World for Threads {
 
     fn set_importance(&mut self, thread: ThreadId, importance: Importance) {
         self.look_again |= threads::set_importance(thread, importance);
+    }
+
+    fn reserve_for_all<R>(&self, job: impl FnOnce() -> R) -> R {
+        accounts::under(AccountId::KERNEL, job)
     }
 }
 

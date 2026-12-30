@@ -3,6 +3,7 @@
 use alisio_abi::program::*;
 
 use crate::call;
+use crate::groups::OWN;
 
 pub fn to_handle(value: u64) -> Handle {
     Handle(value.try_into().expect("handles have 32 bits"))
@@ -46,19 +47,34 @@ pub fn copy(handle: Handle, rights: Rights) -> Result<Handle, Error> {
 }
 
 pub fn create_memory(size: u64) -> Result<Handle, Error> {
+    create_memory_in(OWN, size)
+}
+
+/// The same, but `group` pays for it.
+pub fn create_memory_in(group: Handle, size: u64) -> Result<Handle, Error> {
     // SAFETY: nobody sees it yet.
-    unsafe { call(CREATE_MEMORY, [size]) }.map(to_handle)
+    unsafe { call(CREATE_MEMORY, [size, group.0.into()]) }.map(to_handle)
 }
 
 pub fn create_space() -> Result<Handle, Error> {
+    create_space_in(OWN)
+}
+
+/// The same, but `group` pays for it.
+pub fn create_space_in(group: Handle) -> Result<Handle, Error> {
     // SAFETY: nobody sees it yet.
-    unsafe { call(CREATE_SPACE, []) }.map(to_handle)
+    unsafe { call(CREATE_SPACE, [group.0.into()]) }.map(to_handle)
 }
 
 /// See [`CLONE`].
 pub fn clone_space(space: Handle) -> Result<Handle, Error> {
+    clone_space_in(OWN, space)
+}
+
+/// The same, but `group` pays for it.
+pub fn clone_space_in(group: Handle, space: Handle) -> Result<Handle, Error> {
     // SAFETY: nobody sees it yet, and nothing changes in the first one.
-    unsafe { call(CLONE, [space.0.into()]) }.map(to_handle)
+    unsafe { call(CLONE, [space.0.into(), group.0.into()]) }.map(to_handle)
 }
 
 /// It never goes over something else.
@@ -97,8 +113,12 @@ pub unsafe fn unmap(space: Handle, address: u64, size: u64) -> Result<(), Error>
 }
 
 pub fn create_process(space: Handle) -> Result<Handle, Error> {
+    create_process_in(OWN, space)
+}
+
+pub fn create_process_in(group: Handle, space: Handle) -> Result<Handle, Error> {
     // SAFETY: nothing runs yet.
-    unsafe { call(CREATE_PROCESS, [space.0.into()]) }.map(to_handle)
+    unsafe { call(CREATE_PROCESS, [space.0.into(), group.0.into()]) }.map(to_handle)
 }
 
 /// How a thread starts.
@@ -131,9 +151,10 @@ pub fn exit_thread() -> ! {
     unreachable!("the kernel did not end the thread: {result:?}")
 }
 
-pub fn kill(process: Handle) -> Result<(), Error> {
+/// Ends a process, or a group with all that it has.
+pub fn kill(handle: Handle) -> Result<(), Error> {
     // SAFETY: whoever gave the handle allows it.
-    unsafe { call(KILL, [process.0.into()]) }.map(drop)
+    unsafe { call(KILL, [handle.0.into()]) }.map(drop)
 }
 
 pub fn status(handle: Handle) -> Result<Status, Error> {

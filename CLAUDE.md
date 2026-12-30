@@ -66,6 +66,9 @@ pwsh -NoProfile -File tools/hwinfo/tests/Test-HardwareInventory.ps1
   viene de un programa nunca se usa directamente: `Space::read`. Al quitar memoria, avisar a las demás CPU antes de liberarla.
 - Lo que se reserva por cuenta de un programa va con un `memory::Room`, para que al kernel siempre le quede memoria. Se suelta
   antes de esperar a nada.
+- `kernel/src/groups.rs`: los grupos de programas (ADR 0012). Cada uno tiene su montón y su cuenta (`kernel/core/src/accounts.rs`), y cada página,
+  un dueño. Lo que se reserva mientras se atiende a un hilo lo paga su grupo: si debe pagarlo otro, o el kernel, `accounts::under`. Desde un
+  programa, `user/src/groups.rs`.
 - `kernel/core/src/waits.rs`: quién espera a qué y quién presta su importancia a quién, para eventos, canales, respuestas y futex. Se
   prueba con una simulación y con `waits/tests/concurrent.rs`: reproducir allí cualquier aviso perdido. Ninguna operación puede ser
   cuadrática. Cada cosa tiene su candado, y se cogen en el orden que explica el módulo (ADR 0009), antes que los de hilos, montón y
@@ -81,8 +84,9 @@ pwsh -NoProfile -File tools/hwinfo/tests/Test-HardwareInventory.ps1
   `kernel/arch/x86_64/src/startup.rs`.
 - `kernel/src/threads.rs`: hilos. Quién usa cada CPU lo decide `kernel/core/src/scheduler.rs`, con una cola y un candado en cada una
   (ADR 0010). Se prueba con una simulación y con `scheduler/tests/concurrent.rs`: reproducir allí cualquier fallo del reparto. Lo que
-  las CPU ven sin candado está en `scheduler/board.rs`. Si hacen falta dos candados, antes el de la CPU con el número más bajo. Un hilo
-  puede cambiar de CPU en cualquier momento, salvo con las interrupciones cortadas: no guardar `cpus::current()`.
+  las CPU ven sin candado está en `scheduler/board.rs`; las filas, en `queue.rs`, y lo que gasta cada grupo, en `share.rs`. Si hacen falta
+  dos candados, antes el de la CPU con el número más bajo. Un hilo puede cambiar de CPU en cualquier momento, salvo con las interrupciones
+  cortadas: no guardar `cpus::current()`.
 - `kernel/core/src/locks.rs`: datos que solo se pueden tocar con el candado de otra cosa. Lo comprueba en cada uso.
 - `kernel/core/src/cpu.rs`: funciones y vulnerabilidades de la CPU. Antes de usar una función nueva, añadirla ahí. Qué se activa
   contra cada vulnerabilidad lo decide `protection.rs`.
