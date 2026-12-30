@@ -167,7 +167,7 @@ const DRIVERS_REPLACED: &[&str] = &[
 /// The same, and one of those times it was because of its device.
 const WRONG_DRIVERS_REPLACED: &[&str] = &[
     IOMMU,
-    "IOMMU: 00:03.0 1234:11e8 00ff00 tried to write at 0x4000",
+    "IOMMU: 00:02.0 1234:11e8 00ff00 tried to write at 0x4000",
     "probe: edu ended because its device tried something that it cannot do, so it starts again",
     "probe: edu failed with exception 14, so it starts again",
     "probe: edu ended with code 0, so it starts again",
@@ -1217,6 +1217,7 @@ const SCENARIOS: &[Scenario] = &[
         name: "a device that uses the memory of others is stopped, and its driver ends",
         cmdline: "test=program-device-mistakes",
         output: MISTAKES,
+        output_with_kvm: &["interrupts: x2apic"],
         ..DRIVERS
     },
     Scenario {
@@ -1275,6 +1276,19 @@ const SCENARIOS: &[Scenario] = &[
             IOMMU,
             "IOMMU: 00:03.0 does not get 2000000..2100000, which the firmware says that it needs",
             "self-test: the device reached what it always needs",
+            "self-test: drivers left nothing behind",
+        ],
+        ..DRIVERS
+    },
+    Scenario {
+        name: "a device that the IOMMU cannot tell from others has no driver",
+        cmdline: "test=program-device-behind-an-old-bridge",
+        devices: &["pcie-pci-bridge,id=old", "edu,bus=old,addr=3"],
+        output: &[
+            IOMMU,
+            "  01:03.0 1234:11e8 00ff00",
+            "01:03.0 1234:11e8 00ff00 cannot have a driver: the IOMMU cannot tell it from others",
+            "self-test: nobody can drive a device that others can imitate",
             "self-test: drivers left nothing behind",
         ],
         ..DRIVERS

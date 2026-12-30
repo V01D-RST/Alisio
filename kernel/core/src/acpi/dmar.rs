@@ -207,11 +207,11 @@ pub(crate) mod tests {
 
     #[test]
     fn a_unit_can_have_more_registers_and_another_segment() {
-        let mut one = unit(0, 0x1000, &[]);
+        let mut one = unit(0xfe, 0x1000, &[]);
         (one[5], one[6], one[7]) = (0xf3, 0x34, 0x12);
         let table = table(0, &[one]);
         let unit = parse(&table).units().next().unwrap();
-        assert_eq!((unit.size, unit.segment), (0x8000, 0x1234));
+        assert_eq!((unit.size, unit.segment, unit.has_the_rest), (0x8000, 0x1234, false));
     }
 
     #[test]
@@ -224,6 +224,14 @@ pub(crate) mod tests {
         let usb = Scope { has_all_behind: false, bus: 0, path: &[[0x14, 0]] };
         let bridge = Scope { has_all_behind: true, bus: 0, path: &[[1, 0], [3, 2]] };
         assert_eq!(scopes, [usb, bridge]);
+    }
+
+    #[test]
+    fn memory_that_never_ends_is_not_a_mistake_of_this() {
+        let mut region = reserved(0x1000..0x2000, &[]);
+        region[16..24].fill(0xff);
+        let table = table(0, &[region]);
+        assert_eq!(parse(&table).reserved().next().unwrap().memory, 0x1000..u64::MAX);
     }
 
     #[test]

@@ -49,6 +49,10 @@ struct State {
     pages: BTreeMap<(u16, u64), Option<(u64, Access)>>,
     entries: BTreeMap<u64, [u64; 2]>,
     is_deaf: bool,
+    /// It does not understand what it is told.
+    is_confused: bool,
+    /// It says that there are faults, and there are none.
+    is_liar: bool,
     must_reach: Option<(u16, u64)>,
 }
 
@@ -72,17 +76,19 @@ const FAULTS_AT: u32 = 0x200;
 impl Model {
     /// One of each kind.
     pub fn all() -> Vec<Self> {
-        let several_faults = Capabilities { basic: REST.basic | 7 << 40, ..REST };
+        // Of tables too.
+        let several = Capabilities { basic: REST.basic | 7 << 40 | 1 << 9, ..REST };
         let remembers_nothing = Capabilities { basic: EMULATED.basic | 1 << 7, ..EMULATED };
-        // This also sees what the CPUs have not written.
+        // This also sees what the CPUs have not written, but only when it is told something.
         let needs_flush = Capabilities { basic: REST.basic | 1 << 4, extended: REST.extended | 1 };
-        [several_faults, GRAPHICS, EMULATED, remembers_nothing, needs_flush].map(Self::new).into()
+        [several, GRAPHICS, EMULATED, remembers_nothing, needs_flush].map(Self::new).into()
     }
 
     fn new(mut capabilities: Capabilities) -> Self {
         // Where these have their faults: from 0x200.
         capabilities.basic = capabilities.basic & !(0x3ff << 24) | u64::from(FAULTS_AT / 16) << 24;
         let ram = Ram::new(capabilities.extended & 1 != 0, 1000);
+        ram.0.borrow_mut().is_late = capabilities.basic & 1 << 4 != 0;
         let state = State { fault_control: 1 << 31, ..State::default() };
         let model = Self {
             ram,
@@ -105,26 +111,39 @@ impl Model {
         self.capabilities.borrow().basic & 0b11 << 5 != 0
     }
 
-    /// Turned on, with its own tables and queue, and with faults that nobody looked at.
+    /// Turned on, with its own tables and queue, where it still has things to do, and with faults that nobody
+    /// looked at. It remembers that a device sees everything.
     pub fn leave_as_firmware(&self) {
         let mut ram = self.ram.clone();
         let [root, queue, interrupts] = [(); 3].map(|()| ram.take_table().unwrap());
+        ram.see_all();
         let mut state = self.state.borrow_mut();
         state.status = TRANSLATES | HAS_ROOT | HAS_QUEUE | CHECKS | HAS_INTERRUPTS | LETS_OLD;
         (state.root_register, state.root) = (root, root);
         (state.interrupts_register, state.interrupts) = (interrupts, interrupts);
-        (state.queue, state.head, state.tail) = (queue, 0x40, 0x40);
+        (state.queue, state.head, state.tail) = (queue, 0x20, 0x200);
         state.protects = self.can_protect();
         (state.fault_control, state.fault_message) = (0, [0x20, 0xfee0_0000, 0]);
         drop(state);
         for _ in 0..3 {
             assert_eq!(self.write(0x4444, 0x1000), None);
         }
-        self.state.borrow_mut().sent.clear();
+        let mut state = self.state.borrow_mut();
+        state.sent.clear();
+        state.fault_status |= 0b111 << 4;
+        state.contexts.insert(OTHER, Ok(Context { domain: 5, tables: None, is_ignored: false }));
     }
 
     pub fn stop_answering(&self) {
         self.state.borrow_mut().is_deaf = true;
+    }
+
+    pub fn stop_understanding(&self) {
+        self.state.borrow_mut().is_confused = true;
+    }
+
+    pub fn start_lying(&self) {
+        self.state.borrow_mut().is_liar = true;
     }
 
     /// Checks it from here on, every time that something changes.
@@ -155,7 +174,8 @@ impl Model {
             Err(None) => None,
             Err(Some(reason)) => {
                 let kind = if is_write { 0 } else { 1 << 62 };
-                self.fail([address & !0xfff, 1 << 63 | kind | u64::from(reason) << 32 | u64::from(source)]);
+                // The lowest bits mean nothing.
+                self.fail([address | 0xabc, 1 << 63 | kind | u64::from(reason) << 32 | u64::from(source)]);
                 None
             }
         }
@@ -356,6 +376,11 @@ impl Model {
         let mut state = self.state.borrow_mut();
         assert!(state.status & HAS_QUEUE != 0 && state.promised.is_none());
         state.tail = tail;
+        if state.is_confused {
+            state.fault_status |= 1 << 4;
+            return;
+        }
+        self.ram.see_all();
         while state.head != tail && !state.is_deaf {
             let at = state.queue + state.head;
             let [low, high] = [self.ram.seen(at), self.ram.seen(at + 8)];
@@ -399,6 +424,10 @@ impl Model {
         if state.is_deaf {
             return;
         }
+        if state.head != state.tail && !state.is_confused {
+            // Only with what the firmware told it: the rest is done at once.
+            state.head += 16;
+        }
         if let Some((done, left)) = state.next {
             state.next = (left > 0).then_some((done, left.wrapping_sub(1)));
             if left == 0 {
@@ -434,7 +463,7 @@ impl Registers for Model {
         match offset {
             0x00 => 0x10,
             0x1c => state.status,
-            0x34 => state.fault_status,
+            0x34 => state.fault_status | if state.is_liar { 0b10 } else { 0 },
             0x38 => state.fault_control,
             0x64 if self.can_protect() => {
                 if state.protects {

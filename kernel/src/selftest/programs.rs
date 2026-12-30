@@ -45,6 +45,7 @@ pub fn run(test: &str, file: &'static [u8], others: &'static [u8]) {
         // Nobody can drive it a second time.
         "device-that-is-contained" => return drive(file, others, 6),
         "device-with-needs" => return drivers(file, others, 7),
+        "device-behind-an-old-bridge" => return drivers(file, others, 8),
         "device-that-does-not-stop" => return drive(file, others, 1),
         "calls" => calls,
         "registers" => registers,

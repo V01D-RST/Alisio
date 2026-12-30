@@ -137,6 +137,10 @@ pub fn drive_them(detail: u64, first: First) {
     if detail == 6 {
         return test.lose(&edu);
     }
+    if detail == 8 {
+        assert_eq!(test.end_of(&edu, SECOND), Status::exited(Error::NO_PERMISSION.0 as u32));
+        return log!("self-test: nobody can drive a device that others can imitate");
+    }
     if detail == 7 {
         test.run(&edu, READS_WHAT_IT_NEEDS);
         return log!("self-test: the device reached what it always needs");

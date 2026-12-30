@@ -298,7 +298,10 @@ pub fn machine(image: &Path, variables: &Path, hardware: &Hardware) -> Result<Co
     let (code, blank_variables) = firmware()?;
     std::fs::copy(blank_variables, variables).map_err(|e| format!("{}: {e}", variables.display()))?;
     let mut qemu = Command::new("qemu-system-x86_64");
-    qemu.args(["-machine", "q35,memory-backend=ram", "-cpu", hardware.cpu, "-smp", hardware.cpus])
+    // An IOMMU can only check the interrupts of the devices that KVM leaves to QEMU.
+    let is_split = hardware.iommu.is_some() && accelerator() == "kvm";
+    let kind = ["q35,memory-backend=ram", if is_split { ",kernel-irqchip=split" } else { "" }].concat();
+    qemu.args(["-machine", &kind, "-cpu", hardware.cpu, "-smp", hardware.cpus])
         .args(["-accel", accelerator(), "-m", &hardware.memory_mib.to_string()])
         .arg("-object")
         // It can be more than this computer has: only what is used takes any.

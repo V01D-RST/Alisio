@@ -25,8 +25,12 @@ struct Contents {
     /// What a unit that does not look at their caches sees.
     written: BTreeMap<u64, u64>,
     is_watched: bool,
+    /// The unit does not see any change until it is told something (6.8).
+    is_late: bool,
     pages: BTreeSet<u64>,
     last: u64,
+    /// All that the CPUs have written: where, and what.
+    changes: Vec<(u64, u64)>,
     /// How many more there can be.
     left: usize,
 }
@@ -59,9 +63,29 @@ impl Ram {
             contents.pages.contains(&(address & !0xfff)),
             "a unit reads {address:#x}, which is not its own"
         );
-        let place = if contents.is_watched { &contents.cached } else { &contents.written };
+        let sees_all = contents.is_watched && !contents.is_late;
+        let place = if sees_all { &contents.cached } else { &contents.written };
         // Whatever there was before.
         place.get(&address).copied().unwrap_or(0xdead_beef_dead_beef)
+    }
+
+    /// A unit has been told something.
+    fn see_all(&self) {
+        let contents = &mut *self.0.borrow_mut();
+        if contents.is_late {
+            contents.written = contents.cached.clone();
+        }
+    }
+
+    /// Whether the entry of 128 bits that is there was never changed by halves: a unit could have read it.
+    fn was_never_by_halves(&self, entry: u64) -> bool {
+        let mut is_there = false;
+        self.0.borrow().changes.iter().all(|(place, value)| {
+            if *place == entry {
+                is_there = value & 1 != 0;
+            }
+            *place != entry + 8 || !is_there
+        })
     }
 
     /// Both see what a unit writes.
@@ -104,6 +128,7 @@ impl Memory for Ram {
         let mut contents = self.0.borrow_mut();
         assert!(address.is_multiple_of(8) && contents.pages.contains(&(address & !0xfff)));
         contents.cached.insert(address, value);
+        contents.changes.push((address, value));
     }
 
     fn flush(&mut self, address: u64, len: u64) {
@@ -352,13 +377,59 @@ fn whatever_the_firmware_left_does_not_matter() {
         model.leave_as_firmware();
         let mut ram = model.ram.clone();
         let mut unit = started(&model);
+        assert_eq!(model.write(OTHER, 0x10_0000), None);
         lend(&mut unit, &mut ram, NETWORK, 0x10_0000, &[0x5000]);
         assert_eq!(model.write(NETWORK, 0x10_0000), Some(0x5000));
         // The unit protected this for the firmware.
         tables_with(&mut unit, &mut ram, DISK, 0x10_0000, model::PROTECTED);
         assert_eq!(model.write(DISK, 0x10_0000), Some(model::PROTECTED));
-        assert_eq!(model.write(OTHER, 0x10_0000), None);
         assert_eq!(faults(&unit).len(), 1, "those of before do not count");
+        assert_eq!(model.interrupts(), [], "nobody has said where");
+    }
+}
+
+#[test]
+fn nor_does_what_it_left_for_the_interrupts() {
+    for model in Model::all().into_iter().filter(|model| model.checks_interrupts()) {
+        model.leave_as_firmware();
+        let mut ram = model.ram.clone();
+        let mut unit = Unit::new(model.clone(), ram.clone()).unwrap();
+        let mut table = Interrupts::new(false, &mut ram).unwrap();
+        unit.start(Some(&table));
+        assert_eq!(model.interrupt(NETWORK, Message::to(3, 0x51)), None, "without asking the unit");
+        let message = table.set(0x51, NETWORK, 3, &mut ram);
+        unit.forget_interrupts();
+        assert_eq!(model.interrupt(NETWORK, message), Some((3, 0x51)));
+    }
+}
+
+#[test]
+fn a_unit_never_sees_something_by_halves() {
+    let model = Model::all().remove(0);
+    let mut ram = model.ram.clone();
+    let mut unit = started(&model);
+    for page in 1..4 {
+        let (_, tables) = lend(&mut unit, &mut ram, NETWORK, 0x10_0000, &[page * 0x1000]);
+        let is_it = |change: &&(u64, u64)| change.1 == tables.root | 1;
+        let entry = ram.0.borrow().changes.iter().find(is_it).expect("the device sees them").0;
+        assert!(ram.was_never_by_halves(entry));
+    }
+    let mut table = Interrupts::new(true, &mut ram).unwrap();
+    for cpu in 1..4 {
+        table.set(0x51, NETWORK, cpu, &mut ram);
+        assert!(ram.was_never_by_halves(table.address + 0x51 * 16));
+    }
+}
+
+#[test]
+fn it_can_be_told_as_many_things_as_necessary() {
+    for model in Model::all() {
+        let mut ram = model.ram.clone();
+        let mut unit = started(&model);
+        let (domain, _) = lend(&mut unit, &mut ram, NETWORK, 0x10_0000, &[0x5000]);
+        // More than those that fit in the queue.
+        (0..300).for_each(|_| unit.forget(domain));
+        assert_eq!(model.write(NETWORK, 0x10_0000), Some(0x5000));
     }
 }
 
@@ -376,12 +447,12 @@ fn what_is_blocked_is_told() {
         tables.map(0x10_0000, [0x5000].into_iter(), READ, &mut ram).unwrap();
         unit.add(NETWORK).unwrap();
         unit.show(NETWORK, Sight::Tables { root: tables.root, levels: tables.levels, domain });
-        unit.tell_faults(Message { address: 0xfee0_1000, data: 0xf3 }, 0);
+        unit.tell_faults(Message { address: 0xfee0_1000, data: 0xf3 }, 0x1200);
         assert_eq!(model.interrupts(), []);
 
         assert_eq!(model.read(NETWORK, 0x10_0123), Some(0x5123));
         assert_eq!(model.write(NETWORK, 0x10_0123), None);
-        assert_eq!(model.interrupts(), [(0xfee0_1000, 0xf3)]);
+        assert_eq!(model.interrupts(), [(0x1200_fee0_1000, 0xf3)]);
         assert_eq!(model.read(NETWORK, 0x20_0123), None);
         assert_eq!(model.interrupts().len(), 1, "it was already told");
         let first = Fault { source: NETWORK, reason: 5, attempt: Attempt::Write(0x10_0000) };
@@ -399,6 +470,30 @@ fn what_is_blocked_is_told() {
         assert_eq!(faults(&unit), [last]);
         assert_eq!(unit.take_fault(), None);
     }
+}
+
+#[test]
+fn the_oldest_faults_are_first() {
+    for model in Model::all() {
+        let unit = started(&model);
+        let count = model.fault_count() as u64;
+        let mut all = 1..;
+        // Each time they start at another place.
+        for _ in 0..5 {
+            let some: Vec<_> = all.by_ref().take((count / 2 + 1).min(count) as usize).collect();
+            some.iter().for_each(|page| assert_eq!(model.write(NETWORK, page * 0x1000), None));
+            let expected: Vec<_> = some.iter().map(|page| Attempt::Write(page * 0x1000)).collect();
+            assert_eq!(faults(&unit).iter().map(|fault| fault.attempt).collect::<Vec<_>>(), expected);
+        }
+    }
+}
+
+#[test]
+fn a_unit_that_lies_does_not_keep_the_cpu() {
+    let model = Model::all().remove(0);
+    let unit = started(&model);
+    model.start_lying();
+    assert_eq!(unit.take_fault(), None);
 }
 
 #[test]
@@ -514,6 +609,25 @@ fn a_unit_that_stops_answering_stops_the_system() {
 }
 
 #[test]
+#[should_panic(expected = "the IOMMU does not understand")]
+fn a_unit_that_does_not_understand_stops_the_system() {
+    let model = Model::all().remove(0);
+    let mut unit = started(&model);
+    model.stop_understanding();
+    unit.forget(Domain(5));
+}
+
+#[test]
+#[should_panic(expected = "there is something at 0x100000")]
+fn two_things_are_never_in_the_same_place() {
+    let mut ram = Ram::new(true, 10);
+    let mut tables = Tables::new(4, &mut ram).unwrap();
+    for page in [0x5000, 0x6000] {
+        _ = tables.map(0x10_0000, core::iter::once(page), READ, &mut ram);
+    }
+}
+
+#[test]
 fn the_interrupts_work_in_the_best_way_that_all_can_use() {
     const CHECKS: u8 = 1 << 0;
     const AVOIDS: u8 = 1 << 1;
@@ -525,6 +639,8 @@ fn the_interrupts_work_in_the_best_way_that_all_can_use() {
     let all = [model::REST, model::GRAPHICS];
     assert_eq!(checks(CHECKS, &all), Checks::All);
     assert_eq!(checks(CHECKS, &[model::REST, narrow]), Checks::OnlyNarrow);
+    assert_eq!(checks(CHECKS, &[narrow, model::REST]), Checks::OnlyNarrow);
+    assert_eq!(checks(CHECKS, &[none, model::REST]), Checks::Nothing);
     assert_eq!(checks(CHECKS | AVOIDS, &all), Checks::OnlyNarrow, "the firmware asks for it");
     assert_eq!(checks(CHECKS, &[model::REST, none]), Checks::Nothing);
     assert_eq!(checks(0, &all), Checks::Nothing, "the firmware says that it does not work");

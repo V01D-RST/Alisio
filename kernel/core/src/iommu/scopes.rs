@@ -29,7 +29,7 @@ pub fn look_after<C>(table: &Remapping, found: &[Found<C>]) -> Vec<Care> {
     let units = || table.units().enumerate().filter(|(_, unit)| unit.segment == segment);
     for (position, unit) in units() {
         for index in all_in(unit.scopes(), found) {
-            cares[index].unit.get_or_insert(position);
+            cares[index].unit = Some(position);
         }
     }
     let rest = units().find(|(_, unit)| unit.has_the_rest).map(|(position, _)| position);
@@ -49,7 +49,7 @@ pub fn look_after<C>(table: &Remapping, found: &[Found<C>]) -> Vec<Care> {
 /// They always are whole pages, but this comes from the firmware (8.4).
 fn pages_of(memory: &Range<u64>) -> Range<u64> {
     let start = memory.start / PAGE_SIZE * PAGE_SIZE;
-    start..memory.end.checked_next_multiple_of(PAGE_SIZE).unwrap_or(start).max(start)
+    start..memory.end.checked_next_multiple_of(PAGE_SIZE).unwrap_or(start)
 }
 
 /// The bridges that lead to one, from the nearest.
@@ -96,7 +96,8 @@ mod tests {
     use std::vec;
 
     /// Of a laptop, with a dock: `0:2` graphics, `0:0x14` USB, `0:0x1c` a port with a disk, and `0:0x1d` a
-    /// port with a switch, with a device in one of its ports and an old bridge in the other.
+    /// port with a switch, with a device in one of its ports and an old bridge in the other. Behind that one
+    /// there is a device, and another way to PCI Express.
     fn laptop() -> Computer {
         let mut computer = Computer::default();
         computer.add(0, 0x02, 0, Computer::DEVICE);
@@ -110,6 +111,9 @@ mod tests {
         computer.add(4, 0, 0, Computer::DEVICE);
         computer.port(5, 0, 6, 7);
         computer.add(6, 1, 0, Computer::DEVICE);
+        computer.port(6, 2, 7, 8);
+        computer.port(7, 0, 8, 6);
+        computer.add(8, 0, 0, Computer::DEVICE);
         computer
     }
 
@@ -139,7 +143,8 @@ mod tests {
         let mut found = units(&laptop(), &table);
         found.retain(|(_, unit)| unit.is_some());
         let places: Vec<_> = found.iter().map(|(place, _)| *place).collect();
-        assert_eq!(places, [(0, 0x1d), (2, 0), (3, 0), (3, 1), (4, 0), (5, 0), (6, 1)]);
+        let near = [(0, 0x1d), (2, 0), (3, 0), (3, 1), (4, 0), (5, 0)];
+        assert_eq!(places, [&near[..], &[(6, 1), (6, 2), (7, 0), (8, 0)]].concat());
     }
 
     #[test]
@@ -202,6 +207,9 @@ mod tests {
     fn behind_an_old_bridge_nobody_knows_who_is_who() {
         let mut hidden = all(&laptop(), &table(0, &[]));
         hidden.retain(|(_, care)| care.is_hidden);
-        assert_eq!(hidden.iter().map(|(place, _)| *place).collect::<Vec<_>>(), [(6, 1)]);
+        assert_eq!(
+            hidden.iter().map(|(place, _)| *place).collect::<Vec<_>>(),
+            [(6, 1), (6, 2), (7, 0), (8, 0)]
+        );
     }
 }
