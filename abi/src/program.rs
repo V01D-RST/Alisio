@@ -102,10 +102,13 @@ pub const CLEAR: u64 = 17;
 /// at the other. A side is closed when nobody has it.
 pub const CREATE_CHANNEL: u64 = 18;
 /// Channel [WRITE], address of a [`Letter`]. Its handles [SEND] stop being of this program. If the
-/// call fails, they do not. A channel cannot be sent through itself.
+/// call fails, they do not. A channel cannot be sent through itself, nor if one would then be inside
+/// itself, in messages that others carry: nobody could ever receive it. To know that, there cannot be
+/// too many of them either: several hundred.
 pub const SEND: u64 = 19;
 /// Channel [READ], address for a [`Letter`], limit. Gives a `Reply` if the sender waits for an
-/// answer, or 0. If there is no memory for the handles, the message stays in the channel.
+/// answer, or 0. If there is no memory for the handles, the message stays in the channel, unless somebody
+/// has sent the channel through one of them meanwhile.
 pub const RECEIVE: u64 = 20;
 /// Channel [WRITE], address of a [`Letter`], limit. The same as [`SEND`], but it waits for the
 /// answer, which goes in the same place. Meanwhile, who has the message is as important as this

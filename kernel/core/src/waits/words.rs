@@ -238,15 +238,17 @@ impl<W: World> Waits<'_, W> {
     }
 }
 
-/// All the locks of the words, and that of the loans. There is one for the whole system.
+/// The locks that are not of anything in particular. There is one for the whole system.
 pub struct Table<W: World> {
     pub buckets: [W::Lock<Bucket<W>>; BUCKETS],
     pub loans: W::Lock<Key>,
+    /// Whoever puts a side of a channel inside another channel.
+    pub nesting: W::Lock<()>,
 }
 
 impl<W: World> Default for Table<W> {
     fn default() -> Self {
         let buckets = core::array::from_fn(|_| Exclusive::new(Bucket::new()));
-        Self { buckets, loans: Exclusive::new(Key::new()) }
+        Self { buckets, loans: Exclusive::new(Key::new()), nesting: Exclusive::new(()) }
     }
 }

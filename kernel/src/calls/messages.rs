@@ -44,7 +44,8 @@ impl Caller<'_> {
         let list = alloc::vec![Element::Take(channel.0.clone()).into()];
         let message = to_message(self.wait_for(Mode::Any, list, limit, room))?;
         self.unpack(message, letter).unwrap_or_else(|message| {
-            waits::with(|waits| waits.put_back(&channel.0, Parcel::from([message])));
+            let mut parcel = Parcel::from([message]);
+            waits::with(|waits| waits.put_back(&channel.0, &mut parcel));
             Err(Error::OUT_OF_MEMORY)
         })
     }
@@ -177,6 +178,7 @@ fn to_error(error: SendError) -> Error {
     match error {
         SendError::Full => Error::FULL,
         SendError::Closed => Error::CLOSED,
+        SendError::Nested => Error::BAD_ARGUMENT,
     }
 }
 

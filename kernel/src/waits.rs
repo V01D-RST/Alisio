@@ -26,8 +26,11 @@ pub type Parcel = waits::Parcel<Threads>;
 pub type Owner = waits::Owner<Threads>;
 pub type End = waits::End<Threads>;
 
-static TABLE: Table<Threads> =
-    Table { buckets: [const { Counted::new(Bucket::new()) }; BUCKETS], loans: Counted::new(Key::new()) };
+static TABLE: Table<Threads> = Table {
+    buckets: [const { Counted::new(Bucket::new()) }; BUCKETS],
+    loans: Counted::new(Key::new()),
+    nesting: Counted::new(()),
+};
 
 /// What the logic needs from the rest of the kernel.
 pub struct Threads {
@@ -52,6 +55,10 @@ impl World for Threads {
 
     fn as_reply(object: &Object) -> Option<&Arc<waits::Reply<Self>>> {
         if let Object::Reply(reply) = object { Some(&reply.0) } else { None }
+    }
+
+    fn as_end(object: &Object) -> Option<&End> {
+        if let Object::Channel(channel) = object { Some(&channel.0) } else { None }
     }
 
     fn read(&self, word: Word, place: u64, size: WordSize) -> u64 {

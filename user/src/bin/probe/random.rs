@@ -4,7 +4,7 @@
 use core::sync::atomic::{AtomicU32, Ordering};
 
 use alisio_abi::program::*;
-use system::objects::{close, copy, create_memory, create_process, create_space, map, unmap};
+use system::objects::{close, create_memory, create_process, create_space, map, unmap};
 use system::waits::{after, not_same, on};
 use system::{call, log};
 
@@ -382,11 +382,6 @@ impl State {
         for i in 0..count {
             let number = self.handle(Kind::Event);
             handles[i] = Handle(number as u32);
-            let known = self.open[..self.count].iter().find(|known| known.handle == number);
-            // Two channels, each one inside the other, would never go away.
-            if known.is_some_and(|known| known.channel > channel) {
-                handles[i] = Handle(0);
-            }
             let number = handles[i].0.into();
             let is_there_twice = handles[..i].contains(&handles[i]);
             let own = self.check(number, &ALL_KINDS, Rights::SEND);
@@ -434,6 +429,10 @@ impl State {
         expected = expected.and(if is_wrong { Err(Error::BAD_ADDRESS) } else { in_letter });
         let sent = self.letter.handles;
         let sent = &sent[..self.letter.count.min(Letter::MAX_HANDLES as u32) as usize];
+        // One of those channels could end up inside itself.
+        let is_channel = |handle: &Handle| self.find(handle.0.into()).kind == Kind::Channel;
+        let can_be_nested = number != RECEIVE && in_letter.is_ok() && sent.iter().any(is_channel);
+        let nested = if can_be_nested { Error::BAD_ARGUMENT } else { Error::NONE };
         // Nobody can answer, because there is no other thread.
         let limit = if self.random.below(2) == 0 { NOW } else { after(1000) };
         // SAFETY: the kernel only writes in the letter, or where there is nothing.
@@ -445,9 +444,9 @@ impl State {
             (Err(_), Ok(_)) => false,
             (Ok(()), Ok(_)) => matches!(number, SEND | RECEIVE),
             (Ok(()), Err(error)) => match number {
-                SEND => [Error::FULL, Error::CLOSED].contains(&error),
+                SEND => [Error::FULL, Error::CLOSED].contains(&error) || error == nested,
                 RECEIVE => [Error::TIMED_OUT, Error::CLOSED].contains(&error),
-                CALL => [Error::FULL, Error::CLOSED, Error::TIMED_OUT].contains(&error),
+                CALL => [Error::FULL, Error::CLOSED, Error::TIMED_OUT].contains(&error) || error == nested,
                 _ => error == Error::CLOSED,
             },
         };
@@ -744,18 +743,7 @@ extern "sysv64" fn call_without_end(seed: u64, _: u64) -> ! {
             COPY | CREATE_MEMORY | CREATE_SPACE | CREATE_PROCESS | START_THREAD | CREATE_EVENT | CLONE
             | CREATE_GROUP => keep(&mut random, Handle(value as u32)),
             CREATE_CHANNEL => {
-                // Two channels, each one inside the other, would never go away: a side that can be
-                // sent never gets anything.
-                let mut sides = [value as u32, (value >> 32) as u32].map(Handle);
-                let all = first_rights::CHANNEL.without(Rights::SEND);
-                let is_for_sending = random.below(2) == 0;
-                let rights = [all, if is_for_sending { all.without(Rights::WRITE) } else { all }];
-                for (side, rights) in sides.iter_mut().zip(rights).skip(usize::from(is_for_sending)) {
-                    // Another thread may have closed it: any number can be a handle by chance.
-                    let new = copy(*side, rights);
-                    close(*side).ok();
-                    *side = new.unwrap_or(Handle(0));
-                }
+                let sides = [value as u32, (value >> 32) as u32].map(Handle);
                 sides.into_iter().for_each(|side| keep(&mut random, side));
             }
             RECEIVE | CALL => {

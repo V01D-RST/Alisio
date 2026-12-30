@@ -19,6 +19,7 @@ struct Id(u32);
 enum Thing {
     Number(u32),
     Reply(Arc<Reply<Fake>>),
+    End(End<Fake>),
 }
 
 /// The rest of the computer: threads that are woken up, and the memory of the programs.
@@ -46,6 +47,9 @@ impl World for Fake {
 
     fn as_reply(object: &Thing) -> Option<&Arc<Reply<Self>>> {
         if let Thing::Reply(reply) = object { Some(reply) } else { None }
+    }
+    fn as_end(object: &Thing) -> Option<&End<Self>> {
+        if let Thing::End(end) = object { Some(end) } else { None }
     }
     fn read(&self, _: Word, place: u64, _: WordSize) -> u64 {
         // The program can change it at any moment.
@@ -397,11 +401,11 @@ fn a_message_goes_to_who_has_waited_the_longest() {
     // It could not keep it, so it is as if nobody had received it.
     let message = assert_number(sim.receive(&a, &right), 3);
     sim.send(&left, 4).unwrap();
-    sim.waits.put_back(&right, Parcel::from([message]));
+    sim.waits.put_back(&right, &mut Parcel::from([message]));
     assert_number(sim.receive(&c, &right), 3);
     assert_number(sim.receive(&c, &right), 4);
     sim.park(&b, vec![Element::Take(right.clone())]);
-    sim.waits.put_back(&right, parcel(5));
+    sim.waits.put_back(&right, &mut parcel(5));
     assert_number(sim.outcome(&b), 5);
 }
 
@@ -674,7 +678,7 @@ fn a_loan_goes_where_the_reply_goes() {
     let message = assert_number(sim.receive(&server, &right), 1);
     assert_eq!(sim.importance(&server), Normal);
     // It could not receive it, after all.
-    sim.waits.put_back(&right, Parcel::from([message]));
+    sim.waits.put_back(&right, &mut Parcel::from([message]));
     assert_eq!(sim.importance(&server), Background);
     sim.receive(&server, &right);
     // It gives the work to somebody who asks for it.
@@ -1177,4 +1181,137 @@ fn check(sim: &Sim, model: &Model, threads: &[Thread], step: usize) {
             "step {step}: {thread} is {actual}, not {expected}"
         );
     }
+}
+
+/// A message with sides of channels.
+fn carrying(ends: &[&End<Fake>]) -> Parcel<Fake> {
+    let mut parcel = parcel(1);
+    let things = ends.iter().map(|end| (Thing::End((*end).clone()), Rights::ALL));
+    parcel.front_mut().unwrap().objects.extend(things);
+    parcel
+}
+
+/// Nobody could ever receive it, nor what comes with it.
+#[test]
+fn a_channel_cannot_be_inside_itself() {
+    let mut sim = Sim::new();
+    let [a] = sim.threads();
+    let [one, two, three] = [0; 3].map(|_| End::pair());
+    sim.waits.send(&one[0], &mut carrying(&[&two[1]])).unwrap();
+    sim.waits.send(&two[0], &mut carrying(&[&three[1]])).unwrap();
+    // Straight away, through one that is there, and through two. The message is still of who sends it.
+    for (to, end) in [(&one, &one), (&two, &one), (&three, &one), (&three, &two)] {
+        let mut parcel = carrying(&[&End::pair()[0], &end[1]]);
+        assert_eq!(sim.waits.send(&to[0], &mut parcel), Err(SendError::Nested));
+        assert_eq!(parcel.len(), 1);
+        let reply = Arc::new(Reply::new());
+        let answer = sim.waits.call(&a, &to[0], &reply, &mut parcel, true);
+        assert!(matches!(answer, Err(SendError::Nested)));
+        assert_eq!(parcel.len(), 1);
+    }
+    // The other sides are not there, and the other way around there is no problem.
+    sim.waits.send(&three[0], &mut carrying(&[&one[0], &two[0]])).unwrap();
+    sim.waits.send(&one[0], &mut carrying(&[&three[1]])).unwrap();
+    // Once somebody has received what was in the way, it can be sent. And then it cannot come back.
+    let Some(Outcome::Message(message)) = sim.receive(&a, &two[1]) else { panic!("there is one") };
+    sim.waits.send(&three[0], &mut carrying(&[&two[1]])).unwrap();
+    let mut message = Parcel::from([message]);
+    sim.waits.put_back(&two[1], &mut message);
+    assert_eq!(message.len(), 1, "it would be inside itself");
+    let Some(Outcome::Message(first)) = sim.receive(&a, &three[1]) else { panic!("there is one") };
+    let Some(Outcome::Message(second)) = sim.receive(&a, &three[1]) else { panic!("there is one") };
+    sim.waits.put_back(&two[1], &mut message);
+    assert!(message.is_empty());
+    drop((first, second));
+}
+
+/// Looking has to end soon, because meanwhile nobody else can send any channel.
+#[test]
+fn there_can_be_many_channels_inside_others_but_not_too_many() {
+    let mut sim = Sim::new();
+    let mut last = End::pair();
+    let mut depth = 0;
+    let next_one = |_| {
+        let next = End::pair();
+        let result = sim.waits.send(&next[0], &mut carrying(&[&last[1]]));
+        assert!(matches!(result, Ok(()) | Err(SendError::Nested)));
+        depth += u32::from(result.is_ok());
+        result.is_ok().then_some(core::mem::replace(&mut last, next))
+    };
+    let all: Vec<_> = (0..10_000).map_while(next_one).collect();
+    assert!((500..=1024).contains(&depth), "{depth}");
+    // With several ways to get to each one, there would be more ways than anybody can try.
+    let mut last = End::pair();
+    for _ in 0..100 {
+        let next = End::pair();
+        let result = sim.waits.send(&next[0], &mut carrying(&[&last[1]; 16]));
+        if result.is_err() {
+            return drop(all);
+        }
+        last = next;
+    }
+    panic!("it takes for ever");
+}
+
+/// Which side of a channel each message has inside, for each side.
+type Inside = HashMap<(usize, usize), VecDeque<Vec<(usize, usize)>>>;
+
+fn can_reach(inside: &Inside, from: (usize, usize), to: (usize, usize)) -> bool {
+    let (mut next, mut seen) = (vec![from], std::collections::HashSet::new());
+    while let Some(side) = next.pop() {
+        if side == to {
+            return true;
+        }
+        if seen.insert(side) {
+            next.extend(inside.get(&side).into_iter().flatten().flatten());
+        }
+    }
+    false
+}
+
+/// It is refused exactly when it has to be.
+#[test]
+fn channels_inside_others_at_random() {
+    let mut refused = 0;
+    for seed in 0..300 {
+        let mut random = Random(seed);
+        let mut sim = Sim::new();
+        let [a] = sim.threads();
+        let channels: Vec<_> = (0..5).map(|_| End::pair()).collect();
+        let mut inside = Inside::new();
+        for _ in 0..200 {
+            let mut side = || ((random.next() % 5) as usize, (random.next() % 2) as usize);
+            let (to, sent) = (side(), [side(), side()]);
+            let end = |(channel, side): (usize, usize)| &channels[channel][side];
+            let count = inside.entry(to).or_default().len();
+            match random.next() % 5 {
+                0..2 => {
+                    let sent = &sent[..1 + (random.next() % 2) as usize];
+                    if count == MAX_QUEUED {
+                        continue;
+                    }
+                    let is_wrong = sent.iter().any(|side| can_reach(&inside, *side, to));
+                    let ends: Vec<_> = sent.iter().map(|side| end(*side)).collect();
+                    let result = sim.waits.send(end((to.0, 1 - to.1)), &mut carrying(&ends));
+                    assert_eq!(result, if is_wrong { Err(SendError::Nested) } else { Ok(()) });
+                    refused += u32::from(is_wrong);
+                    if !is_wrong {
+                        inside.get_mut(&to).unwrap().push_back(sent.to_vec());
+                    }
+                }
+                what if let Some(sent) = inside.get_mut(&to).unwrap().pop_front() => {
+                    let outcome = sim.receive(&a, end(to));
+                    let Some(Outcome::Message(message)) = outcome else { panic!("{outcome:?}") };
+                    if what == 4 {
+                        let mut parcel = Parcel::from([message]);
+                        sim.waits.put_back(end(to), &mut parcel);
+                        assert!(parcel.is_empty(), "nobody has sent anything meanwhile");
+                        inside.get_mut(&to).unwrap().push_front(sent);
+                    }
+                }
+                _ => (),
+            }
+        }
+    }
+    assert!(refused > 1000, "{refused}");
 }
