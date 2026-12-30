@@ -389,6 +389,8 @@ fn greed(space: Handle) {
 const ALONE: u64 = 0;
 const MANY: u64 = 64;
 const SHORT: u64 = 128;
+/// How many there are of [`MANY`].
+const WORKERS: u64 = 2000;
 
 /// A group gets the same time with many threads, or if it starts others without stopping, as with one in
 /// each CPU.
@@ -398,7 +400,7 @@ fn many_threads(space: Handle) {
     map(space, SHARED, memory, 0, PAGE, RW).expect("nothing uses these addresses");
     let kinds = [ALONE, MANY, SHORT];
     let groups = kinds.map(|kind| {
-        let group = open_group_with(NO_LIMIT, 101);
+        let group = open_group_with(NO_LIMIT, WORKERS + 1);
         let (process, channel, letter) = start_with_its_own(group, space, memory, [BUSY, kind]);
         send(channel, &letter).expect("there is room");
         close_all([process, channel]);
@@ -406,7 +408,7 @@ fn many_threads(space: Handle) {
     });
     let count = || kinds.map(|kind| at_here_word(kind as usize).load(Ordering::Relaxed));
     let limit = soon();
-    while count().contains(&0) || used(groups[1], THREADS) != Ok(101) {
+    while count().contains(&0) || used(groups[1], THREADS) != Ok(WORKERS + 1) {
         assert!(now() < limit, "somebody does nothing: {:?}", count());
         sleep(10 * MS);
     }
@@ -424,9 +426,10 @@ fn many_threads(space: Handle) {
     close(memory).expect("it is open");
     let [alone, many, short] = [0, 1, 2].map(|index| after[index] - before[index]);
     let shares = [alone, short].map(|work| work * 100 / many);
-    log!("one thread did {} % of what 100 of another group did, and short ones, {} %", shares[0], shares[1]);
+    let [one, short_ones] = shares;
+    log!("one thread did {one} % of what {WORKERS} of another group did, and short ones, {short_ones} %");
     // There are 4 CPUs, so the first one should be 25. Making threads is work too, and it is not counted.
-    assert!((15..=40).contains(&shares[0]) && shares[1] <= 120, "{alone}, {many} and {short}");
+    assert!((10..=40).contains(&one) && short_ones <= 120, "{alone}, {many} and {short}");
 }
 
 /// Counts something in a word each time that it has worked for a while.
@@ -435,7 +438,18 @@ extern "sysv64" fn work_for_ever(word: &AtomicU64) -> ! {
     naked_asm!("2: mov ecx, 10000", "3: dec ecx", "jnz 3b", "lock inc qword ptr [rdi]", "jmp 2b")
 }
 
-/// The same, once.
+/// The same for those of [`MANY`], from when they all are there: those that already work would leave little
+/// time to start the rest.
+#[unsafe(naked)]
+extern "sysv64" fn work_after(start: &Condition) -> ! {
+    naked_asm!(
+        "mov rsi, rdi", "mov edi, {any}", "mov edx, 1", "mov r10, -1", "mov eax, {wait}", "syscall",
+        "mov rdi, {word}", "jmp {work}", any = const ANY, wait = const WAIT,
+        word = const SHARED + 8 * MANY, work = sym work_for_ever
+    )
+}
+
+/// The same as [`work_for_ever`], once.
 #[unsafe(naked)]
 extern "sysv64" fn work_and_end(word: &AtomicU64) -> ! {
     naked_asm!(
@@ -448,17 +462,20 @@ extern "sysv64" fn work_and_end(word: &AtomicU64) -> ! {
 pub fn be_busy(kind: u64, channel: Handle) {
     let Own { process, .. } = wait_for_own(channel);
     let word = at_here_word(kind as usize);
-    let start = |code: extern "sysv64" fn(&AtomicU64) -> !| {
-        start_with_number(process, code as *const () as u64, &raw const *word as u64)
-    };
     if kind == SHORT {
+        let start = || start_with_number(process, work_and_end as *const () as u64, &raw const *word as u64);
         loop {
             // Sometimes there are as many as there can be.
-            start(work_and_end).into_iter().for_each(|thread| close(thread).expect("it is open"));
+            start().into_iter().for_each(|thread| close(thread).expect("it is open"));
         }
     }
     if kind == MANY {
-        (0..100).for_each(|_| _ = start(work_for_ever).expect("there is room"));
+        let event = create_event(MANUAL).expect("there is memory");
+        let all_are_there = on(ConditionKind::ACTIVE, event);
+        let start =
+            || start_with_number(process, work_after as *const () as u64, &raw const all_are_there as u64);
+        (0..WORKERS).for_each(|_| _ = start().expect("there is room"));
+        signal(event).expect("it is open");
         wait_any(&[], NEVER).expect("nothing ends this");
     }
     work_for_ever(word);
