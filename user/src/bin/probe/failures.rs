@@ -91,7 +91,7 @@ fn check_what_cannot_start(space: Handle, all: &[u8]) {
     // The first one is right, so there is something to leave behind.
     let last = (0..3).rev().find(|index| copy[size_at(*index)] != [0; 8]).expect("it has some");
     assert_ne!(last, 0);
-    copy[size_at(last)].copy_from_slice(&(1u64 << 40).to_le_bytes());
+    copy[size_at(last)].copy_from_slice(&(1u64 << 38).to_le_bytes());
     for _ in 0..100 {
         assert_eq!(start(copy, "adder"), Err(StartError::Kernel(Error::OUT_OF_MEMORY)));
         let occupied = programs::start(space, ARCHIVE, all, "adder", 0).map(drop);
@@ -140,8 +140,8 @@ static WAYS: [Way; 13] = [
         }
     }),
     // Each part of the program only allows what it needs.
-    (Status::failed(PAGE_FAULT), forbidden!("mov byte ptr [{}], 1", "ud2", sym answer_one)),
-    (Status::failed(PAGE_FAULT), forbidden!("mov byte ptr [{}], 1", "ud2", sym WAYS)),
+    (Status::failed(PAGE_FAULT), forbidden!("mov byte ptr [rip + {}], 1", "ud2", sym answer_one)),
+    (Status::failed(PAGE_FAULT), forbidden!("mov byte ptr [rip + {}], 1", "ud2", sym WAYS)),
 ];
 
 fn fail() {

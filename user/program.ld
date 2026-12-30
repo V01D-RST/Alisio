@@ -9,17 +9,20 @@ PHDRS {
 }
 
 SECTIONS {
-    . = 0x400000; /* anywhere within ADDRESSES in abi/src/program.rs, below 2 GiB */
+    /* The highest part that programs can have: see UPPER_PART in abi/src/program.rs. */
+    . = 0x7f8000400000;
 
+    __text_start = .;
     .text : { *(.text .text.*) } :text
 
     . = ALIGN(4096);
     __rodata_start = .;
-    .rodata : { *(.rodata .rodata.*) } :rodata
+    /* The last ones would be written when the program is loaded, if somebody had to move it. */
+    .rodata : { *(.rodata .rodata.*) *(.data.rel.ro .data.rel.ro.*) *(.got .got.*) } :rodata
 
     . = ALIGN(4096);
     __data_start = .;
-    .data : { *(.data .data.*) *(.got .got.*) } :data
+    .data : { *(.data .data.*) } :data
     .bss : { *(.bss .bss.*) *(COMMON) } :data
     __end = .;
 

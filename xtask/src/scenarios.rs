@@ -728,14 +728,14 @@ const SCENARIOS: &[Scenario] = &[
         name: "the kernel cannot read the memory of a program by mistake",
         cmdline: "test=program-smap protection=none",
         end: End::Failure,
-        output: &["PANIC: read of protected memory at 0x4"],
+        output: &["PANIC: read of protected memory at 0x7f8000"],
         ..PROGRAM
     },
     Scenario {
         name: "the kernel cannot run the code of a program",
         cmdline: "test=program-smep protection=none",
         end: End::Failure,
-        output: &["PANIC: execution of non-executable memory at 0x4"],
+        output: &["PANIC: execution of non-executable memory at 0x7f8000"],
         ..PROGRAM
     },
     Scenario {

@@ -27,6 +27,11 @@ use core::ops::Range;
 /// an address that does not exist.
 pub const ADDRESSES: Range<u64> = 0x1_0000..0x7fff_ffff_f000;
 
+/// The part of them where our own programs are, code and stacks included. That way, any of them can
+/// run a program of another system below: see [`ENTER`]. The page tables have a single entry for it
+/// in their root.
+pub const UPPER_PART: Range<u64> = 0x7f80_0000_0000..ADDRESSES.end;
+
 pub const STACK_SIZE: u64 = 64 * 1024;
 pub const STACK_END: u64 = ADDRESSES.end;
 

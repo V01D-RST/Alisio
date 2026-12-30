@@ -21,6 +21,8 @@ mod random;
 mod team;
 mod waits;
 
+use objects::code;
+
 #[unsafe(naked)]
 #[unsafe(no_mangle)]
 unsafe extern "sysv64" fn _start() -> ! {
@@ -253,7 +255,7 @@ fn keep_registers(seed: u64) {
         after.flags &= FLAGS;
         let [rax, rcx, rdx, ..] = after.general;
         assert_eq!((rax, rdx), (Error::UNKNOWN_CALL.0, 0));
-        assert!((0x40_0000..0x50_0000).contains(&rcx), "RCX is where the program was");
+        assert!((code()..code() + 0x10_0000).contains(&rcx), "RCX is where the program was");
         after.general[..3].copy_from_slice(&before.general[..3]);
         after.general[10] = before.general[10]; // R11
         check(&before, &after, round);

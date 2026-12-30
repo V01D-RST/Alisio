@@ -15,7 +15,7 @@ fn soon() -> u64 {
 
 /// The most that there can be in a team.
 pub const MOST: usize = 64;
-const STACKS: u64 = 0x7000_0000;
+const STACKS: u64 = UPPER_PART.start + 0x7000_0000;
 /// Each one, with something that is not there before it.
 const STEP: u64 = STACK_SIZE + PAGE_SIZE;
 

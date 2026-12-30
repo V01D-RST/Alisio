@@ -120,9 +120,15 @@ fn snoop(given: Handle, of_parent: Handle) {
 
 unsafe extern "C" {
     // From the linker script.
+    static __text_start: u8;
     static __rodata_start: u8;
     static __data_start: u8;
     static __end: u8;
+}
+
+/// Where the code of this program starts.
+pub fn code() -> u64 {
+    &raw const __text_start as u64
 }
 
 /// Starts this same program again, in another process. `space` is the one of this program.
@@ -135,7 +141,7 @@ pub fn start_child(space: Handle, what: u64, detail: u64, given: Option<Handle>)
 pub fn start_child_in(child: Handle, space: Handle, what: u64, detail: u64, given: Option<Handle>) -> Handle {
     let [rodata, data, end] =
         [&raw const __rodata_start, &raw const __data_start, &raw const __end].map(|symbol| symbol as u64);
-    for (start, end, access) in [(0x40_0000, rodata, RX), (rodata, data, Rights::READ), (data, end, RW)] {
+    for (start, end, access) in [(code(), rodata, RX), (rodata, data, Rights::READ), (data, end, RW)] {
         if start == end {
             continue;
         }
@@ -293,9 +299,9 @@ fn check_memory(space: Handle) {
         (u64::MAX - PAGE + 1, 0, PAGE, RW, bad_address),
         (0xffff_8000_0000_0000, 0, PAGE, RW, bad_address),
         // Where the program itself is.
-        (0x40_0000, 0, PAGE, RW, bad_address),
+        (code(), 0, PAGE, RW, bad_address),
         (STACK_END - PAGE, 0, PAGE, RW, bad_address),
-        (0x40_0000 - PAGE, 0, 2 * PAGE, RW, bad_address),
+        (code() - PAGE, 0, 2 * PAGE, RW, bad_address),
     ] {
         assert_eq!(map(space, address, memory, offset, size, access), expected, "{size:#x} at {address:#x}");
     }

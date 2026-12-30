@@ -70,7 +70,7 @@ pub fn artifacts(for_qemu: bool) -> Result<Artifacts, String> {
     cargo(&["build", "--quiet"], &LOADER)?;
     let features: &[&str] = if for_qemu { &["--features=qemu"] } else { &[] };
     cargo(&["build", "--quiet"], &[&KERNEL, features].concat())?;
-    cargo(&["build", "--quiet"], &PROGRAMS)?;
+    cargo_in("user", &["build", "--quiet"], &PROGRAMS)?;
     let read = |path: &str| std::fs::read(root().join(path)).map_err(|e| format!("{path}: {e}"));
     Ok(Artifacts {
         loader: read("target/x86_64-unknown-uefi/release/bootx64.efi")?,
@@ -101,7 +101,7 @@ pub fn lints() -> Result<(), String> {
     cargo(&["clippy", "--quiet"], &[&LOADER[..], &deny].concat())?;
     cargo(&["clippy", "--quiet"], &[&KERNEL[..], &deny].concat())?;
     cargo(&["clippy", "--quiet"], &[&KERNEL[..], &["--features=qemu"], &deny].concat())?;
-    cargo(&["clippy", "--quiet"], &[&PROGRAMS[..], &deny].concat())
+    cargo_in("user", &["clippy", "--quiet"], &[&PROGRAMS[..], &deny].concat())
 }
 
 fn packages() -> Vec<String> {
@@ -109,8 +109,13 @@ fn packages() -> Vec<String> {
 }
 
 fn cargo(command: &[&str], arguments: &[&str]) -> Result<(), String> {
+    cargo_in("", command, arguments)
+}
+
+/// Programs have some settings of their own, in `user/.cargo`, which cargo only finds from there.
+fn cargo_in(directory: &str, command: &[&str], arguments: &[&str]) -> Result<(), String> {
     let mut cargo = Command::new(env!("CARGO"));
-    cargo.current_dir(root()).args(command).args(arguments).env("ALISIO_COMMIT", commit());
+    cargo.current_dir(root().join(directory)).args(command).args(arguments).env("ALISIO_COMMIT", commit());
     let status = cargo.status().map_err(|e| format!("cannot run cargo: {e}"))?;
     if status.success() {
         Ok(())

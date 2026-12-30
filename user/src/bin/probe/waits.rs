@@ -7,7 +7,7 @@ use system::objects::*;
 use system::waits::*;
 use system::{call, exit, log};
 
-use crate::objects::{self, HERE, PAGE, RW, THERE, start_child, start_child_in};
+use crate::objects::{self, HERE, PAGE, RW, THERE, code, start_child, start_child_in};
 use crate::team::{MS, close_all, move_to_line, sleep, soon};
 use system::threads::{Own, Team};
 
@@ -74,7 +74,7 @@ fn check_arguments(space: Handle) {
     assert_eq!(wait(ANY, address, MAX_CONDITIONS as u64 + 1), bad_argument);
     assert_eq!(wait(ANY, address, u64::MAX), bad_argument);
     assert_eq!(wait(ALL, address, 0), bad_argument, "nothing would ever end it");
-    for address in [0, 0x40_0000 - 24, STACK_END - 23, 1 << 47, u64::MAX - 22, u64::MAX] {
+    for address in [0, code() - 24, STACK_END - 23, 1 << 47, u64::MAX - 22, u64::MAX] {
         assert_eq!(wait(ANY, address, 1), bad_address, "{address:#x}");
     }
     let page = create_memory(PAGE).expect("there is memory");

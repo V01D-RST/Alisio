@@ -8,7 +8,7 @@ use system::objects::*;
 use system::waits::{after, now, on, wait_any, wait_for};
 use system::{call, exit, log};
 
-use crate::objects::{self, HERE, PAGE, RW, THERE, start_child};
+use crate::objects::{self, HERE, PAGE, RW, THERE, code, start_child};
 use crate::team::{MS, close_all, soon};
 use system::threads::{Own, Team};
 
@@ -184,7 +184,7 @@ fn check_memory(space: Handle) {
     for address in [HERE - 4, THERE + 2 * PAGE, 0, 1 << 47, u64::MAX] {
         assert_eq!(send_from(address), bad_address, "{address:#x}");
     }
-    for address in [start, THERE, HERE - 4, 0x40_0000, 0, 1 << 47, u64::MAX - 100] {
+    for address in [start, THERE, HERE - 4, code(), 0, 1 << 47, u64::MAX - 100] {
         assert_eq!(try_with(RECEIVE, address), bad_address, "{address:#x}");
         assert_eq!(try_with(CALL, address), bad_address, "{address:#x}");
     }
