@@ -87,6 +87,11 @@ impl<W: Locks> Shares<W> {
         Self { list: Growing::new(), free: Exclusive::new(Vec::new()), level, locks: PhantomData }
     }
 
+    /// See [`Growing::size`].
+    pub fn size(&self) -> usize {
+        self.list.size()
+    }
+
     /// A new one, if there is room for it.
     pub fn open(&self) -> Option<ShareId> {
         let number = self.free.lock().pop()?;

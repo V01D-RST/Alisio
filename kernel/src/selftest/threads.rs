@@ -7,6 +7,7 @@ use core::fmt;
 use core::hint::{black_box, spin_loop};
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
+use alisio_abi::boot::PAGE_SIZE;
 use alisio_arch::cpu;
 use alisio_kcore::cpu::CoreType;
 use alisio_kcore::scheduler::Importance::{self, Background, Normal};
@@ -16,7 +17,7 @@ use crate::console::println;
 use crate::lock::Lock;
 use crate::memory::{self, PAGES};
 use crate::threads::{self, Handle, park, sleep, wake};
-use crate::{cpus, interrupts, stack, time};
+use crate::{accounts, cpus, interrupts, stack, time};
 
 pub fn run(test: &str) {
     match test {
@@ -128,8 +129,10 @@ pub fn pages_left() -> u64 {
     loop {
         let [in_use, all, places] = threads::stacks().map(|count| count as u64);
         if in_use == 1 {
-            // One table is enough for many stacks, but it stays there when they go.
-            return free_pages() + all * stack::THREAD_PAGES + places / 16;
+            // One table is enough for many stacks, but it stays there when they go. And so do the lists
+            // that are as long as they have ever been.
+            let lists = (accounts::size_of_table() + threads::size_of_tables()) as u64 / PAGE_SIZE;
+            return free_pages() + all * stack::THREAD_PAGES + places / 16 + lists;
         }
         assert!(cpu::timestamp() < limit, "some threads do not end: {:?} stacks", threads::stacks());
         sleep(1000);

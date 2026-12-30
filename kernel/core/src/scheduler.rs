@@ -356,6 +356,11 @@ impl<W: World> Scheduler<W> {
         Ok(self.shares.open().expect("there are more now"))
     }
 
+    /// The memory of its tables. See [`Growing::size`].
+    pub fn size(&self) -> usize {
+        self.threads.0.size() + self.shares.size()
+    }
+
     /// There will not be more threads in it, but those that there are can go on.
     pub fn remove_share(&self, share: ShareId) {
         self.shares.leave(share);

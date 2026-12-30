@@ -44,6 +44,12 @@ impl<T> Growing<T> {
         numbers(self.parts.iter().position(is_missing).expect("nobody needs so many"))
     }
 
+    /// The memory of its parts, for the tests of the kernel: each one is in a block of `2^n` bytes.
+    pub fn size(&self) -> usize {
+        let parts = self.parts.iter().take_while(|part| !part.load(Ordering::Acquire).is_null());
+        parts.enumerate().map(|(part, _)| (numbers(part).len() * size_of::<T>()).next_power_of_two()).sum()
+    }
+
     /// Only one at a time can do this.
     pub fn grow(&self, make: impl FnMut() -> T) -> Result<(), TryReserveError> {
         let range = self.next();
@@ -89,6 +95,7 @@ mod tests {
                 (number - 1, witness.clone())
             };
             list.grow(make).unwrap();
+            assert_eq!(list.size(), 1024 * ((2 << round) - 1));
             places.extend(
                 (places.len()..list.next().start).map(|number| ptr::from_ref(list.get(number).unwrap())),
             );
@@ -104,5 +111,11 @@ mod tests {
         assert_eq!(Arc::strong_count(&witness), places.len() + 1);
         drop(list);
         assert_eq!(Arc::strong_count(&witness), 1);
+
+        // A block is never of 3000 bytes.
+        let list = Growing::new();
+        assert_eq!(list.size(), 0);
+        list.grow(|| [0u8; 47]).unwrap();
+        assert_eq!(list.size(), 4096);
     }
 }

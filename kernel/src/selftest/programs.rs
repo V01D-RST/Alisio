@@ -21,6 +21,7 @@ use alisio_paging::{LARGE_PAGE_SIZE, Page, find, for_each_page};
 use super::threads::pages_left;
 use crate::accounts;
 use crate::console::println;
+use crate::groups::OpenGroup;
 use crate::memory::{self, ONLY_FOR_KERNEL, PAGES, Room, direct_map};
 use crate::process::Ending;
 use crate::program::{LoadError, Program};
@@ -586,6 +587,12 @@ fn clones(file: &'static [u8]) {
 }
 
 fn groups(file: &'static [u8]) {
+    // The kernel's tables stay as big as they have ever been, and that is not a leak.
+    let before = pages_left();
+    let groups: Vec<_> = (0..1500).map(|_| OpenGroup::new(None).expect("there is memory")).collect();
+    drop(groups);
+    let after = pages_left();
+    assert!(before <= after + 32 && accounts::count() == 0, "{before} pages before, {after} after");
     without_leaks(2, || expect_success(load(file, GROUPS, 0).run()));
     println!("self-test: groups left nothing behind");
 }

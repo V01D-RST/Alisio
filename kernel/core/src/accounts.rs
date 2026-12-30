@@ -189,6 +189,11 @@ impl<W: Locks, T> Accounts<W, T> {
         self.list.next().start - free.sum::<usize>()
     }
 
+    /// See [`Growing::size`].
+    pub fn size(&self) -> usize {
+        self.list.size()
+    }
+
     /// Its group does not exist any more, so only those who still have something of it can charge anything
     /// else to it. It goes on until all that it has is given back.
     pub fn close(&self, id: AccountId) {
