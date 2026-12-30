@@ -61,7 +61,7 @@ fn decode(picture: &Picture, left: usize, top: usize, side: usize) -> Result<Vec
     let bits: Vec<_> =
         qr::text_modules(version).map(|(x, y)| is_dark(x, y) ^ qr::is_inverted(x, y)).collect();
     let mut codewords = vec![0; bits.len() / 8];
-    for (place, bits) in bits.chunks_exact(8).enumerate() {
+    for (place, bits) in bits.as_chunks::<8>().0.iter().enumerate() {
         codewords[qr::order(version, place)] = bits.iter().fold(0, |byte, &bit| byte << 1 | u8::from(bit));
     }
     // Half a byte that says that these are bytes, two with how many, and the text.

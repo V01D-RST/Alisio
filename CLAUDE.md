@@ -38,12 +38,14 @@ pwsh -NoProfile -File tools/hwinfo/tests/Test-HardwareInventory.ps1
 
 - `abi/src/boot.rs`: contrato entre cargador y kernel. Al cambiarlo, subir `VERSION`.
 - `docs/pruebas/`: instrucciones y resultado de cada prueba en un portátil. La imagen publicada (`cargo xtask image`) lleva
-  `report=always`, y el registro vuelve en `LOG01.TXT`, salvo en el Lenovo (#38): allí, en una foto. Sus órdenes de PowerShell se
-  prueban en Windows con `usb-windows.yml`.
+  `report=always`, y el registro vuelve en `LOG01.TXT` o, si el equipo no conserva la RAM (#38), en los códigos QR de la pantalla. Sus
+  órdenes de PowerShell se prueban en Windows con `usb-windows.yml`.
 - `.github/workflows/release.yml` publica una versión en Releases. **Lo lanza solo el usuario**, nunca Claude: ver
   `docs/pruebas/README.md`. Desde una sesión en la nube no se pueden crear versiones.
 - `abi/src/crash_log.rs`: formato del registro que sobrevive al reinicio. Lo escribe el kernel y lo guarda
   `boot/src/crash_report.rs`, el único código que escribe en un disco.
+- `kernel/core/src/log_codes.rs`: el registro como códigos QR en la pantalla (ADR 0011), con el codificador de `qr.rs`. Las pruebas los leen
+  con `xtask/src/codes.rs`.
 - `boot/`: lógica probada en `lib.rs`; lo que toca el firmware, en `main.rs`, `firmware.rs` y `uefi.rs`.
 - `abi/src/program.rs`: contrato entre kernel y programas. `user/`: la biblioteca del sistema, `init` (el primer programa),
   `adder` (el que `init` arranca y hace fallar), `measure` (las medidas) y `probe` (el de las pruebas,

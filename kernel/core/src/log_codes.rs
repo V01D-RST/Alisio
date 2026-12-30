@@ -177,8 +177,8 @@ impl Write for Header {
 mod tests {
     extern crate std;
     use super::*;
+    use std::vec;
     use std::vec::Vec;
-    use std::{format, vec};
 
     /// What is left below the report of a crash on usual screens.
     const AREAS: [(usize, usize); 5] = [(1920, 555), (1280, 460), (1366, 440), (3840, 1100), (1024, 420)];
@@ -264,6 +264,6 @@ mod tests {
         assert!(header.bytes().ends_with(b"\n"));
         let mut header = Header::new();
         header.fill(2, 3, 0);
-        assert_eq!(header.bytes(), format!("Alisio log 2/3\n").as_bytes());
+        assert_eq!(header.bytes(), b"Alisio log 2/3\n");
     }
 }

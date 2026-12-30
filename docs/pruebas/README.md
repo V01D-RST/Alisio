@@ -4,6 +4,16 @@
 |---|---|---|
 | [1. Arrancar](01-lenovo.md) | Lenovo LOQ 15IAX9 | [Arranca y todo funciona, salvo guardar el registro](01-lenovo-resultado.md) |
 
+## Para la prueba 2
+
+La hace el usuario cuando estén las tareas 1 a 12 de la [fase 2](../fase-2-tareas.md). Lo que hay que mirar de lo ya hecho:
+
+- **El registro** ([#38](https://github.com/V01D-RST/Alisio/issues/38)): foto de la pantalla final en los dos arranques. El segundo dice cómo
+  ha encontrado el cargador cada copia, y si ha guardado `LOG01.TXT`.
+- **Los códigos QR:** escanearlos con el móvil. Basta con uno para saber si se leen; con una foto buena, enviada como archivo, se recupera
+  el registro entero.
+- **`full switch`** ([#37](https://github.com/V01D-RST/Alisio/issues/37)): antes, 30,8 µs.
+
 ## Publicar una versión
 
 La imagen de cada prueba sale en [Releases](https://github.com/V01D-RST/Alisio/releases), con su SHA-256 y el enlace a las instrucciones.

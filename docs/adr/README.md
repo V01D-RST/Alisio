@@ -12,6 +12,7 @@
 | [0008](0008-modo-restringido-y-copia.md) | Cómo se hacen el modo restringido y la copia de un espacio | Aceptada |
 | [0009](0009-candados-de-las-esperas.md) | Un candado para cada cosa que se espera | Aceptada |
 | [0010](0010-cola-por-cpu.md) | Una cola de hilos en cada CPU | Aceptada |
+| [0011](0011-registro-en-pantalla.md) | El registro sale también en la pantalla, como códigos QR | Aceptada |
 
 Cada una recoge opciones, elección, motivo y qué nos haría cambiar de idea. Una decisión no se borra: se marca
 como sustituida y se enlaza la nueva.
