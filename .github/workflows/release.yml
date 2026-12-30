@@ -13,7 +13,8 @@ on:
         required: true
         default: 01-lenovo.md
 
-# Creating a release needs it. Only the steps that run nothing but `gh` receive the token.
+# Creating a release needs it. Only GitHub's own tools receive the token, `gh` and the checkout, which
+# does not leave it behind: the code of the project runs without it.
 permissions:
   contents: write
 
