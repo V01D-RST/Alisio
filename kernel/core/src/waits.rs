@@ -21,6 +21,7 @@ use alloc::collections::{BTreeMap, LinkedList};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::fmt;
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use alisio_abi::program::{MAX_QUEUED, Rights};
 
@@ -66,7 +67,11 @@ impl<O: Carried> Message<O> {
 pub type Parcel<O> = LinkedList<Message<O>>;
 
 /// A thread, for all that has to do with waiting.
-pub struct Waiter<O>(Shared<WaiterState<O>>);
+pub struct Waiter<O> {
+    state: Shared<WaiterState<O>>,
+    /// The next wait must end at once. The thread can take it without locking anything.
+    is_interrupted: AtomicBool,
+}
 
 struct WaiterState<O> {
     /// While it exists.
@@ -75,8 +80,6 @@ struct WaiterState<O> {
     /// How many threads that are important are waiting for this one.
     lenders: usize,
     loan: Loan<O>,
-    /// The next wait must end at once.
-    is_interrupted: bool,
     wait: Option<Wait<O>>,
 }
 
@@ -161,14 +164,14 @@ impl<O> WaiterState<O> {
 
 impl<O> Waiter<O> {
     pub const fn new(importance: Importance) -> Self {
-        Self(Shared::new(WaiterState {
-            id: None,
-            own: importance,
-            lenders: 0,
-            loan: Loan::Nobody,
-            is_interrupted: false,
-            wait: None,
-        }))
+        let state = WaiterState { id: None, own: importance, lenders: 0, loan: Loan::Nobody, wait: None };
+        Self { state: Shared::new(state), is_interrupted: AtomicBool::new(false) }
+    }
+
+    /// Whether somebody interrupted this thread, which is not waiting. The next wait will not know.
+    pub fn take_interruption(&self) -> bool {
+        // Most times there is nothing, and looking is cheaper.
+        self.is_interrupted.load(Ordering::Relaxed) && self.is_interrupted.swap(false, Ordering::Acquire)
     }
 }
 
@@ -398,7 +401,7 @@ impl<O: Carried, W: World> Waits<O, W> {
 
     /// The thread exists, with its own importance.
     pub fn start(&mut self, waiter: &Waiter<O>, id: ThreadId) {
-        let state = waiter.0.get_mut(&mut self.key);
+        let state = waiter.state.get_mut(&mut self.key);
         state.id = Some(id);
         if state.importance() != state.own {
             self.world.set_importance(id, state.importance());
@@ -407,7 +410,7 @@ impl<O: Carried, W: World> Waits<O, W> {
 
     /// The thread is about to end.
     pub fn end(&mut self, waiter: &Waiter<O>) {
-        waiter.0.get_mut(&mut self.key).id = None;
+        waiter.state.get_mut(&mut self.key).id = None;
     }
 
     /// Starts to wait, unless there is an outcome at once. If `can_wait` is false, there always is.
@@ -419,7 +422,8 @@ impl<O: Carried, W: World> Waits<O, W> {
         list: Vec<Entry<O>>,
         can_wait: bool,
     ) -> Option<Outcome<O>> {
-        if self.take_interruption(waiter) {
+        assert!(waiter.state.get(&self.key).wait.is_none(), "it was waiting");
+        if waiter.take_interruption() {
             return Some(Outcome::Interrupted);
         }
         let is_different = |entry: &Entry<O>| match &entry.element {
@@ -449,21 +453,20 @@ impl<O: Carried, W: World> Waits<O, W> {
 
     /// How a wait ended, if it did. If it did not, it can end now.
     pub fn finish(&mut self, waiter: &Arc<Waiter<O>>, otherwise: Option<Outcome<O>>) -> Option<Outcome<O>> {
-        if waiter.0.get(&self.key).wait.as_ref()?.outcome.is_none() {
+        if waiter.state.get(&self.key).wait.as_ref()?.outcome.is_none() {
             let outcome = otherwise?;
             self.leave_lines(waiter);
             self.wait_of(waiter).outcome = Some(outcome);
         }
-        waiter.0.get_mut(&mut self.key).wait.take()?.outcome
+        waiter.state.get_mut(&mut self.key).wait.take()?.outcome
     }
 
     /// Ends the wait of a thread or, if it is not waiting, the next one.
     pub fn interrupt(&mut self, waiter: &Arc<Waiter<O>>) {
-        let state = waiter.0.get_mut(&mut self.key);
-        if matches!(&state.wait, Some(Wait { outcome: None, .. })) {
+        if matches!(&waiter.state.get(&self.key).wait, Some(Wait { outcome: None, .. })) {
             self.complete(waiter, Outcome::Interrupted);
         } else {
-            state.is_interrupted = true;
+            waiter.is_interrupted.store(true, Ordering::Release);
         }
     }
 
@@ -514,7 +517,8 @@ impl<O: Carried, W: World> Waits<O, W> {
         parcel: &mut Parcel<O>,
         can_wait: bool,
     ) -> Result<Option<Outcome<O>>, SendError> {
-        if self.take_interruption(waiter) {
+        assert!(waiter.state.get(&self.key).wait.is_none(), "it was waiting");
+        if waiter.take_interruption() {
             return Ok(Some(Outcome::Interrupted));
         }
         self.check_room(end)?;
@@ -606,7 +610,7 @@ impl<O: Carried, W: World> Waits<O, W> {
         while moved < limit
             && let Some(Spot { waiter, index }) = self.first_for(from)
         {
-            let is_lending = matches!(waiter.0.get(&self.key).loan, Loan::Word(_));
+            let is_lending = matches!(waiter.state.get(&self.key).loan, Loan::Word(_));
             self.lend(&waiter, Loan::Nobody);
             self.leave(&waiter, index);
             let Element::Same { word, .. } = &mut self.entry(&waiter, index).element else {
@@ -632,12 +636,6 @@ impl<O: Carried, W: World> Waits<O, W> {
             owner.into_iter().for_each(|owner| self.change_lenders(Loan::Thread(owner), true));
             old.into_iter().for_each(|old| self.change_lenders(Loan::Thread(old), false));
         }
-    }
-
-    fn take_interruption(&mut self, waiter: &Waiter<O>) -> bool {
-        let state = waiter.0.get_mut(&mut self.key);
-        assert!(state.wait.is_none(), "it was waiting");
-        core::mem::take(&mut state.is_interrupted)
     }
 
     /// Whether there is any reason not to wait for that. Words only are at the beginning.
@@ -674,7 +672,7 @@ impl<O: Carried, W: World> Waits<O, W> {
     }
 
     fn wait_of<'a>(&'a mut self, waiter: &'a Waiter<O>) -> &'a mut Wait<O> {
-        waiter.0.get_mut(&mut self.key).wait.as_mut().expect("it is waiting")
+        waiter.state.get_mut(&mut self.key).wait.as_mut().expect("it is waiting")
     }
 
     fn entry<'a>(&'a mut self, waiter: &'a Waiter<O>, index: usize) -> &'a mut Entry<O> {
@@ -748,7 +746,7 @@ impl<O: Carried, W: World> Waits<O, W> {
             [Entry { element: Element::Same { word, owner, .. }, .. }] => Some((*word, owner.clone())),
             _ => None,
         };
-        waiter.0.get_mut(&mut self.key).wait = Some(Wait { mode, list, outcome: None });
+        waiter.state.get_mut(&mut self.key).wait = Some(Wait { mode, list, outcome: None });
         places.for_each(|index| self.enter(waiter, index));
         if let Some((word, owner)) = owner {
             self.set_owner(word, owner);
@@ -777,7 +775,7 @@ impl<O: Carried, W: World> Waits<O, W> {
 
     fn set_outcome(&mut self, waiter: &Waiter<O>, outcome: Outcome<O>) {
         self.wait_of(waiter).outcome = Some(outcome);
-        if let Some(id) = waiter.0.get(&self.key).id {
+        if let Some(id) = waiter.state.get(&self.key).id {
             self.world.wake(id);
         }
     }
@@ -788,7 +786,7 @@ impl<O: Carried, W: World> Waits<O, W> {
         while self.is_ready(element)
             && let Some(Spot { waiter, index }) = self.line(element).and_then(|line| line.first.clone())
         {
-            let Wait { mode, list, .. } = waiter.0.get(&self.key).wait.as_ref().expect("it is in a line");
+            let Wait { mode, list, .. } = waiter.state.get(&self.key).wait.as_ref().expect("it is in a line");
             if *mode == Mode::Any {
                 let element = list[index].element.clone();
                 self.leave_lines(&waiter);
@@ -812,7 +810,7 @@ impl<O: Carried, W: World> Waits<O, W> {
 
     /// While it waits, a thread lends its importance to somebody else than until now.
     fn lend(&mut self, waiter: &Waiter<O>, loan: Loan<O>) {
-        let state = waiter.0.get_mut(&mut self.key);
+        let state = waiter.state.get_mut(&mut self.key);
         let old = core::mem::replace(&mut state.loan, loan.clone());
         if state.importance() == Importance::Normal {
             // As in `set_owner`.
@@ -838,7 +836,7 @@ impl<O: Carried, W: World> Waits<O, W> {
                     place.owner.clone().map_or(Loan::Nobody, Loan::Thread)
                 }
                 Loan::Thread(waiter) => {
-                    let state = waiter.0.get_mut(&mut self.key);
+                    let state = waiter.state.get_mut(&mut self.key);
                     let before = state.importance();
                     state.lenders = count(state.lenders);
                     let importance = state.importance();

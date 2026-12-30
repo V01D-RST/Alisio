@@ -3,6 +3,7 @@
 //! First come the mistakes that can be seen in the arguments alone, then the handles, in order,
 //! and then the rest. Whatever uses memory has a [`Room`] for it, but not while it waits.
 
+mod guests;
 mod messages;
 mod waits;
 
@@ -21,20 +22,20 @@ use crate::memory::Room;
 use crate::process::{Ending, Object, Process, Thread};
 use crate::space::{Memory, Space};
 use crate::time;
+use crate::view::View;
 use crate::waits::{Channel, Event, Reply};
 
 /// The thread that calls.
-#[derive(Clone, Copy)]
 pub struct Caller<'a> {
     pub process: &'a Process,
-    /// The one that it sees.
-    pub space: &'a Space,
+    /// What it sees.
+    pub view: &'a mut View,
     pub thread: &'a Thread,
 }
 
 /// Does what the program asks for, and leaves the answer in its registers. Breaks if this thread
 /// must not go on.
-pub fn answer(caller: Caller, registers: &mut Registers) -> ControlFlow<()> {
+pub fn answer(mut caller: Caller, registers: &mut Registers) -> ControlFlow<()> {
     let number = registers.rax;
     let arguments = [registers.rdi, registers.rsi, registers.rdx, registers.r10, registers.r8, registers.r9];
     let [a, b, c, d, e, f] = arguments;
@@ -70,6 +71,7 @@ pub fn answer(caller: Caller, registers: &mut Registers) -> ControlFlow<()> {
             WAKE => caller.wake(a, b, c),
             REQUEUE => caller.requeue([a, b, c, d, e, f]),
             INTERRUPT => caller.interrupt(a),
+            ENTER => caller.enter(a, b),
             _ => Err(Error::UNKNOWN_CALL),
         }
     };
@@ -141,7 +143,7 @@ impl Caller<'_> {
         }
         let mut text = [0; LOG_LIMIT as usize];
         let text = &mut text[..len as usize];
-        self.space.read(address, text)?;
+        self.view.read(address, text)?;
         let text = str::from_utf8(text).map_err(|_| Error::BAD_ARGUMENT)?;
         println!("{}: {}", self.process.name, OneLine(text));
         Ok(0)

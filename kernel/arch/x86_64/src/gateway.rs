@@ -14,11 +14,14 @@
 use core::arch::{asm, naked_asm};
 use core::mem::offset_of;
 
+/// Those of a program that the kernel uses. The others stay in the CPU.
+pub use alisio_abi::program::Registers;
+
 use crate::exceptions::Frame;
 use crate::segments::{
     CpuTables, EMERGENCY_STACKS, KERNEL_CODE, KERNEL_DATA, PROGRAM_BASE, PROGRAM_CODE, PROGRAM_DATA,
 };
-use crate::{extended, msr};
+use crate::{cpu, extended, msr};
 
 /// Everything that a CPU needs before it can reach the rest of the kernel's memory. While the
 /// kernel runs, the GS segment starts here.
@@ -71,30 +74,6 @@ struct Returning {
 const _: () = assert!(size_of::<Gateway>() == 4096);
 const _: () = assert!((offset_of!(Gateway, returning) + size_of::<Returning>()).is_multiple_of(16));
 
-/// Registers of a program, except those that the kernel does not use, which stay in the CPU.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-#[repr(C)]
-pub struct Registers {
-    pub rax: u64,
-    pub rbx: u64,
-    pub rcx: u64,
-    pub rdx: u64,
-    pub rsi: u64,
-    pub rdi: u64,
-    pub rbp: u64,
-    pub r8: u64,
-    pub r9: u64,
-    pub r10: u64,
-    pub r11: u64,
-    pub r12: u64,
-    pub r13: u64,
-    pub r14: u64,
-    pub r15: u64,
-    pub rip: u64,
-    pub rflags: u64,
-    pub rsp: u64,
-}
-
 /// RFLAGS (vol. 1, 3.4.3): the bit that is always 1, and the one that lets interrupts through.
 const FLAGS_FIXED: u64 = 1 << 1;
 const FLAGS_INTERRUPTS: u64 = 1 << 9;
@@ -102,17 +81,17 @@ const FLAGS_INTERRUPTS: u64 = 1 << 9;
 const FLAGS_OF_PROGRAMS: u64 =
     1 << 0 | 1 << 2 | 1 << 4 | 1 << 6 | 1 << 7 | 1 << 8 | 1 << 10 | 1 << 11 | 1 << 18 | 1 << 21;
 
-impl Registers {
-    /// Leaves in RFLAGS only what a program can decide.
-    fn clean_flags(&mut self) {
-        self.rflags = self.rflags & FLAGS_OF_PROGRAMS | FLAGS_FIXED | FLAGS_INTERRUPTS;
-    }
+/// Leaves in RFLAGS only what a program can decide.
+fn clean_flags(rflags: u64) -> u64 {
+    rflags & FLAGS_OF_PROGRAMS | FLAGS_FIXED | FLAGS_INTERRUPTS
+}
 
+impl Stop {
     /// The same as if an exception had interrupted the kernel, for a report.
-    pub fn frame(&self, stop: Stop) -> Frame {
-        let &Self { rax, rbx, rcx, rdx, rsi, rdi, rbp, r8, r9, r10, .. } = self;
-        let &Self { r11, r12, r13, r14, r15, rip, rflags, rsp, .. } = self;
-        let Stop { vector, error_code } = stop;
+    pub fn frame(self, registers: &Registers) -> Frame {
+        let &Registers { rax, rbx, rcx, rdx, rsi, rdi, rbp, r8, r9, r10, .. } = registers;
+        let &Registers { r11, r12, r13, r14, r15, rip, rflags, rsp, .. } = registers;
+        let Self { vector, error_code } = self;
         let (cs, ss) = (PROGRAM_CODE.into(), PROGRAM_DATA.into());
         Frame {
             rax,
@@ -299,11 +278,11 @@ pub unsafe fn open(settings: Settings) {
 /// `.entry`, the interrupt descriptors and the gateways of all CPUs, at the same addresses as
 /// those of the kernel.
 pub unsafe fn run(registers: &mut Registers, roots: Option<(u64, u64)>) -> Stop {
-    // `iretq` would fail in the kernel, not in the program (vol. 1, 3.3.7.1).
-    if (registers.rip as i64) << 16 >> 16 != registers.rip as i64 {
+    // `iretq` would fail in the kernel, not in the program.
+    if !cpu::can_exist(registers.rip) {
         return Stop { vector: GENERAL_PROTECTION, error_code: 0 };
     }
-    registers.clean_flags();
+    registers.rflags = clean_flags(registers.rflags);
     let (program, kernel) = roots.unwrap_or((0, 0));
     // SAFETY: promised by the caller, and the registers are fit for a program.
     unsafe { enter(registers, program, kernel) }
@@ -584,13 +563,8 @@ mod tests {
     /// Bits 12 and 13 would let it use devices, 14 makes `iretq` fail, and 17 is for 16 bits.
     #[test]
     fn a_program_only_decides_its_own_flags() {
-        let clean = |rflags| {
-            let mut registers = Registers { rflags, ..Registers::default() };
-            registers.clean_flags();
-            registers.rflags
-        };
-        assert_eq!(clean(0), 0x202);
-        assert_eq!(clean(!0), 0x24_0fd7);
+        assert_eq!(clean_flags(0), 0x202);
+        assert_eq!(clean_flags(!0), 0x24_0fd7);
     }
 
     /// The CPU takes these stacks from their end.

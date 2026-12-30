@@ -123,11 +123,24 @@ pub const WAKE: u64 = 24;
 /// fourth number says, and makes others wait for the other address, up to its upper half. Gives how
 /// many of each, in the same way.
 pub const REQUEUE: u64 = 25;
-/// Thread [CONTROL]. Its wait ends with an error or, if it is not waiting, the next one does.
+/// Thread [CONTROL]. Its wait ends with an error, or the program that it runs with [`ENTER`] stops. If
+/// it is doing neither of them, the next one ends at once.
 pub const INTERRUPT: u64 = 26;
 
+// A program of another system cannot call this kernel. One of ours, its translator, runs it and does
+// what it asks for. They take turns in the same thread.
+
+/// Space [CONTROL], address of a [`Guest`] in [`UPPER_PART`]. This thread goes on with the program in
+/// that space, which sees nothing else, from where the `Guest` says. When the program stops, the
+/// `Guest` has how it is then, and the call gives a [`Reason`].
+///
+/// From then on, what this thread sees below [`UPPER_PART`] is that space, also in its own calls,
+/// and nothing of its own. The registers for floating point, SSE and AVX stay as whoever used
+/// them last left them, so a translator must not use them, or keep them somewhere.
+pub const ENTER: u64 = 27;
+
 /// The highest number.
-pub const LAST_CALL: u64 = INTERRUPT;
+pub const LAST_CALL: u64 = ENTER;
 
 /// For [`START_THREAD`]: work that nobody is waiting for.
 pub const BACKGROUND: u64 = 1;
@@ -184,6 +197,61 @@ impl ConditionKind {
     pub const NOT_SAME_2: Self = Self(7);
     pub const NOT_SAME_4: Self = Self(8);
     pub const NOT_SAME_8: Self = Self(9);
+}
+
+/// General registers of a program.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[repr(C)]
+pub struct Registers {
+    pub rax: u64,
+    pub rbx: u64,
+    pub rcx: u64,
+    pub rdx: u64,
+    pub rsi: u64,
+    pub rdi: u64,
+    pub rbp: u64,
+    pub r8: u64,
+    pub r9: u64,
+    pub r10: u64,
+    pub r11: u64,
+    pub r12: u64,
+    pub r13: u64,
+    pub r14: u64,
+    pub r15: u64,
+    pub rip: u64,
+    /// A program only decides on some bits. The rest are ignored.
+    pub rflags: u64,
+    pub rsp: u64,
+}
+
+/// A program that [`ENTER`] runs, while it is stopped.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[repr(C)]
+pub struct Guest {
+    /// After a call, as `SYSCALL` leaves them: it goes on after it.
+    pub registers: Registers,
+    /// Where the segments start. They must be valid addresses.
+    pub fs_base: u64,
+    pub gs_base: u64,
+    /// What the CPU said of the last [`Reason::FAULT`]: its vector, its error code, and the address
+    /// that could not be used, if that was the reason.
+    pub vector: u64,
+    pub error_code: u64,
+    pub fault_address: u64,
+}
+
+/// Why a [`Guest`] has stopped.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(transparent)]
+pub struct Reason(pub u64);
+
+impl Reason {
+    /// It asks for something with `SYSCALL`.
+    pub const CALL: Self = Self(0);
+    /// It made a mistake, or it wants its translator to know something.
+    pub const FAULT: Self = Self(1);
+    /// Somebody used [`INTERRUPT`]. The program had nothing to do with it.
+    pub const INTERRUPT: Self = Self(2);
 }
 
 /// Messages that fit in each direction of a channel.

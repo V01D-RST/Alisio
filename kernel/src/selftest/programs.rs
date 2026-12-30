@@ -42,6 +42,7 @@ pub fn run(test: &str, file: &'static [u8], others: &'static [u8]) {
         "storm" => storm,
         "waits" => waits,
         "messages" => messages,
+        "guests" => guests,
         "load" => load_waits,
         "loans" => |file| expect_success(load(file, LOANS, cpus::working().count() as u64).run()),
         "space" => space_at_once,
@@ -434,8 +435,9 @@ fn random(file: &'static [u8]) {
 
 /// A thread uses memory that another one is removing, on another CPU.
 fn remove(file: &'static [u8]) {
-    for round in 0..300 {
-        let ending = load(file, REMOVE, 0).run();
+    for round in 0..400 {
+        // Half of them, seen by a translator.
+        let ending = load(file, REMOVE, round % 2).run();
         let Ending::Fault { cause, .. } = &ending else { panic!("round {round}: the program {ending}") };
         let Exception { vector, error_code, fault_address, .. } = *cause;
         assert_eq!(
@@ -550,6 +552,11 @@ fn wait_with_nothing(file: &'static [u8], what: u64) {
 fn messages(file: &'static [u8]) {
     without_leaks(3, || expect_success(load(file, MESSAGES, 0).run()));
     println!("self-test: messages left nothing behind");
+}
+
+fn guests(file: &'static [u8]) {
+    without_leaks(3, || expect_success(load(file, GUESTS, 0).run()));
+    println!("self-test: programs of another system left nothing behind");
 }
 
 /// More threads than CPUs wait for each other, in several programs at once.

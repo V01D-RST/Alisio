@@ -27,6 +27,7 @@ mod startup;
 #[cfg_attr(not(feature = "qemu"), expect(dead_code, reason = "only the tests use all of it for now"))]
 mod threads;
 mod time;
+mod view;
 mod waits;
 
 use alisio_abi::boot::{BootInfo, DIRECT_MAP_BASE, MemoryRegion, PhysSlice};

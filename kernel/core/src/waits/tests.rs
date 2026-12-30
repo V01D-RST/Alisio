@@ -98,7 +98,7 @@ impl Sim {
     }
 
     fn importance(&self, thread: &Thread) -> Importance {
-        let state = thread.0.get(&self.waits.key);
+        let state = thread.state.get(&self.waits.key);
         assert_eq!(self.waits.world.importance[&state.id.unwrap()], state.importance());
         state.importance()
     }
@@ -295,6 +295,12 @@ fn an_interruption_is_never_lost_and_takes_nothing() {
     sim.waits.interrupt(&a);
     assert_outcome!(sim.wait(&a, Mode::Any, vec![on(&event)]), Some(Outcome::Interrupted));
     assert_ready(sim.wait(&a, Mode::Any, vec![on(&event)]), 0);
+    // Whoever does something else can also attend to it. It is not for the next wait any more.
+    assert!(!a.take_interruption());
+    sim.waits.interrupt(&a);
+    assert!(a.take_interruption());
+    assert!(!a.take_interruption());
+    assert_outcome!(sim.look(&a, vec![on(&event)]), Some(Outcome::TimedOut));
     // It had what it wanted, but it does not know yet.
     sim.park(&a, vec![on(&event)]);
     sim.waits.signal(&event);
@@ -1106,7 +1112,7 @@ fn check(sim: &Sim, model: &Model, threads: &[Thread], step: usize) {
         let mut next = sim.waits.first_for(word(index as u64 * 4));
         while let Some(Spot { waiter, index }) = next {
             line.push((threads.iter().position(|thread| Arc::ptr_eq(thread, &waiter)).unwrap(), index));
-            next = waiter.0.get(&sim.waits.key).wait.as_ref().unwrap().list[index].next.clone();
+            next = waiter.state.get(&sim.waits.key).wait.as_ref().unwrap().list[index].next.clone();
         }
         assert_eq!(line, *model, "step {step}");
     }

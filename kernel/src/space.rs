@@ -160,10 +160,24 @@ impl Space {
     /// After [`prepare`].
     pub fn new() -> Result<Self, Error> {
         static LAST: AtomicU64 = AtomicU64::new(0);
-        let side = KERNEL_SIDE.get().expect("programs cannot run yet");
-        let root = new_root(Some(side.root)).map_err(|_| Error::OUT_OF_MEMORY)?;
+        let root = Self::new_root()?;
         let id = LAST.fetch_add(1, Ordering::Relaxed) + 1;
         Ok(Self { root, id, regions: Lock::new(Regions::default()) })
+    }
+
+    /// A root for page tables of programs, with nothing but what they all have of the kernel.
+    pub fn new_root() -> Result<u64, Error> {
+        let side = KERNEL_SIDE.get().expect("programs cannot run yet");
+        new_root(Some(side.root)).map_err(|_| Error::OUT_OF_MEMORY)
+    }
+
+    /// One of the entries of the root for programs, or 0. Once it has something, it never changes: only
+    /// when this is dropped are the tables below it free.
+    pub fn root_entry(&self, entry: usize) -> u64 {
+        assert!(entry < HALF, "it is of the kernel");
+        // SAFETY: it is within the table, which exists while this does. Another CPU could be writing
+        // it, all at once.
+        unsafe { direct_map(self.root).add(entry).read_volatile() }
     }
 
     pub fn root(&self) -> u64 {
@@ -260,7 +274,10 @@ impl Space {
         let interrupts_were_on = cpu::disable_interrupts();
         assert!(interrupts_were_on, "another CPU could be waiting for this one");
         let this = cpus::current();
-        for cpu in cpus::working().filter(|cpu| cpu.last_space.load(Ordering::Relaxed) == self.id) {
+        let has_seen = |cpu: &&cpus::PerCpu| {
+            cpu.last_spaces.iter().any(|space| space.load(Ordering::Relaxed) == self.id)
+        };
+        for cpu in cpus::working().filter(has_seen) {
             cpu.forget_asked.fetch_add(1, Ordering::SeqCst);
             if cpu.number == this.number {
                 forget_tables_here();

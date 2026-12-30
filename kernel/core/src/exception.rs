@@ -22,7 +22,7 @@ const RESERVED_BIT: u64 = 1 << 3;
 const INSTRUCTION_FETCH: u64 = 1 << 4;
 
 const DOUBLE_FAULT: u64 = 8;
-const PAGE_FAULT: u64 = 14;
+pub const PAGE_FAULT: u64 = 14;
 
 /// Shows the cause on one line.
 impl fmt::Display for Exception {

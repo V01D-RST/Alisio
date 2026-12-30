@@ -150,6 +150,13 @@ const MESSAGES_DONE: &[&str] = &[
     "boot complete",
 ];
 
+const GUESTS_DONE: &[&str] = &[
+    "probe: self-test: this was written by another program",
+    "probe: self-test: programs of another system only saw what is theirs, and only this one heard them",
+    "self-test: programs of another system left nothing behind",
+    "boot complete",
+];
+
 const FAILURES_DONE: &[&str] = &[
     "probe: self-test: 40 programs failed; ",
     "self-test: nothing was left of those that failed",
@@ -838,6 +845,18 @@ const SCENARIOS: &[Scenario] = &[
         cmdline: "test=program-messages protection=none",
         cpus: "1",
         output: MESSAGES_DONE,
+        ..PROGRAM
+    },
+    Scenario {
+        name: "a program can run those of another system, with the kernel hidden",
+        cmdline: "test=program-guests protection=all",
+        output: GUESTS_DONE,
+        ..PROGRAM
+    },
+    Scenario {
+        name: "a program can run those of another system, with the kernel in sight",
+        cmdline: "test=program-guests protection=none",
+        output: GUESTS_DONE,
         ..PROGRAM
     },
     Scenario {

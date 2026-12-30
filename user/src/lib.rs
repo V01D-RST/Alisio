@@ -9,6 +9,7 @@ use core::fmt;
 
 use alisio_abi::program::{self, Error};
 
+pub mod guests;
 pub mod messages;
 pub mod objects;
 pub mod programs;

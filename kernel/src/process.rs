@@ -11,7 +11,7 @@ use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use alisio_abi::program::{Error, Rights, Status, first_rights};
 use alisio_arch::gateway::{CALL, Registers, Stop};
-use alisio_kcore::exception::Exception;
+use alisio_kcore::exception::{Exception, PAGE_FAULT};
 use alisio_kcore::handles::HandleTable;
 use alisio_kcore::scheduler::{Importance, ThreadId};
 use alisio_kcore::waits::End;
@@ -21,6 +21,7 @@ use crate::console::println;
 use crate::lock::Lock;
 use crate::program::{Others, Presence};
 use crate::space::{Memory, Space};
+use crate::view::View;
 use crate::waits::{Channel, Event, Message, Parcel, Reply, Waiter};
 use crate::{cpus, interrupts};
 use crate::{threads, waits};
@@ -64,7 +65,7 @@ impl fmt::Display for Ending {
             Self::Exit(code) => write!(f, "ended with code {code}"),
             Self::Fault { cause, registers } => {
                 let stop = Stop { vector: cause.vector, error_code: cause.error_code };
-                write!(f, "failed: {cause}\n{}", registers.frame(stop))
+                write!(f, "failed: {cause}\n{}", stop.frame(registers))
             }
             Self::Killed => write!(f, "was ended by another program"),
         }
@@ -288,19 +289,22 @@ impl Process {
         let mut presence = Presence::new(&space);
         let presence = &raw mut presence;
         // SAFETY: it stays where it is until this thread says that it has gone, and nothing uses
-        // it in any other way. The tables have all of the kernel, and `space` stays too.
-        unsafe { threads::enter_program(presence) };
+        // it in any other way. The tables have all of the kernel, and `view` keeps them.
+        let mut view = unsafe {
+            threads::enter_program(presence);
+            View::new(presence, space)
+        };
         while !self.is_ending() {
-            // SAFETY: as above, and this is where that program is.
-            let (stop, fault_address) = unsafe { Presence::resume(presence, &mut registers) };
+            let (stop, fault_address) = view.resume(&mut registers);
             match stop.vector {
                 CALL => {
-                    let caller = Caller { process: self, space: &space, thread };
+                    let caller = Caller { process: self, view: &mut view, thread };
                     if calls::answer(caller, &mut registers).is_break() {
                         break;
                     }
                 }
                 vector if interrupts::is_interrupt(vector) => (),
+                PAGE_FAULT if view.complete(fault_address) => (),
                 vector => {
                     let error_code = stop.error_code;
                     let cause = Exception { vector, error_code, fault_address, stack_guard: 0..0 };
@@ -309,6 +313,7 @@ impl Process {
             }
         }
         threads::leave_program();
+        drop(view);
         waits::with(|waits| waits.end(&thread.waiter));
         let running = &mut self.state.lock().running;
         let position = running.iter().position(|running| *running == id);

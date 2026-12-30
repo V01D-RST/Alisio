@@ -64,6 +64,21 @@ impl ExtendedState {
     }
 }
 
+/// Changes where the FS and GS segments of the program start, which must be addresses that
+/// [can exist](crate::cpu::can_exist), and gives what there was.
+///
+/// # Safety
+/// As [`ExtendedState::save`].
+pub unsafe fn swap_segments([fs, gs]: [u64; 2]) -> [u64; 2] {
+    let (old_fs, old_gs): (u64, u64);
+    // SAFETY: promised by the caller, and as in `save`.
+    unsafe {
+        asm!("rdfsbase {}", "wrfsbase {}", "swapgs", "rdgsbase {}", "wrgsbase {}", "swapgs", out(reg) old_fs,
+            in(reg) fs, out(reg) old_gs, in(reg) gs, options(nostack, preserves_flags));
+    }
+    [old_fs, old_gs]
+}
+
 /// Chooses which registers programs can use.
 ///
 /// # Safety

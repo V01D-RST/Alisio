@@ -56,6 +56,12 @@ pub unsafe fn local() -> u64 {
     address
 }
 
+/// Whether the CPU accepts an address, even if there is nothing there: bits 47 to 63 must be the same
+/// (Intel SDM vol. 1, 3.3.7.1).
+pub const fn can_exist(address: u64) -> bool {
+    (address as i64) << 16 >> 16 == address as i64
+}
+
 /// The address that caused the last page fault (Intel SDM vol. 3A, 2.5).
 pub fn fault_address() -> u64 {
     let address: u64;

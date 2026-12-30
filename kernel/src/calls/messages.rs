@@ -39,7 +39,7 @@ impl Caller<'_> {
 
     pub(super) fn receive(&self, channel: u64, letter: u64, limit: u64) -> Answer {
         let channel = self.object::<Channel>(channel, Rights::READ)?;
-        self.space.check_writable(letter, LETTER)?;
+        self.view.check_writable(letter, LETTER)?;
         let room = find_room()?;
         let list = alloc::vec![Element::Take(channel.0.clone()).into()];
         let message = to_message(self.wait_for(Mode::Any, list, limit, room))?;
@@ -51,7 +51,7 @@ impl Caller<'_> {
 
     pub(super) fn call(&self, channel: u64, letter: u64, limit: u64) -> Answer {
         let channel = self.object::<Channel>(channel, Rights::WRITE)?;
-        self.space.check_writable(letter, LETTER)?;
+        self.view.check_writable(letter, LETTER)?;
         let room = find_room()?;
         let (mut message, handles) = self.pack(letter, Some(&channel))?;
         let reply = Arc::new(logic::Reply::new());
@@ -69,7 +69,7 @@ impl Caller<'_> {
         let answer = message.and_then(|m| self.unpack(m, letter).unwrap_or(Err(Error::OUT_OF_MEMORY)));
         if answer.is_err() {
             // The question is not there any more. Whoever removes the letter does not want to know.
-            self.space.write(letter, &[0; offset_of!(Letter, handles)]).ok();
+            self.view.write(letter, &[0; offset_of!(Letter, handles)]).ok();
         }
         answer
     }
@@ -91,7 +91,7 @@ impl Caller<'_> {
     /// being valid, until [`Self::let_go`]. It cannot have either side of `channel`.
     fn pack(&self, letter: u64, channel: Option<&Channel>) -> Result<(Message, Vec<Handle>), Error> {
         let mut header = [0; HEADER];
-        self.space.read(letter, &mut header)?;
+        self.view.read(letter, &mut header)?;
         let mut numbers = header.as_chunks().0.iter().map(|bytes| u32::from_le_bytes(*bytes));
         let mut next = || numbers.next().expect("they are in the header");
         let (len, count) = (next() as usize, next() as usize);
@@ -100,7 +100,7 @@ impl Caller<'_> {
         }
         cpu::wait_for_checks();
         let mut bytes = alloc::vec![0; len];
-        self.space.read(letter + HEADER as u64, &mut bytes)?;
+        self.view.read(letter + HEADER as u64, &mut bytes)?;
 
         let (mut taken, mut objects) = (Vec::with_capacity(count), Vec::with_capacity(count));
         let mut handles = self.process.handles.lock();
@@ -167,8 +167,8 @@ impl Caller<'_> {
         drop(handles);
         // It could write there before. If it cannot any more, it does not know what it has got, and
         // that only is a problem of its own.
-        let result = self.space.write(letter, &header);
-        let result = result.and_then(|()| self.space.write(letter + HEADER as u64, &bytes));
+        let result = self.view.write(letter, &header);
+        let result = result.and_then(|()| self.view.write(letter + HEADER as u64, &bytes));
         Ok(result.map(|()| reply.into()))
     }
 }

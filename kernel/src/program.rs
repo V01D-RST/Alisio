@@ -8,7 +8,7 @@ use core::sync::atomic::Ordering;
 use alisio_abi::boot::PAGE_SIZE;
 use alisio_abi::program::{Error, STACK_END};
 use alisio_arch::cpu;
-use alisio_arch::extended::ExtendedState;
+use alisio_arch::extended::{self, ExtendedState};
 use alisio_arch::gateway::{self, Registers, Settings, Stop};
 use alisio_elf::image::{self, ImageError, Part};
 use alisio_elf::{Elf, ElfError};
@@ -75,19 +75,26 @@ pub struct Presence {
     extended: ExtendedState,
     /// The CPU has `extended`, and may be changing it.
     is_loaded: bool,
-    /// Page tables of the program, and the number of its space.
+    /// Page tables of the program.
     program_root: u64,
-    space: u64,
+    /// The numbers of the spaces that they lead to: that of its process, and that of the program of
+    /// another system that it has below, or 0. While that one runs, they are the same.
+    spaces: [u64; 2],
     /// Page tables for the thread, while it is in the kernel.
     pub root: u64,
 }
 
 impl Presence {
-    /// For a thread that will only be in `space`.
+    /// For a thread that starts in `space`.
     pub fn new(space: &Space) -> Self {
         let program_root = space.root();
-        let root = if space::is_kernel_hidden() { memory::kernel_root() } else { program_root };
-        Self { extended: ExtendedState::INITIAL, is_loaded: false, program_root, space: space.id(), root }
+        let root = Self::root_in_kernel(program_root);
+        let spaces = [space.id(), 0];
+        Self { extended: ExtendedState::INITIAL, is_loaded: false, program_root, spaces, root }
+    }
+
+    fn root_in_kernel(program_root: u64) -> u64 {
+        if space::is_kernel_hidden() { memory::kernel_root() } else { program_root }
     }
 
     /// Before this CPU uses the page tables of the program, if another thread was here.
@@ -97,7 +104,13 @@ impl Presence {
     pub unsafe fn arrive(&self) {
         let this = cpus::current();
         // From here on, `Space::unmap` tells this CPU.
-        let is_another = this.last_space.swap(self.space, Ordering::SeqCst) != self.space;
+        let is_new = |index: usize| {
+            let space: u64 = self.spaces[index];
+            this.last_spaces[index].swap(space, Ordering::SeqCst) != space && space != 0
+        };
+        // Both must change. A program and those that it runs can guess things of each other: see
+        // docs/adr/0008.
+        let is_another = is_new(0) | is_new(1);
         if is_another && this.protection.get().is_some_and(|p| p.barrier) {
             // SAFETY: ring 0, and the CPU has it.
             unsafe { cpu::forget_jumps() };
@@ -123,6 +136,42 @@ impl Presence {
         if !core::mem::replace(&mut self.is_loaded, true) {
             // SAFETY: as in `leave`.
             unsafe { self.extended.restore() };
+        }
+    }
+
+    /// What runs from here on is what `program_root` leads to, which is in `spaces`. If there are
+    /// `bases`, its segments start there, and those that there were go in their place.
+    ///
+    /// # Safety
+    /// As [`Self::resume`], also for the new tables. They must have the same of the kernel as those of
+    /// any space.
+    pub unsafe fn change(
+        presence: *mut Self,
+        program_root: u64,
+        spaces: [u64; 2],
+        bases: Option<&mut [u64; 2]>,
+    ) {
+        // This thread stays on this CPU until the end.
+        let interrupts_were_on = cpu::disable_interrupts();
+        assert!(interrupts_were_on, "nothing can be locked");
+        // SAFETY: promised by the caller, and interrupts are off.
+        unsafe {
+            let this = &mut *presence;
+            let has_same_spaces = this.spaces == spaces;
+            (this.program_root, this.spaces) = (program_root, spaces);
+            this.root = Self::root_in_kernel(program_root);
+            // Otherwise the CPU already knows.
+            if !has_same_spaces {
+                this.arrive();
+            }
+            if this.root != cpu::page_tables() {
+                cpu::use_page_tables(this.root);
+            }
+            if let Some(bases) = bases {
+                this.enter();
+                *bases = extended::swap_segments(*bases);
+            }
+            cpu::enable_interrupts();
         }
     }
 
