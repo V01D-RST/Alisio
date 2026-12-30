@@ -16,7 +16,8 @@ use system::{exit, log};
 
 use crate::objects::{HERE, PAGE, RW};
 use crate::random::Random;
-use crate::team::{MS, Mutex, Own, Team, soon};
+use crate::team::{MS, Mutex, soon};
+use system::threads::{Own, Team};
 
 /// Answers a few questions and fails. The detail chooses how, and the rest of what it does.
 pub const FAILS: u64 = CHILDREN + 11;
@@ -26,7 +27,7 @@ const PLACE: u64 = 0x2_0000_0000;
 
 pub fn start_them(seed: u64, own: OwnObjects) {
     let archive = programs::archive(&own, ARCHIVE).expect("the kernel gives it");
-    let (memory, _) = own.others.expect("it is there");
+    let memory = own.first.expect("it is there").archive;
     for right in [Rights::WRITE, Rights::EXECUTE] {
         assert_eq!(copy(memory, right), Err(Error::NO_PERMISSION), "it is only to read");
     }
@@ -90,7 +91,7 @@ fn check_what_cannot_start(space: Handle, all: &[u8]) {
     // The first one is right, so there is something to leave behind.
     let last = (0..3).rev().find(|index| copy[size_at(*index)] != [0; 8]).expect("it has some");
     assert_ne!(last, 0);
-    copy[size_at(last)].copy_from_slice(&(1u64 << 40).to_le_bytes());
+    copy[size_at(last)].copy_from_slice(&(1u64 << 38).to_le_bytes());
     for _ in 0..100 {
         assert_eq!(start(copy, "adder"), Err(StartError::Kernel(Error::OUT_OF_MEMORY)));
         let occupied = programs::start(space, ARCHIVE, all, "adder", 0).map(drop);
@@ -139,8 +140,8 @@ static WAYS: [Way; 13] = [
         }
     }),
     // Each part of the program only allows what it needs.
-    (Status::failed(PAGE_FAULT), forbidden!("mov byte ptr [{}], 1", "ud2", sym answer_one)),
-    (Status::failed(PAGE_FAULT), forbidden!("mov byte ptr [{}], 1", "ud2", sym WAYS)),
+    (Status::failed(PAGE_FAULT), forbidden!("mov byte ptr [rip + {}], 1", "ud2", sym answer_one)),
+    (Status::failed(PAGE_FAULT), forbidden!("mov byte ptr [rip + {}], 1", "ud2", sym WAYS)),
 ];
 
 fn fail() {
@@ -177,7 +178,7 @@ pub fn answer_some_and_fail(number: u64, channel: Handle) {
     NUMBER.store(number, Ordering::Relaxed);
     let mut random = Random(number);
     let way = number as usize % WAYS.len();
-    let mut team = Team::new(own.process, own.space);
+    let mut team = Team::new(own.process, own.space, 32);
     // Unless it only ends with its last thread.
     let helpers = if way == LEAVES { 0 } else { random.below(3) };
     for _ in 0..helpers {
@@ -282,7 +283,7 @@ fn replace_those_that_fail(seed: u64, own: OwnObjects, archive: &[u8]) {
     for (index, (number, child)) in servers.iter().enumerate() {
         publish(index, *number, child.channel.get());
     }
-    let mut team = Team::new(own.process, own.space);
+    let mut team = Team::new(own.process, own.space, 32);
     // They lock the mutex with the thread, and this one has none.
     let me = team.start(|_| (), 0);
     (0..4).for_each(|_| _ = team.start(ask_them, random.next()));

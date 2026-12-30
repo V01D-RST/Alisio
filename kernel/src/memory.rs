@@ -3,7 +3,7 @@
 
 use core::ops::Range;
 use core::ptr::NonNull;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use alisio_abi::boot::{BootInfo, DIRECT_MAP_BASE, FRAMEBUFFER_BASE, MemoryRegion, PAGE_SIZE, ram_ranges};
 use alisio_arch::cpu;
@@ -11,10 +11,12 @@ use alisio_heap::PageSource;
 use alisio_kcore::cpu::{Cpu, Feature};
 use alisio_kcore::memory::without;
 use alisio_kcore::page_allocator::{LOWEST, Layout, PageAllocator};
+use alisio_kcore::page_users::PageUsers;
 use alisio_paging::{Access, Caching, FrameSource, MapError, PageTables, for_each_table};
 
 use crate::console::println;
 use crate::lock::Lock;
+use crate::once::Once;
 use crate::stack::Stacks;
 
 const DATA: Access = Access { user: false, writable: true, executable: false, caching: Caching::Normal };
@@ -25,6 +27,13 @@ const REGISTERS: Access = Access { caching: Caching::Uncached, ..DATA };
 
 /// All the memory that is free. `None` until [`take_over`].
 pub static PAGES: Lock<Option<PageAllocator<'static>>> = Lock::new(None);
+
+/// Who has the pages of the memory of programs. The others have a single use.
+static USERS: Once<PageUsers> = Once::new();
+
+pub fn page_users() -> &'static PageUsers<'static> {
+    USERS.get().expect("it is ready before there are programs")
+}
 
 /// Physical address of the kernel's own page tables. Programs have others.
 static ROOT: AtomicU64 = AtomicU64::new(0);
@@ -101,13 +110,27 @@ impl Room {
 
     /// One of the pages, empty. There are always as many as were promised.
     pub fn take_page(&mut self) -> u64 {
+        let page = self.take();
+        // SAFETY: it is RAM, in the direct map, and it has just been given to us.
+        unsafe { direct_map(page).cast::<u8>().write_bytes(0, PAGE_SIZE as usize) };
+        page
+    }
+
+    /// The same, with what there is in another page of a program.
+    pub fn take_copy(&mut self, of: u64) -> u64 {
+        let page = self.take();
+        // SAFETY: as above, and the other one is not free. Somebody may be writing there: nothing
+        // depends on what this reads.
+        unsafe { direct_map(page).copy_from_nonoverlapping(direct_map(of), PAGE_SIZE as usize / 8) };
+        page
+    }
+
+    /// With whatever it had.
+    fn take(&mut self) -> u64 {
         self.0 = self.0.checked_sub(1).expect("more pages than were promised");
         let mut pages = PAGES.lock();
         let page = pages.as_mut().and_then(|pages| pages.allocate(0)).expect("it was promised");
         PROMISED.fetch_sub(1, Ordering::Relaxed);
-        drop(pages);
-        // SAFETY: it is RAM, in the direct map, and it has just been given to us.
-        unsafe { direct_map(page).cast::<u8>().write_bytes(0, PAGE_SIZE as usize) };
         page
     }
 }
@@ -232,6 +255,14 @@ unsafe fn free_memory(regions: &[MemoryRegion]) -> PageAllocator<'static> {
     // SAFETY: `layout` is in usable memory, which is in the direct map and, as the caller
     // promises, has no other use. The allocator never hands it out.
     let storage = unsafe { core::slice::from_raw_parts_mut(direct_map(layout.address), layout.words()) };
+    let (address, count) = layout.users();
+    // SAFETY: as above, in another part of it. Zeros are valid counts.
+    let users = unsafe {
+        let start: *mut AtomicU32 = direct_map(address).cast();
+        start.write_bytes(0, count);
+        core::slice::from_raw_parts(start, count)
+    };
+    USERS.set(PageUsers(users));
     PageAllocator::new(regions, &layout, storage)
 }
 

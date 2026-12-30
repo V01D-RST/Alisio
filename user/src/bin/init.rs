@@ -1,12 +1,12 @@
 //! The first program. For now it only shows that programs can talk to each other, and that one can
-//! fail without the others.
+//! fail without the others. Afterwards, it measures them.
 #![no_std]
 #![no_main]
 
 use alisio_abi::program::*;
 use system::log;
-use system::messages::{ask, receive_own};
-use system::objects::{Owned, status};
+use system::messages::{ask, receive_own, send};
+use system::objects::{Owned, kill, status};
 use system::programs::{self, Child, StartError};
 use system::waits::{after, wait_for};
 
@@ -27,14 +27,35 @@ fn main(_: u64, channel: Handle) -> u32 {
     log!("hello from outside the kernel");
     let own = receive_own(channel).expect("the kernel left them there");
     let archive = programs::archive(&own, ARCHIVE);
-    let start = || programs::start(own.space, PLACE, archive?, "adder", 0);
-    match start().and_then(|first| talk(first, start)) {
-        Ok(()) => 0,
-        Err(error) => {
-            log!("another program cannot start: {error}");
-            1
-        }
+    let start = |name, number| programs::start(own.space, PLACE, archive?, name, number);
+    if let Err(error) = start("adder", 0).and_then(|first| talk(first, || start("adder", 0))) {
+        log!("another program cannot start: {error}");
+        return 1;
     }
+    let cpus = own.first.map_or(1, |first| first.cpus);
+    match measure(|number| start("measure", number), cpus) {
+        Ok(Status::ENDED) => (),
+        result => log!("the kernel could not be measured: {result:?}"),
+    }
+    0
+}
+
+/// STUB: in each boot, until there is a way to ask for it. Nothing depends on how it ends.
+fn measure(start: impl Fn(u64) -> Result<Child, StartError>, cpus: u64) -> Result<Status, StartError> {
+    /// It takes much less.
+    const LIMIT: u64 = 60_000_000_000;
+    let (peer, child) = (start(0)?, start(cpus)?);
+    let mut letter = Letter::EMPTY;
+    letter.write(&[], &[peer.channel.get()]);
+    send(child.channel.get(), &letter)?;
+    // When that one ends, the other one sees that nobody can ask it anything, and it ends too.
+    peer.channel.release();
+    let result = wait_for(ConditionKind::ENDED, child.process.get(), after(LIMIT));
+    if result.is_err() {
+        [&child.process, &peer.process].into_iter().for_each(|process| _ = kill(process.get()));
+    }
+    result?;
+    Ok(status(child.process.get())?)
 }
 
 fn talk(first: Child, start: impl Fn() -> Result<Child, StartError>) -> Result<(), StartError> {

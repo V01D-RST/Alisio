@@ -13,6 +13,8 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::hint::spin_loop;
 use core::ops::Range;
+#[cfg(feature = "qemu")]
+use core::sync::atomic::AtomicBool;
 use core::sync::atomic::{AtomicU64, Ordering, fence};
 
 use alisio_abi::boot::PAGE_SIZE;
@@ -86,8 +88,10 @@ fn new_root(kernel_side: Option<u64>) -> Result<u64, MapError> {
 pub struct Memory {
     /// Never repeated, unlike the pages.
     id: u64,
-    /// Physical addresses. They do not change while this exists.
-    pages: Vec<u64>,
+    /// Physical addresses. They do not change while this exists, except when this is what a space has
+    /// for itself in a region that is [`WhenCloned::Copied`]. Then nobody else has it, and they change
+    /// with the lock of the space. The list itself never moves.
+    pages: Vec<AtomicU64>,
 }
 
 impl Memory {
@@ -102,11 +106,37 @@ impl Memory {
         assert!(size.is_multiple_of(PAGE_SIZE));
         let count = size / PAGE_SIZE;
         let mut room = Room::new(count).ok_or(Error::OUT_OF_MEMORY)?;
+        let mut new = Self::with_room(count)?;
+        new.pages.extend((0..count).map(|_| AtomicU64::new(room.take_page())));
+        Ok(new)
+    }
+
+    /// Without any page yet, but with room for the list.
+    fn with_room(count: u64) -> Result<Self, Error> {
+        static LAST: AtomicU64 = AtomicU64::new(0);
         let mut pages = Vec::new();
         pages.try_reserve_exact(count as usize).map_err(|_| Error::OUT_OF_MEMORY)?;
-        pages.extend((0..count).map(|_| room.take_page()));
-        static LAST: AtomicU64 = AtomicU64::new(0);
         Ok(Self { id: LAST.fetch_add(1, Ordering::Relaxed) + 1, pages })
+    }
+
+    /// Which pages are at a part of it, which must be right.
+    fn part(&self, offset: u64, size: u64) -> &[AtomicU64] {
+        &self.pages[(offset / PAGE_SIZE) as usize..][..(size / PAGE_SIZE) as usize]
+    }
+
+    /// Now this also has those pages, after the ones that it had. There must be room.
+    fn share(&mut self, pages: &[AtomicU64]) {
+        let share = |page: &AtomicU64| {
+            let page = page.load(Ordering::Relaxed);
+            memory::page_users().add(page);
+            AtomicU64::new(page)
+        };
+        self.pages.extend(pages.iter().map(share));
+    }
+
+    /// The page that has the byte at `offset`.
+    fn page_at(&self, offset: u64) -> &AtomicU64 {
+        &self.pages[(offset / PAGE_SIZE) as usize]
     }
 
     pub fn size(&self) -> u64 {
@@ -116,9 +146,11 @@ impl Memory {
     /// Writes at the beginning, before any program has it.
     pub fn fill(&mut self, contents: &[u8]) {
         assert!(contents.len() as u64 <= self.size());
-        for (page, part) in self.pages.iter().zip(contents.chunks(PAGE_SIZE as usize)) {
+        for (page, part) in self.pages.iter_mut().zip(contents.chunks(PAGE_SIZE as usize)) {
             // SAFETY: the page is RAM, in the direct map, and only ours.
-            unsafe { direct_map(*page).cast::<u8>().copy_from_nonoverlapping(part.as_ptr(), part.len()) };
+            unsafe {
+                direct_map(*page.get_mut()).cast::<u8>().copy_from_nonoverlapping(part.as_ptr(), part.len())
+            };
         }
     }
 }
@@ -126,7 +158,14 @@ impl Memory {
 impl Drop for Memory {
     fn drop(&mut self) {
         // No space has it, and no CPU remembers that one had: see `Space::unmap`.
-        self.pages.drain(..).for_each(free_page);
+        self.pages.drain(..).for_each(|page| leave_page(page.into_inner()));
+    }
+}
+
+/// A memory does not have that page any more. No CPU can remember that a space had it.
+fn leave_page(page: u64) {
+    if memory::page_users().leave(page) {
+        free_page(page);
     }
 }
 
@@ -136,13 +175,36 @@ pub struct Space {
     id: u64,
     /// The tables have the same, or for a moment less. Whoever holds the lock can change them.
     regions: Lock<Regions<Mapped>>,
+    /// How many times something in the tables changed that the CPUs had to forget before a page could
+    /// change, and up to which of those they have forgotten. The first one grows with the lock held.
+    changed: AtomicU64,
+    forgotten: AtomicU64,
+}
+
+/// What [`Space::copy`] does with a region.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WhenCloned {
+    /// Both have the same memory.
+    Shared,
+    /// Each one has its own. They share a page until one of them writes there.
+    Copied,
+    /// The new one has nothing there.
+    Omitted,
+    /// The new one has other memory, full of zeros.
+    Zeroed,
 }
 
 #[derive(Clone)]
 struct Mapped {
     memory: Arc<Memory>,
     access: Access,
+    when_cloned: WhenCloned,
 }
+
+/// The CPUs remember what there was for longer. If something was done too early, there is time for a test
+/// to see it.
+#[cfg(feature = "qemu")]
+pub static FORGET_LATE: AtomicBool = AtomicBool::new(false);
 
 /// The most that is changed at once, with interrupts off: what a single table reaches.
 const STEP: u64 = LARGE_PAGE_SIZE;
@@ -160,10 +222,25 @@ impl Space {
     /// After [`prepare`].
     pub fn new() -> Result<Self, Error> {
         static LAST: AtomicU64 = AtomicU64::new(0);
-        let side = KERNEL_SIDE.get().expect("programs cannot run yet");
-        let root = new_root(Some(side.root)).map_err(|_| Error::OUT_OF_MEMORY)?;
+        let root = Self::new_root()?;
         let id = LAST.fetch_add(1, Ordering::Relaxed) + 1;
-        Ok(Self { root, id, regions: Lock::new(Regions::default()) })
+        let regions = Lock::new(Regions::default());
+        Ok(Self { root, id, regions, changed: AtomicU64::new(0), forgotten: AtomicU64::new(0) })
+    }
+
+    /// A root for page tables of programs, with nothing but what they all have of the kernel.
+    pub fn new_root() -> Result<u64, Error> {
+        let side = KERNEL_SIDE.get().expect("programs cannot run yet");
+        new_root(Some(side.root)).map_err(|_| Error::OUT_OF_MEMORY)
+    }
+
+    /// One of the entries of the root for programs, or 0. Once it has something, it never changes: only
+    /// when this is dropped are the tables below it free.
+    pub fn root_entry(&self, entry: usize) -> u64 {
+        assert!(entry < HALF, "it is of the kernel");
+        // SAFETY: it is within the table, which exists while this does. Another CPU could be writing
+        // it, all at once.
+        unsafe { direct_map(self.root).add(entry).read_volatile() }
     }
 
     pub fn root(&self) -> u64 {
@@ -182,6 +259,7 @@ impl Space {
         memory: &Arc<Memory>,
         offset: u64,
         rights: Rights,
+        when_cloned: WhenCloned,
     ) -> Result<(), Error> {
         let (writable, executable) = (rights.include(Rights::WRITE), rights.include(Rights::EXECUTE));
         // Code that can change is what an attacker looks for.
@@ -195,10 +273,22 @@ impl Space {
             return Err(Error::BAD_ARGUMENT);
         }
         let access = Access { user: true, writable, executable, caching: Caching::Normal };
+        let (memory, offset) = if when_cloned == WhenCloned::Copied {
+            let mut own = Memory::with_room(size / PAGE_SIZE)?;
+            own.share(memory.part(offset, size));
+            (Arc::new(own), 0)
+        } else {
+            (memory.clone(), offset)
+        };
+        self.insert(Region { addresses, offset, object: Mapped { memory, access, when_cloned } })
+    }
+
+    fn insert(&self, region: Region<Mapped>) -> Result<(), Error> {
+        let addresses = region.addresses.clone();
         // One table for each step, and a few for all of them.
-        let _room = Room::new(size / STEP + Room::SMALL).ok_or(Error::OUT_OF_MEMORY)?;
-        let object = Mapped { memory: memory.clone(), access };
-        self.regions.lock().insert(Region { addresses: addresses.clone(), offset, object })?;
+        let count = (addresses.end - addresses.start) / STEP + Room::SMALL;
+        let _room = Room::new(count).ok_or(Error::OUT_OF_MEMORY)?;
+        self.regions.lock().insert(region)?;
         for start in addresses.clone().step_by(STEP as usize) {
             if let Err(e) = self.fill_tables(start..addresses.end.min(start + STEP)) {
                 self.unmap(addresses)?;
@@ -218,9 +308,10 @@ impl Space {
             memory::change_tables(self.root, |tables| {
                 for address in addresses.step_by(PAGE_SIZE as usize) {
                     let Some(region) = regions.find(address) else { continue };
-                    let Mapped { memory, access } = &region.object;
-                    let page = memory.pages[(region.offset_of(address) / PAGE_SIZE) as usize];
-                    match tables.map(address, page, PAGE_SIZE, *access) {
+                    let Mapped { memory, access, .. } = &region.object;
+                    let page = memory.page_at(region.offset_of(address)).load(Ordering::Relaxed);
+                    let writable = access.writable && self.can_write(&region.object, page);
+                    match tables.map(address, page, PAGE_SIZE, Access { writable, ..*access }) {
                         // What is there is of the same region: both change together.
                         Ok(()) | Err(MapError::Conflict) => (),
                         Err(e) => return Err(e),
@@ -252,15 +343,145 @@ impl Space {
         }
     }
 
+    /// Whether a program can write in one of the pages of a region now, if the region allows it.
+    /// Otherwise [`Self::allow_write`] has something to do. The regions must be locked.
+    fn can_write(&self, mapped: &Mapped, page: u64) -> bool {
+        let is_own = || self.have_forgotten() && memory::page_users().is_only_one(page);
+        mapped.when_cloned != WhenCloned::Copied || is_own()
+    }
+
+    /// Whether no CPU remembers what the tables said before the last change. The regions must be locked.
+    fn have_forgotten(&self) -> bool {
+        // After this, whatever those CPUs wrote until then is seen here.
+        self.forgotten.load(Ordering::Acquire) >= self.changed.load(Ordering::Relaxed)
+    }
+
+    /// Lets the program write at `address`, if its region does. If it still shares the page with other
+    /// spaces, it gets another one. It can wait for other CPUs, so nothing can be locked.
+    ///
+    /// Everything is in this order:
+    /// - No page is copied while a CPU remembers that it could write there before [`Self::copy`]:
+    ///   what it wrote would be lost.
+    /// - The new page is there, but nobody can write in it while a CPU remembers the previous one:
+    ///   its thread would not see what was written.
+    /// - The previous one stays until then, because its next owner could be another program.
+    pub fn allow_write(&self, address: u64) -> Result<(), Error> {
+        let start = address / PAGE_SIZE * PAGE_SIZE;
+        let mut previous = None;
+        loop {
+            let regions = self.regions.lock();
+            if !self.have_forgotten() {
+                drop(regions);
+                self.forget_changes();
+                continue;
+            }
+            previous.take().into_iter().for_each(leave_page);
+            let region = regions.find(start).ok_or(Error::BAD_ADDRESS)?;
+            let Mapped { memory, access, .. } = &region.object;
+            if !access.writable {
+                return Err(Error::BAD_ADDRESS);
+            }
+            // As in `for_each_part`.
+            cpu::wait_for_checks();
+            let place = memory.page_at(region.offset_of(start));
+            let mut page = place.load(Ordering::Relaxed);
+            let can_write = self.can_write(&region.object, page);
+            if !can_write {
+                let mut room = Room::new(1).ok_or(Error::OUT_OF_MEMORY)?;
+                previous = Some(page);
+                page = room.take_copy(page);
+                // Whoever sees the address also sees what is there.
+                place.store(page, Ordering::Release);
+            }
+            let access = Access { writable: can_write, ..*access };
+            // SAFETY: the lock protects the tables. The CPUs may go on with what there was, and that is
+            // right: either the same page, or another one with the same, which has not left yet.
+            let result =
+                unsafe { memory::change_tables(self.root, |tables| tables.replace(start, page, access)) };
+            result.expect("there are only small pages");
+            if can_write {
+                return Ok(());
+            }
+            self.changed.fetch_add(1, Ordering::Release);
+        }
+    }
+
+    /// Returns when no CPU remembers what the tables said before the last change.
+    fn forget_changes(&self) {
+        let changed = self.changed.load(Ordering::Acquire);
+        self.make_cpus_forget();
+        self.forgotten.fetch_max(changed, Ordering::Release);
+    }
+
+    /// Another space with the same, except for what was said to [`Self::map`]. If others change this
+    /// one at the same time, or write in it, the new one can have that or not. It waits for other CPUs,
+    /// so nothing can be locked.
+    pub fn copy(&self) -> Result<Self, Error> {
+        let new = Self::new()?;
+        let result = self.copy_to(&new);
+        // Whatever they could write from here on is not for the new one.
+        self.forget_changes();
+        result.map(|()| new)
+    }
+
+    fn copy_to(&self, new: &Self) -> Result<(), Error> {
+        let mut next = ADDRESSES.start;
+        loop {
+            let _room = Room::new(Room::SMALL).ok_or(Error::OUT_OF_MEMORY)?;
+            let Some(region) = self.regions.lock().next_from(next) else { return Ok(()) };
+            let Region { addresses, offset, object } = &region;
+            next = addresses.end;
+            let (memory, offset) = match object.when_cloned {
+                WhenCloned::Shared => (object.memory.clone(), *offset),
+                WhenCloned::Copied => (Arc::new(self.share(&region)?), 0),
+                WhenCloned::Omitted => continue,
+                WhenCloned::Zeroed => (Arc::new(Memory::new(addresses.end - addresses.start)?), 0),
+            };
+            let object = Mapped { memory, ..object.clone() };
+            new.insert(Region { addresses: addresses.clone(), offset, object })?;
+        }
+    }
+
+    /// The pages of a region, for another space. From here on, none of the two can write in them.
+    fn share(&self, region: &Region<Mapped>) -> Result<Memory, Error> {
+        let Region { addresses, object, .. } = region;
+        let mut new = Memory::with_room((addresses.end - addresses.start) / PAGE_SIZE)?;
+        for start in addresses.clone().step_by(STEP as usize) {
+            let size = STEP.min(addresses.end - start);
+            // While it is locked, the pages do not change.
+            let _regions = self.regions.lock();
+            new.share(object.memory.part(region.offset_of(start), size));
+            if object.access.writable {
+                // SAFETY: the lock protects the tables, and this only takes something away. If somebody
+                // has already put something else there, `allow_write` gives it back.
+                let result =
+                    unsafe { memory::change_tables(self.root, |tables| tables.protect(start, size)) };
+                result.expect("there are only small pages");
+                self.changed.fetch_add(1, Ordering::Release);
+            }
+        }
+        Ok(new)
+    }
+
     /// Returns when no CPU remembers what the tables said before (Intel SDM vol. 3A, 5.10.5).
     fn make_cpus_forget(&self) {
+        #[cfg(feature = "qemu")]
+        if FORGET_LATE.load(Ordering::Relaxed) {
+            let start = cpu::timestamp();
+            while cpu::timestamp() - start < crate::time::ticks_in(50) {
+                spin_loop();
+            }
+        }
         // Either a CPU that is arriving at this space sees the change in the tables, or this sees
         // that it has arrived. The other half is in `Presence::arrive`.
         fence(Ordering::SeqCst);
         let interrupts_were_on = cpu::disable_interrupts();
         assert!(interrupts_were_on, "another CPU could be waiting for this one");
         let this = cpus::current();
-        for cpu in cpus::working().filter(|cpu| cpu.last_space.load(Ordering::Relaxed) == self.id) {
+        let has_seen = |cpu: &&cpus::PerCpu| {
+            cpu.last_spaces.iter().any(|space| space.load(Ordering::Relaxed) == self.id)
+        };
+        for cpu in cpus::working().filter(has_seen) {
             cpu.forget_asked.fetch_add(1, Ordering::SeqCst);
             if cpu.number == this.number {
                 forget_tables_here();
@@ -302,8 +523,8 @@ impl Space {
         self.for_each_part(address, len, Rights::WRITE, |_, _| ())
     }
 
-    /// Which memory the program sees at `address`, where it can read, and its physical address.
-    /// That one is good while somebody has the memory.
+    /// Which memory the program sees at `address`, where it can read, and what [`word_in_kernel`] needs
+    /// to find it. That is good while somebody has the memory.
     pub fn find_word(&self, address: u64) -> Result<(Word, u64, Arc<Memory>), Error> {
         if !ADDRESSES.contains(&address) {
             return Err(Error::BAD_ADDRESS);
@@ -313,7 +534,7 @@ impl Space {
         // As in `for_each_part`.
         cpu::wait_for_checks();
         let (offset, memory) = (region.offset_of(address), &region.object.memory);
-        let place = memory.pages[(offset / PAGE_SIZE) as usize] + offset % PAGE_SIZE;
+        let place = (&raw const *memory.page_at(offset)) as u64;
         Ok((Word { memory: memory.id, offset }, place, memory.clone()))
     }
 
@@ -342,7 +563,12 @@ impl Space {
             // Otherwise the CPU could go on for a moment with a region that does not have it.
             cpu::wait_for_checks();
             let offset = region.offset_of(address);
-            let page = region.object.memory.pages[(offset / PAGE_SIZE) as usize];
+            let page = region.object.memory.page_at(offset).load(Ordering::Relaxed);
+            if needed.include(Rights::WRITE) && !self.can_write(&region.object, page) {
+                drop(regions);
+                self.allow_write(address)?;
+                continue;
+            }
             let within = offset % PAGE_SIZE;
             let part = done..len.min(done + (PAGE_SIZE - within) as usize);
             done = part.end;
@@ -362,9 +588,13 @@ impl Space {
                 return;
             }
             let region = regions.find(page.virt).expect("nothing says that it should be there");
-            let Mapped { memory, access } = &region.object;
-            let phys = memory.pages[(region.offset_of(page.virt) / PAGE_SIZE) as usize];
-            assert_eq!((page.phys, page.size, page.access), (phys, PAGE_SIZE, *access));
+            let Mapped { memory, access, .. } = &region.object;
+            let phys = memory.page_at(region.offset_of(page.virt)).load(Ordering::Relaxed);
+            // Writing can be missing, until somebody needs it.
+            let expected = Access { writable: page.access.writable, ..*access };
+            assert_eq!((page.phys, page.size, page.access), (phys, PAGE_SIZE, expected));
+            let can_write = access.writable && self.can_write(&region.object, phys);
+            assert!(can_write || !page.access.writable, "a page of others at {:#x}", page.virt);
             count += 1;
         };
         // SAFETY: the lock protects them.
@@ -381,6 +611,18 @@ impl Space {
             unsafe { memory.copy_from_nonoverlapping(with[part.clone()].as_ptr(), part.len()) };
         })
     }
+}
+
+/// Where the kernel sees a word that [`Space::find_word`] has found. If somebody changes its page at the
+/// same time, it can be the previous one, which stays as it was and does not leave while interrupts are
+/// off here: before that, `make_cpus_forget` waits for this CPU.
+///
+/// # Safety
+/// `place` must come from there, for the space that this CPU is using, and somebody must have the memory.
+pub unsafe fn word_in_kernel(word: Word, place: u64) -> *mut u64 {
+    // SAFETY: promised by the caller, and the list of the memory never moves.
+    let page = unsafe { &*(place as *const AtomicU64) };
+    direct_map(page.load(Ordering::Acquire)).wrapping_byte_add((word.offset % PAGE_SIZE) as usize)
 }
 
 /// What this CPU remembers of the page tables goes away. Interrupts must be off.

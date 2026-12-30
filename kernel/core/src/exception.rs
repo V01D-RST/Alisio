@@ -22,7 +22,12 @@ const RESERVED_BIT: u64 = 1 << 3;
 const INSTRUCTION_FETCH: u64 = 1 << 4;
 
 const DOUBLE_FAULT: u64 = 8;
-const PAGE_FAULT: u64 = 14;
+pub const PAGE_FAULT: u64 = 14;
+
+/// Whether a page fault with this error code was a write where there was a page that does not allow it.
+pub fn is_write_to_protected(error_code: u64) -> bool {
+    error_code & (PRESENT | WRITE | RESERVED_BIT) == PRESENT | WRITE
+}
 
 /// Shows the cause on one line.
 impl fmt::Display for Exception {
@@ -116,6 +121,13 @@ mod tests {
         assert_eq!(cause(14, 0b1_0001, 0xdead_b000), "execution of non-executable memory at 0xdeadb000");
         assert_eq!(cause(14, 0b0_0001, 0xdead_b000), "read of protected memory at 0xdeadb000");
         assert_eq!(cause(14, 0b0_1001, 0xdead_b000), "corrupt page tables for the read of 0xdeadb000");
+    }
+
+    #[test]
+    fn a_write_to_a_page_that_is_there_is_not_like_the_others() {
+        assert!(is_write_to_protected(0b0_0111) && is_write_to_protected(0b0_0011));
+        // Nothing there, a read, code that is not, and tables that are wrong.
+        assert!([0b0_0110, 0b0_0101, 0b1_0101, 0b0_1111].iter().all(|code| !is_write_to_protected(*code)));
     }
 
     #[test]

@@ -21,6 +21,14 @@ impl<T> Region<T> {
     pub fn offset_of(&self, address: u64) -> u64 {
         self.offset + (address - self.addresses.start)
     }
+
+    /// Only some of its addresses.
+    fn part(&self, addresses: Range<u64>) -> Self
+    where
+        T: Clone,
+    {
+        Self { offset: self.offset_of(addresses.start), object: self.object.clone(), addresses }
+    }
 }
 
 impl<T> Default for Regions<T> {
@@ -30,7 +38,7 @@ impl<T> Default for Regions<T> {
 }
 
 impl<T> Regions<T> {
-    /// The first region that ends after `address`.
+    /// Position of the first region that ends after `address`.
     fn first_after(&self, address: u64) -> usize {
         self.0.partition_point(|region| region.addresses.end <= address)
     }
@@ -55,6 +63,16 @@ impl<T> Regions<T> {
 
     pub fn find(&self, address: u64) -> Option<&Region<T>> {
         self.0.get(self.first_after(address)).filter(|region| region.addresses.start <= address)
+    }
+
+    /// The first thing that there is from `address` on: the rest of the region that has it, or the
+    /// next one.
+    pub fn next_from(&self, address: u64) -> Option<Region<T>>
+    where
+        T: Clone,
+    {
+        let region = self.0.get(self.first_after(address))?;
+        Some(region.part(region.addresses.start.max(address)..region.addresses.end))
     }
 
     /// Removes the first thing that there is in `addresses`, but no more than `limit` bytes of
@@ -82,18 +100,13 @@ impl<T> Regions<T> {
         if (start, end) == (whole.start, whole.end) {
             return Ok(Some(self.0.remove(index)));
         }
-        let part = |region: &Region<T>, addresses: Range<u64>| Region {
-            offset: region.offset_of(addresses.start),
-            object: region.object.clone(),
-            addresses,
-        };
-        let taken = part(region, start..end);
+        let taken = region.part(start..end);
         if start == whole.start {
-            *region = part(region, end..whole.end);
+            *region = region.part(end..whole.end);
         } else if end == whole.end {
             region.addresses.end = start;
         } else {
-            let after = part(region, end..whole.end);
+            let after = region.part(end..whole.end);
             let is_full = self.0.len() == self.0.capacity();
             if is_full && (!can_grow || self.0.try_reserve(1).is_err()) {
                 return Err(Error::OUT_OF_MEMORY);
@@ -177,6 +190,21 @@ mod tests {
             drop(part);
         }
         assert_eq!(Rc::strong_count(&object), 1);
+    }
+
+    #[test]
+    fn all_can_be_visited_even_if_they_change_meanwhile() {
+        let mut regions = Regions::default();
+        [10..20, 20..30, 50..60].into_iter().for_each(|r| regions.insert(region(r, 0, 'a')).unwrap());
+        assert_eq!(regions.next_from(0), Some(region(10..20, 0, 'a')));
+        assert_eq!(regions.next_from(20), Some(region(20..30, 0, 'a')));
+        regions.take(10..30, 100, true).unwrap();
+        regions.take(10..30, 100, true).unwrap();
+        assert_eq!(regions.next_from(20), Some(region(50..60, 0, 'a')));
+        // What was visited before is not visited again, even if now it is in a larger one.
+        regions.insert(region(10..40, 5, 'b')).unwrap();
+        assert_eq!(regions.next_from(20), Some(region(20..40, 15, 'b')));
+        assert_eq!(regions.next_from(60), None);
     }
 
     /// Against the simplest way to know what is at each address.

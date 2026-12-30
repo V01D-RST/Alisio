@@ -9,6 +9,7 @@
 | [0005](0005-rust-y-pruebas.md) | Rust estable, cero dependencias y pruebas fuera de QEMU | Aceptada |
 | [0006](0006-planificador.md) | Una sola cola de hilos, reparto por tiempo usado y elección de núcleo | Aceptada |
 | [0007](0007-interfaz-nativa.md) | Interfaz nativa: objetos, una sola espera y modo restringido | Aceptada |
+| [0008](0008-modo-restringido-y-copia.md) | Cómo se hacen el modo restringido y la copia de un espacio | Aceptada |
 
 Cada una recoge opciones, elección, motivo y qué nos haría cambiar de idea. Una decisión no se borra: se marca
 como sustituida y se enlaza la nueva.

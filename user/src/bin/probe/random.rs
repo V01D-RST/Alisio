@@ -131,6 +131,9 @@ impl State {
 const PAGE: u64 = 4096;
 const HERE: u64 = 0x5000_0000;
 const MOST_MEMORY: u64 = 4 << 20;
+/// Nothing large can be there. Below the upper part there can be anything, once it is of another
+/// program.
+const NOWHERE: [u64; 4] = [0, UPPER_PART.start, 1 << 47, STACK_END - 8];
 
 pub fn call_anything(seed: u64, process: Handle, space: Handle) {
     // What this program is made of is out of its own reach.
@@ -165,6 +168,7 @@ pub fn call_anything(seed: u64, process: Handle, space: Handle) {
             SEND | RECEIVE | CALL | REPLY => state.use_letter(number, step),
             WAIT => state.wait(step),
             WAKE | REQUEUE => state.use_words(number, step),
+            ENTER => state.enter(step),
             _ => one_call(&mut state, number, step),
         };
         successes[number as usize] += u32::from(done);
@@ -181,7 +185,7 @@ pub fn call_anything(seed: u64, process: Handle, space: Handle) {
 /// Returns whether it did something.
 fn one_call(state: &mut State, number: u64, step: u32) -> bool {
     let kind = match number {
-        MAP | UNMAP | CREATE_PROCESS => Kind::Space,
+        MAP | UNMAP | CREATE_PROCESS | CLONE => Kind::Space,
         SIGNAL | CLEAR => Kind::Event,
         INTERRUPT => Kind::Thread,
         _ => Kind::Process,
@@ -195,7 +199,8 @@ fn one_call(state: &mut State, number: u64, step: u32) -> bool {
         1 => Rights::ALL.0.into(),
         _ => state.random.below(1 << 8),
     };
-    let access = state.random.one_of([1, 1, 3, 3, 5, 7]);
+    let when_cloned = state.random.one_of([0, 0, COPIED, COPIED, OMITTED, ZEROED, ZEROED + COPIED]);
+    let access = state.random.one_of([1, 1, 3, 3, 5, 7]) | when_cloned;
     let [first, second] = handles;
     let are_known = |rights: u64| rights <= Rights::ALL.0.into();
     let as_rights = |rights: u64| Rights(rights as u32);
@@ -216,12 +221,15 @@ fn one_call(state: &mut State, number: u64, step: u32) -> bool {
         }
         CREATE_SPACE => ([0; 6], Ok(())),
         MAP => {
-            let expected = if !are_known(access) {
+            let rights = access & u64::from(Rights::ALL.0);
+            let expected = if ![0, COPIED, OMITTED, ZEROED].contains(&(access - rights)) {
                 Err(Error::BAD_ARGUMENT)
             } else if address.checked_add(size).is_none() {
                 Err(Error::BAD_ADDRESS)
             } else {
-                let needed = as_rights(access).and(Rights::READ);
+                let is_copied = access - rights == COPIED;
+                let needed = as_rights(rights).and(Rights::READ);
+                let needed = if is_copied { needed.without(Rights::WRITE) } else { needed };
                 let space = state.check(first, &[Kind::Space], Rights::CONTROL);
                 space.and_then(|()| state.check(second, &[Kind::Memory], needed))
             };
@@ -231,7 +239,9 @@ fn one_call(state: &mut State, number: u64, step: u32) -> bool {
             ([first, address, size, 0, 0, 0], Err(Error::BAD_ADDRESS))
         }
         UNMAP => ([first, address, size, 0, 0, 0], state.check(first, &[Kind::Space], Rights::CONTROL)),
-        CREATE_PROCESS => ([first, 0, 0, 0, 0, 0], state.check(first, &[Kind::Space], Rights::CONTROL)),
+        CREATE_PROCESS | CLONE => {
+            ([first, 0, 0, 0, 0, 0], state.check(first, &[Kind::Space], Rights::CONTROL))
+        }
         START_THREAD if offset > BACKGROUND => {
             ([first, address, size, 0, second, offset], Err(Error::BAD_ARGUMENT))
         }
@@ -266,7 +276,7 @@ fn one_call(state: &mut State, number: u64, step: u32) -> bool {
             MAP | UNMAP => [Error::BAD_ARGUMENT, Error::BAD_ADDRESS].contains(&error),
             START_THREAD => error == Error::ENDED,
             // Too much, or too many programs with memory at the same time.
-            CREATE_MEMORY => error == Error::OUT_OF_MEMORY,
+            CREATE_MEMORY | CLONE => error == Error::OUT_OF_MEMORY,
             _ => false,
         },
     };
@@ -288,7 +298,7 @@ fn one_call(state: &mut State, number: u64, step: u32) -> bool {
             }
         }
         CREATE_MEMORY => state.add(value, Kind::Memory, first_rights::MEMORY),
-        CREATE_SPACE => state.add(value, Kind::Space, first_rights::SPACE),
+        CREATE_SPACE | CLONE => state.add(value, Kind::Space, first_rights::SPACE),
         CREATE_PROCESS => state.add(value, Kind::Process, first_rights::PROCESS),
         START_THREAD => {
             state.add(value, Kind::Thread, first_rights::THREAD);
@@ -376,7 +386,7 @@ impl State {
         let in_letter = if number == RECEIVE { Ok(()) } else { self.write_letter(channel) };
         // The program can only read its code.
         let address = match self.random.below(20) {
-            0 => [0, HERE, 1 << 47, STACK_END - 8][self.random.below(4) as usize],
+            0 => NOWHERE[self.random.below(4) as usize],
             _ => &raw const self.letter as u64,
         };
         let is_wrong = address != &raw const self.letter as u64;
@@ -485,6 +495,39 @@ impl State {
         answer.is_ok()
     }
 
+    /// Runs whatever there is, for one instruction, or until it finds nothing.
+    fn enter(&mut self, step: u32) -> bool {
+        let space = self.handle(Kind::Space);
+        let mut guest = Guest::default();
+        guest.registers.rip = self.random.one_of([HERE, HERE + PAGE, ADDRESSES.start, 1 << 47]);
+        guest.registers.rsp = self.random.next();
+        guest.registers.rax = self.random.one_of([HERE, HERE + PAGE]);
+        guest.registers.rflags = self.random.one_of([1 << 8, 1 << 8, 0]);
+        [guest.fs_base, guest.gs_base] = [(); 2].map(|()| self.random.one_of([0, HERE, STACK_END]));
+        let own = &raw mut guest as u64;
+        let address = if self.random.below(20) == 0 { NOWHERE[self.random.below(4) as usize] } else { own };
+        // Those of the program and those of the kernel.
+        let exists = |base: u64| [0, (1 << 17) - 1].contains(&(base >> 47));
+        let expected = if address < UPPER_PART.start {
+            Err(Error::BAD_ADDRESS)
+        } else {
+            let result = self.check(space, &[Kind::Space], Rights::CONTROL);
+            result.and(if address != own {
+                Err(Error::BAD_ADDRESS)
+            } else if !exists(guest.fs_base) || !exists(guest.gs_base) {
+                Err(Error::BAD_ARGUMENT)
+            } else {
+                Ok(())
+            })
+        };
+        // SAFETY: this only has its code, its stack and its variables, which are above.
+        let answer = unsafe { call(ENTER, [space, address]) };
+        assert_eq!(answer.map(drop), expected, "step {step}, enter {space:#x} {address:#x}: {guest:x?}");
+        let Ok(reason) = answer.map(Reason) else { return false };
+        assert!(reason == Reason::CALL || reason == Reason::FAULT && guest.vector < 32, "{guest:x?}");
+        true
+    }
+
     /// Nobody waits for them, so at most it says that there was nobody.
     fn use_words(&mut self, number: u64, step: u32) -> bool {
         let owner = match self.random.below(4) {
@@ -495,7 +538,7 @@ impl State {
         let size = self.random.one_of([4, 4, 1, 2, 8]);
         let index = self.random.below(2);
         let [address, to] = [index, self.random.below(2)].map(|index| match self.random.below(16) {
-            0 => [0, HERE, 1 << 47, u64::MAX - 3][self.random.below(4) as usize],
+            0 => [0, UPPER_PART.start, 1 << 47, u64::MAX - 3][self.random.below(4) as usize],
             _ => WORDS.address(index),
         });
         let is_there = |address| (0..2).any(|index| address == WORDS.address(index));
@@ -563,7 +606,8 @@ pub fn call_at_once(seed: u64, process: Handle, space: Handle) {
         place.store(handle.0, Ordering::Relaxed);
     }
     for number in 1..=THREADS {
-        let stack = HERE + number * 2 * STACK_SIZE;
+        // Where they still see it when they run others.
+        let stack = UPPER_PART.start + 0x5000_0000 + number * 2 * STACK_SIZE;
         start_second(process, space, stack, call_without_end, seed << 8 | number);
     }
     // Sometimes, some thread ends the program, or starts another one where there is nothing.
@@ -577,6 +621,7 @@ pub fn call_at_once(seed: u64, process: Handle, space: Handle) {
 extern "sysv64" fn call_without_end(seed: u64, _: u64) -> ! {
     let mut random = Random(seed);
     let mut letter = Letter::EMPTY;
+    let mut guest = Guest::default();
     let any = |random: &mut Random| &SHARED[random.below(SHARED.len() as u64) as usize];
     let keep = |random: &mut Random, handle: Handle| {
         if handle.0 != 0 {
@@ -617,12 +662,23 @@ extern "sysv64" fn call_without_end(seed: u64, _: u64) -> ! {
             CREATE_EVENT => [random.below(2), 0, 0, 0, 0, 0],
             SEND | RECEIVE | CALL | REPLY => [first, &raw mut letter as u64, limit, 0, 0, 0],
             WAIT => [random.below(2), list.as_ptr() as u64, 1 + random.below(3), limit, 0, 0],
+            ENTER => {
+                // The same as the children do, or a single instruction, or it goes on where it was.
+                if random.below(4) > 0 {
+                    let rflags = if random.below(4) > 0 { 1 << 8 } else { 0 };
+                    guest.registers = Registers { rip: address, rflags, ..Registers::default() };
+                }
+                [first, &raw mut guest as u64, 0, 0, 0, 0]
+            }
             WAKE => [word, random.below(3), [0, FIRST_WOKEN, first][random.below(3) as usize], 0, 0, 0],
             REQUEUE => {
                 [word, 7, 4, random.below(2) | random.below(3) << 32, WORDS.address(random.below(2)), 0]
             }
             CREATE_MEMORY => [size, 0, 0, 0, 0, 0],
-            MAP => [first, address, second, 0, size.min(4 * PAGE), access],
+            MAP => {
+                let access = access | random.one_of([0, COPIED, COPIED, ZEROED]);
+                [first, address, second, 0, size.min(4 * PAGE), access]
+            }
             UNMAP => [first, address, size, 0, 0, 0],
             START_THREAD => [first, HERE, 0, 0, if size > 300 * PAGE { second } else { 0 }, random.below(2)],
             _ => [first, 0, 0, 0, 0, 0],
@@ -631,7 +687,7 @@ extern "sysv64" fn call_without_end(seed: u64, _: u64) -> ! {
         let answer = unsafe { call(number, arguments) };
         let Ok(value) = answer else { continue };
         match number {
-            COPY | CREATE_MEMORY | CREATE_SPACE | CREATE_PROCESS | START_THREAD | CREATE_EVENT => {
+            COPY | CREATE_MEMORY | CREATE_SPACE | CREATE_PROCESS | START_THREAD | CREATE_EVENT | CLONE => {
                 keep(&mut random, Handle(value as u32));
             }
             CREATE_CHANNEL => {

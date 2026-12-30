@@ -7,8 +7,9 @@ use system::objects::*;
 use system::waits::*;
 use system::{call, exit, log};
 
-use crate::objects::{self, HERE, PAGE, RW, THERE, start_child, start_child_in};
-use crate::team::{MS, Own, Team, close_all, move_to_line, sleep, soon};
+use crate::objects::{self, HERE, PAGE, RW, THERE, code, start_child, start_child_in};
+use crate::team::{MS, close_all, move_to_line, sleep, soon};
+use system::threads::{Own, Team};
 
 pub fn use_them(process: Handle, space: Handle) {
     check_events();
@@ -73,7 +74,7 @@ fn check_arguments(space: Handle) {
     assert_eq!(wait(ANY, address, MAX_CONDITIONS as u64 + 1), bad_argument);
     assert_eq!(wait(ANY, address, u64::MAX), bad_argument);
     assert_eq!(wait(ALL, address, 0), bad_argument, "nothing would ever end it");
-    for address in [0, 0x40_0000 - 24, STACK_END - 23, 1 << 47, u64::MAX - 22, u64::MAX] {
+    for address in [0, code() - 24, STACK_END - 23, 1 << 47, u64::MAX - 22, u64::MAX] {
         assert_eq!(wait(ANY, address, 1), bad_address, "{address:#x}");
     }
     let page = create_memory(PAGE).expect("there is memory");
@@ -174,7 +175,7 @@ fn check_time() {
 
 fn check_ends(process: Handle, space: Handle) {
     let ended = |handle| on(ConditionKind::ENDED, handle);
-    let mut team = Team::new(process, space);
+    let mut team = Team::new(process, space, 32);
     let event = create_event(0).expect("there is memory");
     VALUE.store(event.0.into(), Ordering::Relaxed);
     let thread = team.start(|_| wait_for(ConditionKind::ACTIVE, event_there(), soon()).unwrap(), 0);
@@ -219,7 +220,7 @@ fn check_words(process: Handle, space: Handle) {
         }
     }
 
-    let mut team = Team::new(process, space);
+    let mut team = Team::new(process, space, 32);
     let [from, to, woken, first] = &WORDS;
     let waiter = |Own { number, .. }: Own| {
         wait_any(&[not_same(&WORDS[3], 0, Handle(0))], soon()).expect("somebody wakes it up");
@@ -294,7 +295,7 @@ pub fn wait_for_word() -> ! {
 
 fn check_interruptions(process: Handle, space: Handle) {
     WORDS.iter().for_each(|word| word.store(0, Ordering::Relaxed));
-    let mut team = Team::new(process, space);
+    let mut team = Team::new(process, space, 32);
     let waiter = |_: Own| {
         assert_eq!(wait_any(&[not_same(&WORDS[0], 0, Handle(0))], soon()), Err(Error::INTERRUPTED));
         WORDS[1].store(1, Ordering::Release);

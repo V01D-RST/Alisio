@@ -7,11 +7,11 @@ use alloc::sync::Arc;
 use core::sync::atomic::{AtomicU8, AtomicU16, AtomicU32, AtomicU64, Ordering};
 
 use alisio_kcore::scheduler::{Importance, ThreadId};
-use alisio_kcore::waits::{self, Carried, End, Waits, WordSize, World};
+use alisio_kcore::waits::{self, Carried, End, Waits, Word, WordSize, World};
 
 use crate::lock::Lock;
-use crate::memory::direct_map;
 use crate::process::{Object, Process};
+use crate::space::word_in_kernel;
 use crate::{threads, time};
 
 pub type Event = waits::Notice<Object>;
@@ -31,11 +31,11 @@ pub struct Threads {
 }
 
 impl World for Threads {
-    fn read(&self, place: u64, size: WordSize) -> u64 {
-        let place = direct_map(place);
-        // SAFETY: it is memory of a program, which whoever waits keeps, and it is aligned. Any CPU
-        // can be writing there.
+    fn read(&self, word: Word, place: u64, size: WordSize) -> u64 {
+        // SAFETY: it is memory of the program that is calling, which it keeps meanwhile, and it is
+        // aligned. Interrupts are off, because of the lock. Any CPU can be writing there.
         unsafe {
+            let place = word_in_kernel(word, place);
             match size {
                 WordSize::One => AtomicU8::from_ptr(place.cast()).load(Ordering::Acquire).into(),
                 WordSize::Two => AtomicU16::from_ptr(place.cast()).load(Ordering::Acquire).into(),
@@ -52,6 +52,11 @@ impl World for Threads {
     fn set_importance(&mut self, thread: ThreadId, importance: Importance) {
         self.look_again |= threads::set_importance(thread, importance);
     }
+}
+
+/// Ticks of the clock that the CPUs have waited to change something here.
+pub fn waited() -> u64 {
+    WAITS.waited()
 }
 
 /// Runs something that can start or end waits.

@@ -33,6 +33,7 @@ pub const STORM: u64 = 9;
 pub const FULL: u64 = 10;
 /// A thread uses memory at [`REMOVED`] while another one removes it, so it must end in a page
 /// fault. If it ends with a code, the thread could still use it.
+/// With a detail that is not 0, what is there is of a program that the first thread runs.
 pub const REMOVE: u64 = 8;
 pub const REMOVED: u64 = 0x1234_5000;
 
@@ -52,6 +53,11 @@ pub const WAIT_FOR_EVER: u64 = 15;
 /// Starts other programs, which fail in every way while they answer it, and puts others in their
 /// place. The detail is the seed. If it is 0, it only starts some and leaves them alone.
 pub const FAILURES: u64 = 16;
+
+/// Runs programs of another system, with code that only knows how to do a few things.
+pub const GUESTS: u64 = 17;
+/// Makes copies of a space, and checks what each one has.
+pub const CLONES: u64 = 18;
 
 /// From here on, what the program does when it is a child of itself.
 pub const CHILDREN: u64 = 100;

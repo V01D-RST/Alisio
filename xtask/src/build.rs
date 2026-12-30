@@ -26,8 +26,9 @@ pub struct Artifacts {
     pub kernel: Vec<u8>,
     /// The first program.
     pub init: Vec<u8>,
-    /// The one that it starts.
+    /// Those that it starts.
     pub adder: Vec<u8>,
+    pub measure: Vec<u8>,
     /// What the tests of the kernel run instead.
     pub probe: Vec<u8>,
 }
@@ -35,7 +36,7 @@ pub struct Artifacts {
 impl Artifacts {
     /// The file with what the first program can start.
     pub fn others(&self) -> Vec<u8> {
-        pack(&[("adder", &self.adder)])
+        pack(&[("adder", &self.adder), ("measure", &self.measure)])
     }
 
     /// The same for [`Self::probe`], which also starts itself.
@@ -69,13 +70,14 @@ pub fn artifacts(for_qemu: bool) -> Result<Artifacts, String> {
     cargo(&["build", "--quiet"], &LOADER)?;
     let features: &[&str] = if for_qemu { &["--features=qemu"] } else { &[] };
     cargo(&["build", "--quiet"], &[&KERNEL, features].concat())?;
-    cargo(&["build", "--quiet"], &PROGRAMS)?;
+    cargo_in("user", &["build", "--quiet"], &PROGRAMS)?;
     let read = |path: &str| std::fs::read(root().join(path)).map_err(|e| format!("{path}: {e}"));
     Ok(Artifacts {
         loader: read("target/x86_64-unknown-uefi/release/bootx64.efi")?,
         kernel: read("target/x86_64-unknown-none/release/kernel")?,
         init: read("target/x86_64-unknown-none/release/init")?,
         adder: read("target/x86_64-unknown-none/release/adder")?,
+        measure: read("target/x86_64-unknown-none/release/measure")?,
         probe: read("target/x86_64-unknown-none/release/probe")?,
     })
 }
@@ -99,7 +101,7 @@ pub fn lints() -> Result<(), String> {
     cargo(&["clippy", "--quiet"], &[&LOADER[..], &deny].concat())?;
     cargo(&["clippy", "--quiet"], &[&KERNEL[..], &deny].concat())?;
     cargo(&["clippy", "--quiet"], &[&KERNEL[..], &["--features=qemu"], &deny].concat())?;
-    cargo(&["clippy", "--quiet"], &[&PROGRAMS[..], &deny].concat())
+    cargo_in("user", &["clippy", "--quiet"], &[&PROGRAMS[..], &deny].concat())
 }
 
 fn packages() -> Vec<String> {
@@ -107,8 +109,13 @@ fn packages() -> Vec<String> {
 }
 
 fn cargo(command: &[&str], arguments: &[&str]) -> Result<(), String> {
+    cargo_in("", command, arguments)
+}
+
+/// Programs have some settings of their own, in `user/.cargo`, which cargo only finds from there.
+fn cargo_in(directory: &str, command: &[&str], arguments: &[&str]) -> Result<(), String> {
     let mut cargo = Command::new(env!("CARGO"));
-    cargo.current_dir(root()).args(command).args(arguments).env("ALISIO_COMMIT", commit());
+    cargo.current_dir(root().join(directory)).args(command).args(arguments).env("ALISIO_COMMIT", commit());
     let status = cargo.status().map_err(|e| format!("cannot run cargo: {e}"))?;
     if status.success() {
         Ok(())
@@ -117,8 +124,12 @@ fn cargo(command: &[&str], arguments: &[&str]) -> Result<(), String> {
     }
 }
 
-/// Short commit id shown by the kernel at boot, with `+` for uncommitted changes.
+/// Short commit id shown by the kernel at boot, with `+` for uncommitted changes. CI says which one
+/// it is, because it builds a merge that nobody will find later.
 fn commit() -> String {
+    if let Ok(id) = std::env::var("ALISIO_COMMIT") {
+        return id.chars().take(9).collect();
+    }
     let git = |args: &[&str]| {
         let out = Command::new("git").current_dir(root()).args(args).output().ok()?;
         out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim().to_owned())

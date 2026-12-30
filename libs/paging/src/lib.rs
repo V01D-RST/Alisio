@@ -129,19 +129,7 @@ impl<F: FrameSource> PageTables<F> {
         for shift in [39, 30, 21].into_iter().filter(|shift| *shift > last) {
             table = self.next_table(table, virt >> shift, access.user)?;
         }
-        let mut entry = phys | PRESENT | (access.caching as u64) << CACHING_SHIFT;
-        if access.user {
-            entry |= USER;
-        }
-        if access.writable {
-            entry |= WRITABLE;
-        }
-        if !access.executable {
-            entry |= NO_EXECUTE;
-        }
-        if size > PAGE_SIZE {
-            entry |= LARGE;
-        }
+        let entry = entry(phys, access) | if size > PAGE_SIZE { LARGE } else { 0 };
         let slot = self.slot(table, virt >> last);
         if slot.load(Ordering::Relaxed) & PRESENT != 0 {
             return Err(MapError::Conflict);
@@ -156,6 +144,29 @@ impl<F: FrameSource> PageTables<F> {
     /// The CPUs may still remember those pages, and use them until they are told to forget them
     /// (5.10.5).
     pub fn unmap(&mut self, virt: u64, size: u64) -> Result<(), MapError> {
+        self.for_each_page(virt, size, |slot| slot.store(0, Ordering::Relaxed))
+    }
+
+    /// Nobody can write in the pages of `[virt, virt + size)`, all of them of 4 KiB, once the CPUs
+    /// have forgotten what there was, as in [`Self::unmap`]. It does not matter if some are missing.
+    pub fn protect(&mut self, virt: u64, size: u64) -> Result<(), MapError> {
+        // The CPU may be noting there that somebody has used the page. Nobody looks at that.
+        let protect =
+            |slot: &AtomicU64| slot.store(slot.load(Ordering::Relaxed) & !WRITABLE, Ordering::Relaxed);
+        self.for_each_page(virt, size, protect)
+    }
+
+    /// Changes the page of 4 KiB at `virt` for another one, or what it allows. The CPUs may still
+    /// remember what there was. If there was nothing, there still is nothing.
+    pub fn replace(&mut self, virt: u64, phys: u64, access: Access) -> Result<(), MapError> {
+        if !phys.is_multiple_of(PAGE_SIZE) {
+            return Err(MapError::Unaligned);
+        }
+        self.for_each_page(virt, PAGE_SIZE, |slot| slot.store(entry(phys, access), Ordering::Release))
+    }
+
+    /// Visits the entries of the pages of 4 KiB that there are in `[virt, virt + size)`.
+    fn for_each_page(&self, virt: u64, size: u64, visit: impl Fn(&AtomicU64)) -> Result<(), MapError> {
         if !(virt | size).is_multiple_of(PAGE_SIZE) {
             return Err(MapError::Unaligned);
         }
@@ -163,7 +174,10 @@ impl<F: FrameSource> PageTables<F> {
         while next < virt + size {
             match self.last_table(next)? {
                 Some(table) => {
-                    self.slot(table, next >> 12).store(0, Ordering::Relaxed);
+                    let slot = self.slot(table, next >> 12);
+                    if slot.load(Ordering::Relaxed) & PRESENT != 0 {
+                        visit(slot);
+                    }
                     next += PAGE_SIZE;
                 }
                 // There is nothing in all that a table reaches.
@@ -213,6 +227,21 @@ impl<F: FrameSource> PageTables<F> {
         // SAFETY: the frame is a table owned by `self`, and only `self` changes it.
         unsafe { AtomicU64::from_ptr(self.frames.pointer(table).add((index & 511) as usize)) }
     }
+}
+
+/// The entry of a page, except for its size.
+fn entry(phys: u64, access: Access) -> u64 {
+    let mut entry = phys | PRESENT | (access.caching as u64) << CACHING_SHIFT;
+    if access.user {
+        entry |= USER;
+    }
+    if access.writable {
+        entry |= WRITABLE;
+    }
+    if !access.executable {
+        entry |= NO_EXECUTE;
+    }
+    entry
 }
 
 /// What an entry allows if those above it do too.
@@ -551,6 +580,33 @@ mod tests {
             page(HIGH + LARGE_PAGE_SIZE, 2 * LARGE_PAGE_SIZE, 0x1000, RX),
         ];
         assert_eq!(found, expected);
+    }
+
+    #[test]
+    fn pages_can_stop_allowing_writes_until_they_are_replaced() {
+        let mut t = tables(64);
+        let (data, code) = (Access { user: true, ..RW }, Access { user: true, ..RX });
+        let read_only = Access { writable: false, ..data };
+        let start = LARGE_PAGE_SIZE - 0x2000; // in two tables
+        t.map(start, 0x10_0000, 0x1000, data).unwrap();
+        t.map(start + 0x1000, 0x20_0000, 0x1000, code).unwrap();
+        t.map(start + 0x3000, 0x30_0000, 0x2000, data).unwrap();
+        t.protect(start, 0x4000).unwrap();
+        assert_eq!(walk(&t, start), Some((0x10_0000, read_only, 4096)));
+        assert_eq!(walk(&t, start + 0x1000), Some((0x20_0000, code, 4096)));
+        assert_eq!(walk(&t, start + 0x2000), None);
+        assert_eq!(walk(&t, start + 0x3000), Some((0x30_0000, read_only, 4096)));
+        assert_eq!(walk(&t, start + 0x4000), Some((0x30_1000, data, 4096)), "not that one");
+
+        t.replace(start, 0x40_0000, data).unwrap();
+        assert_eq!(walk(&t, start), Some((0x40_0000, data, 4096)));
+        // Where there is nothing, nothing comes, and no tables either.
+        t.frames.0 = 0;
+        t.replace(start + 0x2000, 0x40_0000, data).unwrap();
+        t.replace(0x4000_0000, 0x40_0000, data).unwrap();
+        assert_eq!([walk(&t, start + 0x2000), walk(&t, 0x4000_0000)], [None; 2]);
+        assert_eq!(t.protect(1, 0x1000), Err(MapError::Unaligned));
+        assert_eq!(t.replace(start, 1, data), Err(MapError::Unaligned));
     }
 
     /// So that several roots can share them without being told of each new one.

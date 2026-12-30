@@ -91,7 +91,7 @@ impl Caller<'_> {
     /// The program can change it at any moment, so it is only read once.
     fn read_condition(&self, address: u64, is_alone: bool, kept: &mut Vec<Object>) -> Result<Element, Error> {
         let mut bytes = [0; CONDITION];
-        self.space.read(address, &mut bytes)?;
+        self.view.read(address, &mut bytes)?;
         let small = |at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
         let large = |at: usize| u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap());
         let (kind, handle) = (ConditionKind(small(0)), u64::from(small(4)));
@@ -162,14 +162,14 @@ impl Caller<'_> {
         if !address.is_multiple_of(size as u64) {
             return Err(Error::BAD_ADDRESS);
         }
-        let (word, place, memory) = self.space.find_word(address)?;
+        let (word, place, memory) = self.view.find_word(address)?;
         kept.push(Object::Memory(memory));
         Ok(Element::Same { word, place, size, value, owner })
     }
 
     pub(super) fn wake(&self, address: u64, count: u64, owner: u64) -> Answer {
         let owner = self.next_owner(owner)?;
-        let (word, _, _memory) = self.space.find_word(address)?;
+        let (word, _, _memory) = self.view.find_word(address)?;
         Ok(waits::with(|waits| waits.wake(word, count as usize, owner)) as u64)
     }
 
@@ -185,7 +185,7 @@ impl Caller<'_> {
         let _room = find_room()?;
         let mut kept = Vec::with_capacity(1);
         let from = self.word(address, size, value, None, &mut kept)?;
-        let (to, _, _memory) = self.space.find_word(to)?;
+        let (to, _, _memory) = self.view.find_word(to)?;
         let (wake, limit) = (counts as u32 as usize, (counts >> 32) as usize);
         let result = waits::with(|waits| waits.requeue(&from, to, wake, limit, owner));
         let (woken, moved) = result.map_err(|_| Error::CHANGED)?;

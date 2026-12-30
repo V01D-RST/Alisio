@@ -47,7 +47,8 @@ pub struct Child {
 
 /// The archive that the first program gets, which will be at `place` for ever.
 pub fn archive(own: &Own, place: u64) -> Result<&'static [u8], StartError> {
-    let (memory, len) = own.others.ok_or(StartError::Archive(ArchiveError::Damaged))?;
+    let first = own.first.ok_or(StartError::Archive(ArchiveError::Damaged))?;
+    let (memory, len) = (first.archive, first.archive_len);
     if len == 0 {
         return Ok(&[]);
     }

@@ -13,7 +13,7 @@
 //! ends at [`STACK_END`]. Like any other, it gets one handle, in `rsi`: a channel to whoever started
 //! it. There is a message there with its own process and its own space, in this order. That of the
 //! first program has something more: a memory with the [archive](crate::archive) of the others, that
-//! it can only read, and the length of the archive in its 8 bytes.
+//! it can only read. Its bytes are two numbers: the length of the archive, and how many CPUs there are.
 //!
 //! A call is the instruction `SYSCALL`, with its number in `rax` and up to six arguments in
 //! `rdi`, `rsi`, `rdx`, `r10`, `r8` and `r9`. It leaves an [`Error`] in `rax`, which is 0 if
@@ -26,6 +26,11 @@ use core::ops::Range;
 /// null pointers fail. Neither is the last page: a `SYSCALL` at its end would have to return to
 /// an address that does not exist.
 pub const ADDRESSES: Range<u64> = 0x1_0000..0x7fff_ffff_f000;
+
+/// The part of them where our own programs are, code and stacks included. That way, any of them can
+/// run a program of another system below: see [`ENTER`]. The page tables have a single entry for it
+/// in their root.
+pub const UPPER_PART: Range<u64> = 0x7f80_0000_0000..ADDRESSES.end;
 
 pub const STACK_SIZE: u64 = 64 * 1024;
 pub const STACK_END: u64 = ADDRESSES.end;
@@ -53,7 +58,8 @@ pub const CREATE_MEMORY: u64 = 5;
 pub const CREATE_SPACE: u64 = 6;
 /// Space [CONTROL], address, memory [READ and those of the access], offset in it, size, access.
 /// The access is some of READ, WRITE and EXECUTE. The first one must be there, and the other two
-/// cannot be together.
+/// cannot be together. It can also have one of [`COPIED`], [`OMITTED`] and [`ZEROED`]: without them,
+/// the copies of the space see the same memory.
 pub const MAP: u64 = 7;
 /// Space [CONTROL], address, size. Afterwards there is nothing there, even if there was not.
 pub const UNMAP: u64 = 8;
@@ -118,14 +124,41 @@ pub const WAKE: u64 = 24;
 /// fourth number says, and makes others wait for the other address, up to its upper half. Gives how
 /// many of each, in the same way.
 pub const REQUEUE: u64 = 25;
-/// Thread [CONTROL]. Its wait ends with an error or, if it is not waiting, the next one does.
+/// Thread [CONTROL]. Its wait ends with an error, or the program that it runs with [`ENTER`] stops. If
+/// it is doing neither of them, the next one ends at once.
 pub const INTERRUPT: u64 = 26;
 
+// A program of another system cannot call this kernel. One of ours, its translator, runs it and does
+// what it asks for. They take turns in the same thread.
+
+/// Space [CONTROL], address of a [`Guest`] in [`UPPER_PART`]. This thread goes on with the program in
+/// that space, which sees nothing else, from where the `Guest` says. When the program stops, the
+/// `Guest` has how it is then, and the call gives a [`Reason`].
+///
+/// From then on, what this thread sees below [`UPPER_PART`] is that space, also in its own calls,
+/// and nothing of its own. The registers for floating point, SSE and AVX stay as whoever used
+/// them last left them, so a translator must not use them, or keep them somewhere.
+pub const ENTER: u64 = 27;
+
+/// Space [CONTROL]. Gives another `Space`, which has the same: see [`COPIED`], [`OMITTED`] and
+/// [`ZEROED`]. If somebody changes something at the same time, the new one can have it or not.
+pub const CLONE: u64 = 28;
+
 /// The highest number.
-pub const LAST_CALL: u64 = INTERRUPT;
+pub const LAST_CALL: u64 = CLONE;
 
 /// For [`START_THREAD`]: work that nobody is waiting for.
 pub const BACKGROUND: u64 = 1;
+/// For [`MAP`]: what is written there is only for this space, and from [`CLONE`] on, each copy also
+/// has its own. The memory does not change, so WRITE is not needed for it. While nobody writes in a
+/// page, there is only one of it, and that is when it can still show what others write in the memory.
+///
+/// Without memory for another page, whoever writes there fails.
+pub const COPIED: u64 = 1 << 8;
+/// For [`MAP`]: the copies of the space have nothing there.
+pub const OMITTED: u64 = 2 << 8;
+/// For [`MAP`]: the copies of the space have new memory there, full of zeros.
+pub const ZEROED: u64 = 3 << 8;
 /// For [`CREATE_EVENT`]: it is active until [`CLEAR`], so everybody can see it.
 pub const MANUAL: u64 = 1;
 /// For [`WAKE`]: the first thread that wakes up. It cannot be a handle.
@@ -179,6 +212,61 @@ impl ConditionKind {
     pub const NOT_SAME_2: Self = Self(7);
     pub const NOT_SAME_4: Self = Self(8);
     pub const NOT_SAME_8: Self = Self(9);
+}
+
+/// General registers of a program.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[repr(C)]
+pub struct Registers {
+    pub rax: u64,
+    pub rbx: u64,
+    pub rcx: u64,
+    pub rdx: u64,
+    pub rsi: u64,
+    pub rdi: u64,
+    pub rbp: u64,
+    pub r8: u64,
+    pub r9: u64,
+    pub r10: u64,
+    pub r11: u64,
+    pub r12: u64,
+    pub r13: u64,
+    pub r14: u64,
+    pub r15: u64,
+    pub rip: u64,
+    /// A program only decides on some bits. The rest are ignored.
+    pub rflags: u64,
+    pub rsp: u64,
+}
+
+/// A program that [`ENTER`] runs, while it is stopped.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[repr(C)]
+pub struct Guest {
+    /// After a call, as `SYSCALL` leaves them: it goes on after it.
+    pub registers: Registers,
+    /// Where the segments start. They must be valid addresses.
+    pub fs_base: u64,
+    pub gs_base: u64,
+    /// What the CPU said of the last [`Reason::FAULT`]: its vector, its error code, and the address
+    /// that could not be used, if that was the reason.
+    pub vector: u64,
+    pub error_code: u64,
+    pub fault_address: u64,
+}
+
+/// Why a [`Guest`] has stopped.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(transparent)]
+pub struct Reason(pub u64);
+
+impl Reason {
+    /// It asks for something with `SYSCALL`.
+    pub const CALL: Self = Self(0);
+    /// It made a mistake, or it wants its translator to know something.
+    pub const FAULT: Self = Self(1);
+    /// Somebody used [`INTERRUPT`]. The program had nothing to do with it.
+    pub const INTERRUPT: Self = Self(2);
 }
 
 /// Messages that fit in each direction of a channel.

@@ -13,13 +13,17 @@ use system::messages::{Own, receive_own};
 use system::objects::{close, to_handle};
 use system::{call, exit, log};
 
+mod clones;
 mod failures;
+mod guests;
 mod load;
 mod messages;
 mod objects;
 mod random;
 mod team;
 mod waits;
+
+use objects::code;
 
 #[unsafe(naked)]
 #[unsafe(no_mangle)]
@@ -56,12 +60,15 @@ extern "sysv64" fn start(number: u64, given: u64) -> ! {
         HOARD => objects::hoard(space, detail),
         FULL => objects::fill_the_table(space),
         STORM => random::call_at_once(detail, process, space),
+        REMOVE if detail != 0 => guests::remove_while_in_use(process, space),
         REMOVE => objects::remove_while_in_use(process, space),
         WAITS => waits::use_them(process, space),
         MESSAGES => messages::use_them(process, space),
         LOAD => load::share(detail, process, space),
         LOANS => load::lend(detail, process, space),
         FAILURES => failures::start_them(detail, own),
+        GUESTS => guests::run_them(process, space),
+        CLONES => clones::make_them(process, space),
         WAIT_FOR_EVER if detail == 0 => objects::be_a_child(objects::WAITS_FOR_NOTHING, 0, given),
         WAIT_FOR_EVER => messages::wait_for_answer(to_handle(0)),
         _ => panic!("nobody knows how to do {what}"),
@@ -253,7 +260,7 @@ fn keep_registers(seed: u64) {
         after.flags &= FLAGS;
         let [rax, rcx, rdx, ..] = after.general;
         assert_eq!((rax, rdx), (Error::UNKNOWN_CALL.0, 0));
-        assert!((0x40_0000..0x50_0000).contains(&rcx), "RCX is where the program was");
+        assert!((code()..code() + 0x10_0000).contains(&rcx), "RCX is where the program was");
         after.general[..3].copy_from_slice(&before.general[..3]);
         after.general[10] = before.general[10]; // R11
         check(&before, &after, round);

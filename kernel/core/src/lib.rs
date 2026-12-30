@@ -13,6 +13,7 @@ pub mod font;
 pub mod handles;
 pub mod memory;
 pub mod page_allocator;
+pub mod page_users;
 pub mod protection;
 #[cfg(test)]
 mod random;

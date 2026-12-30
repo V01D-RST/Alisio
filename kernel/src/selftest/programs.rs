@@ -5,6 +5,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::arch::asm;
 use core::hint::black_box;
+use core::ops::Range;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use alisio_abi::boot::{DIRECT_MAP_BASE, KERNEL_BASE, PAGE_SIZE};
@@ -20,7 +21,7 @@ use crate::console::println;
 use crate::memory::{self, ONLY_FOR_KERNEL, PAGES, Room, direct_map};
 use crate::process::Ending;
 use crate::program::{LoadError, Program};
-use crate::space::{self, Memory, Space};
+use crate::space::{self, Memory, Space, WhenCloned};
 use crate::threads::{self, Handle};
 use crate::{cpus, crash, time};
 
@@ -42,6 +43,8 @@ pub fn run(test: &str, file: &'static [u8], others: &'static [u8]) {
         "storm" => storm,
         "waits" => waits,
         "messages" => messages,
+        "guests" => guests,
+        "clones" => clones,
         "load" => load_waits,
         "loans" => |file| expect_success(load(file, LOANS, cpus::working().count() as u64).run()),
         "space" => space_at_once,
@@ -379,7 +382,7 @@ fn memory(file: &'static [u8]) {
     let memory = Arc::new(Memory::new(64 * PAGE_SIZE).unwrap());
     let program = load(file, HELLO, 0);
     let range = ADDRESSES.start..ADDRESSES.start + memory.size();
-    program.space.map(range.clone(), &memory, 0, Rights::READ).unwrap();
+    program.space.map(range.clone(), &memory, 0, Rights::READ, WhenCloned::Shared).unwrap();
     let mut contents = black_box([1u8; 1000]);
     for address in range.step_by(contents.len()).take(262) {
         program.space.read(address, &mut contents).unwrap();
@@ -434,8 +437,9 @@ fn random(file: &'static [u8]) {
 
 /// A thread uses memory that another one is removing, on another CPU.
 fn remove(file: &'static [u8]) {
-    for round in 0..300 {
-        let ending = load(file, REMOVE, 0).run();
+    for round in 0..400 {
+        // Half of them, seen by a translator.
+        let ending = load(file, REMOVE, round % 2).run();
         let Ending::Fault { cause, .. } = &ending else { panic!("round {round}: the program {ending}") };
         let Exception { vector, error_code, fault_address, .. } = *cause;
         assert_eq!(
@@ -455,7 +459,7 @@ fn hoard(file: &'static [u8]) {
     let shared = Arc::new(Memory::new(PAGE_SIZE).expect("there is memory"));
     let share = |space: &Space| {
         let place = HOARDERS..HOARDERS + PAGE_SIZE;
-        space.map(place, &shared, 0, Rights::READ.and(Rights::WRITE)).expect("nothing is there");
+        space.map(place, &shared, 0, WRITABLE, WhenCloned::Shared).expect("nothing is there");
     };
     let window = Space::new().expect("there is memory");
     share(&window);
@@ -552,6 +556,99 @@ fn messages(file: &'static [u8]) {
     println!("self-test: messages left nothing behind");
 }
 
+fn guests(file: &'static [u8]) {
+    without_leaks(3, || expect_success(load(file, GUESTS, 0).run()));
+    println!("self-test: programs of another system left nothing behind");
+}
+
+fn clones(file: &'static [u8]) {
+    without_leaks(5, copies_cost_what_is_written);
+    without_leaks(5, copies_without_memory);
+    println!("self-test: only the pages where somebody writes are copied");
+    without_leaks(1, || expect_success(load(file, CLONES, 0).run()));
+    space::FORGET_LATE.store(true, Ordering::Relaxed);
+    without_leaks(1, || expect_success(load(file, CLONES, 0).run()));
+    println!("self-test: copies left nothing behind");
+}
+
+const WRITABLE: Rights = Rights::READ.and(Rights::WRITE);
+
+/// A space with memory that each of its copies will have for itself.
+fn space_to_copy(addresses: Range<u64>) -> Space {
+    let space = Space::new().unwrap();
+    let memory = Arc::new(Memory::new(addresses.end - addresses.start).unwrap());
+    space.map(addresses, &memory, 0, WRITABLE, WhenCloned::Copied).unwrap();
+    space
+}
+
+fn copies_cost_what_is_written() {
+    const PAGES: u64 = 700; // two tables
+    const WRITTEN: u64 = 100;
+    /// Those of the tables, and those of the lists of pages.
+    const SMALL: Range<u64> = 1..20;
+    let addresses = HOARDERS..HOARDERS + PAGES * PAGE_SIZE;
+    let space = space_to_copy(addresses.clone());
+    let write = |space: &Space, page: u64, value: u8| {
+        space.write(addresses.start + page * PAGE_SIZE + 5, &[value]).unwrap();
+    };
+    let has = |space: &Space, page: u64, value: u8| {
+        let mut found = [0];
+        space.read(addresses.start + page * PAGE_SIZE + 5, &mut found).unwrap();
+        found == [value]
+    };
+    let first = free_pages();
+    (0..PAGES).for_each(|page| write(&space, page, 1));
+    assert_eq!(free_pages(), first, "nobody else has them");
+    let copy = space.copy().unwrap();
+    let cost = first - free_pages();
+    assert!(SMALL.contains(&cost), "a copy costs {cost} pages");
+    assert_eq!([space.check_tables(), copy.check_tables()], [PAGES as usize; 2]);
+
+    (0..WRITTEN).for_each(|page| write(&copy, page, 2));
+    (0..WRITTEN).for_each(|page| write(&copy, page, 3));
+    assert_eq!(first - free_pages(), cost + WRITTEN);
+    // Now only one has each of these, so it does not need another one.
+    (0..WRITTEN).for_each(|page| write(&space, page, 4));
+    assert_eq!(first - free_pages(), cost + WRITTEN);
+    assert_eq!([space.check_tables(), copy.check_tables()], [PAGES as usize; 2]);
+    for page in 0..PAGES {
+        let expected = if page < WRITTEN { [4, 3] } else { [1, 1] };
+        assert!(has(&space, page, expected[0]) && has(&copy, page, expected[1]), "page {page}");
+    }
+    drop(space);
+    let left = free_pages();
+    (0..PAGES).for_each(|page| write(&copy, page, 5));
+    assert_eq!(free_pages(), left, "they are all of the copy");
+    assert_eq!(copy.check_tables(), PAGES as usize);
+}
+
+fn copies_without_memory() {
+    let addresses = HOARDERS..HOARDERS + 2 * PAGE_SIZE;
+    let space = space_to_copy(addresses.clone());
+    let copy = space.copy().unwrap();
+    let mut kept = Vec::new();
+    while let Some(room) = (0..20).rev().find_map(|order| Room::new(1 << order)) {
+        kept.push(room);
+    }
+    assert!(matches!(space.copy(), Err(Error::OUT_OF_MEMORY)));
+    assert_eq!(copy.write(addresses.start, &[1]), Err(Error::OUT_OF_MEMORY));
+    assert_eq!(copy.check_writable(addresses.start, 1), Err(Error::OUT_OF_MEMORY));
+    let mut found = [1];
+    copy.read(addresses.start, &mut found).unwrap();
+    assert_eq!(found, [0]);
+    drop(kept);
+    copy.write(addresses.start, &[1]).unwrap();
+    // It fails in the middle of what others have already seen, and nothing stays.
+    let large = space_to_copy(HOARDERS..HOARDERS + 32 * (2 << 20));
+    let free = free_pages() - ONLY_FOR_KERNEL;
+    // Enough for the list of its pages, but not for the tables.
+    let kept = Room::new(free - 80).unwrap();
+    assert!(matches!(large.copy(), Err(Error::OUT_OF_MEMORY)));
+    drop(kept);
+    large.write(HOARDERS, &[1]).unwrap();
+    large.check_tables();
+}
+
 /// More threads than CPUs wait for each other, in several programs at once.
 fn load_waits(file: &'static [u8]) {
     without_leaks(1, || at_once(file, 1, LOAD));
@@ -569,9 +666,10 @@ fn failures(file: &'static [u8], others: &'static [u8]) {
     println!("self-test: nothing was left of those that failed");
 }
 
-/// Several threads change a space at once. What the CPU would see must be what the kernel
+/// Several threads change and copy a space at once. What the CPU would see must be what the kernel
 /// believes.
 fn space_at_once(_: &'static [u8]) {
+    use WhenCloned::*;
     const PAGES: u64 = 1200; // three tables
     let start = ADDRESSES.start.next_multiple_of(LARGE_PAGE_SIZE) - 100 * PAGE_SIZE;
     let round = || {
@@ -591,12 +689,17 @@ fn space_at_once(_: &'static [u8]) {
                     let offset = below(memory.size() / PAGE_SIZE - size + 1);
                     let first = start + below(PAGES) * PAGE_SIZE;
                     let addresses = first..first + size * PAGE_SIZE;
-                    match below(3) {
-                        0 => space.unmap(addresses).unwrap(),
-                        access => {
-                            let rights = [Rights::READ, Rights::READ.and(Rights::WRITE)][access as usize - 1];
+                    match below(16) {
+                        0..5 => space.unmap(addresses).unwrap(),
+                        // Writing there can copy a page, and maybe nobody else has it.
+                        5..8 => _ = space.write(addresses.start, &[1]),
+                        8 => drop(space.copy().unwrap()),
+                        9 => _ = space.copy().unwrap().check_tables(),
+                        _ => {
+                            let rights = [Rights::READ, WRITABLE][below(2) as usize];
+                            let kind = [Shared, Copied, Copied, Omitted, Zeroed][below(5) as usize];
                             // Often there is something there.
-                            _ = space.map(addresses, memory, offset * PAGE_SIZE, rights);
+                            _ = space.map(addresses, memory, offset * PAGE_SIZE, rights, kind);
                         }
                     }
                 }

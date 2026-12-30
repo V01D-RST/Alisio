@@ -66,20 +66,21 @@ fn doing(what: &'static str) -> impl FnOnce(Status) -> LoadError {
 
 #[unsafe(no_mangle)]
 extern "efiapi" fn efi_main(image: Handle, system_table: *const SystemTable) -> Status {
+    let start = cpu::timestamp();
     // SAFETY: these are the entry point arguments. `load` only returns while boot services
     // are still running, so every use below is within their lifetime.
     let Some(mut firmware) = (unsafe { Firmware::new(image, system_table) }) else {
         return Status::LOAD_ERROR;
     };
     let _ = writeln!(firmware, "Alisio loader {}", env!("CARGO_PKG_VERSION"));
-    let Err(error) = load(firmware);
+    let Err(error) = load(firmware, start);
     let _ = writeln!(firmware, "ALISIO CANNOT START: {error}\nNothing on this computer was changed.");
     firmware.pause(30);
     Status::LOAD_ERROR
 }
 
 /// Only returns on failure, and only before boot services have ended.
-fn load(mut firmware: Firmware) -> Result<Infallible, LoadError> {
+fn load(mut firmware: Firmware, loader_start: u64) -> Result<Infallible, LoadError> {
     // Before anything else takes the memory it is in.
     let crash_log = firmware.usb_drive().and_then(|drive| crash_report::recover(firmware, drive));
     cpu::check().map_err(LoadError::Unsupported)?;
@@ -166,6 +167,7 @@ fn load(mut firmware: Firmware) -> Result<Infallible, LoadError> {
         acpi_root,
         first_program,
         other_programs,
+        loader_start,
         ..BootInfo::EMPTY
     };
     // SAFETY: `info` is our own page, large and aligned enough. The tables map the kernel,
