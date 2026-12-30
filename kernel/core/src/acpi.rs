@@ -56,6 +56,14 @@ pub fn interrupt_controllers<'a>(
     find_table(root, b"APIC", memory).map(InterruptControllers::parse)
 }
 
+/// The signatures of all the intact tables in the list, as [`fixed_description`].
+pub fn signatures<'a>(
+    root: u64,
+    memory: impl Fn(u64, usize) -> Option<&'a [u8]>,
+) -> impl Iterator<Item = &'a [u8; 4]> {
+    all_tables(root, memory).filter_map(|table| table.first_chunk())
+}
+
 impl FixedDescription {
     /// Offsets from table 5.9; flags from table 5.10. Fields that the table is too short
     /// to have read as zero, which always means "not supported".
@@ -88,12 +96,25 @@ fn port_register(table: &[u8], at: usize, bits: u8) -> Option<u16> {
     (structure[..3] == [SYSTEM_IO, bits, 0] && port != 0).then_some(port)
 }
 
-/// Finds a table by its signature, through the extended list, XSDT (5.2.8).
+/// Finds a table by its signature.
 fn find_table<'a>(
     root: u64,
     signature: &[u8; 4],
     memory: impl Fn(u64, usize) -> Option<&'a [u8]>,
 ) -> Option<&'a [u8]> {
+    all_tables(root, memory).find(|table| &table[..4] == signature)
+}
+
+/// The intact tables in the extended list, XSDT (5.2.8). None at all if the list is not intact.
+fn all_tables<'a>(
+    root: u64,
+    memory: impl Fn(u64, usize) -> Option<&'a [u8]>,
+) -> impl Iterator<Item = &'a [u8]> {
+    let entries = table_list(root, &memory).map_or(&[][..], |list| list[HEADER_LEN..].as_chunks().0);
+    entries.iter().filter_map(move |entry| table_at(u64::from_le_bytes(*entry), &memory))
+}
+
+fn table_list<'a>(root: u64, memory: impl Fn(u64, usize) -> Option<&'a [u8]>) -> Option<&'a [u8]> {
     /// Up to the extended checksum (5.2.5.3). Revision 0 has no extended list.
     const ROOT_LEN: usize = 36;
     let pointer = memory(root, ROOT_LEN)?;
@@ -101,11 +122,7 @@ fn find_table<'a>(
         return None;
     }
     let list = Some(pointer).filter(|p| sums_to_zero(p)).and_then(|p| table_at(u64_at(p, 24), &memory))?;
-    if &list[..4] != b"XSDT" {
-        return None;
-    }
-    let addresses = list[HEADER_LEN..].as_chunks().0.iter().map(|entry| u64::from_le_bytes(*entry));
-    addresses.filter_map(|address| table_at(address, &memory)).find(|table| &table[..4] == signature)
+    (&list[..4] == b"XSDT").then_some(list)
 }
 
 /// Length of the header that every table has (5.2.6).
@@ -205,6 +222,17 @@ mod tests {
         assert_eq!(controllers.io_apics().collect::<Vec<_>>(), [0xfec0_0000]);
         ram[OTHER + 50] ^= 1;
         assert!(interrupt_controllers(ROOT as u64, reader(&ram)).is_none());
+    }
+
+    #[test]
+    fn says_which_tables_there_are() {
+        let names = |ram: &[u8]| signatures(ROOT as u64, reader(ram)).copied().collect::<Vec<_>>();
+        let mut ram = computer(|_| ());
+        assert_eq!(names(&ram), [*b"APIC", *b"FACP"]);
+        ram[OTHER + 50] ^= 1; // damaged
+        assert_eq!(names(&ram), [*b"FACP"]);
+        ram[ROOT] ^= 1;
+        assert!(names(&ram).is_empty());
     }
 
     #[test]

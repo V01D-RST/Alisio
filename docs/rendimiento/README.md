@@ -13,7 +13,7 @@ objetivos de [SPEC.md](../SPEC.md) se comprueban solo con las de los portátiles
 
 ```sh
 cargo xtask measure                     # arranca la imagen publicada tres veces en QEMU y guarda la mejor cifra de cada cosa
-cargo xtask measure lenovo foto.txt     # guarda lo que un arranque escribió: las líneas con `measured:` y la primera del kernel
+cargo xtask measure lenovo LOG01.TXT    # guarda las de un portátil, del registro que deja en el USB (docs/pruebas)
 ```
 
 Las dos comparan la fila nueva con la última de la misma CPU. CI hace lo primero en cada pull request y enseña el resultado, pero no lo

@@ -266,6 +266,8 @@ pub enum Display {
 pub enum Drive {
     /// A USB stick, as in the target laptops.
     Usb,
+    /// With room after the image, as any real one.
+    LargerUsb,
     WriteProtectedUsb,
     /// A SATA disk inside the computer.
     Internal,
@@ -308,7 +310,7 @@ pub fn machine(image: &Path, variables: &Path, hardware: &Hardware) -> Result<Co
             image.display()
         ));
     match hardware.drive {
-        Drive::Usb | Drive::WriteProtectedUsb => {
+        Drive::Usb | Drive::LargerUsb | Drive::WriteProtectedUsb => {
             qemu.args(["-device", "qemu-xhci"])
                 .args(["-device", "usb-storage,drive=system,removable=on,bootindex=0"]);
         }

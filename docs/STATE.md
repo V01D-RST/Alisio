@@ -20,7 +20,7 @@ Fase actual: **1, kernel**. La fase 0 está cerrada y fusionada.
 | 14. Canales, esperas y futex | Hecha |
 | 15. Dos procesos que se comunican | Hecha |
 | 16. Pruebas de rendimiento | Hecha |
-| 17. Primera prueba en el Lenovo | Sin empezar, ver [la lista](fase-1-tareas.md) |
+| 17. Primera prueba en el Lenovo | Preparada, falta hacerla: [instrucciones](pruebas/01-lenovo.md) |
 
 ## Funciona
 
@@ -38,6 +38,9 @@ Todo en QEMU y **sin probar en hardware real**.
 - **Informe guardado en el USB:** tras un fallo, el kernel espera 60 segundos y reinicia en caliente. El cargador guarda el
   registro en `\ALISIO\CRASH01.TXT` (hasta 99, sin sobrescribir) y espera una tecla antes de volver a arrancar.
   `crash-delay=` en `CMDLINE.TXT` cambia la espera.
+- **Registro de un arranque correcto:** con `report=always` en `CMDLINE.TXT`, como lleva la imagen publicada, el equipo se reinicia al
+  terminar y el cargador guarda el registro en `\ALISIO\LOG01.TXT`, por el mismo camino que un fallo. Así vuelve el resultado de cada
+  prueba en un portátil. Probado con un USB cuatro veces mayor que la imagen.
 - **Solo se escribe en el USB:** el cargador no puede escribir si el firmware no indica que arrancó desde un USB. En cada
   arranque de prueba se comprueba que el disco queda idéntico byte a byte, salvo por los informes esperados.
 - **Memoria física:** el kernel reparte bloques de 4 KiB a 2 MiB, los vuelve a unir al liberarlos y rechaza liberar algo que
@@ -196,7 +199,7 @@ Todo en QEMU y **sin probar en hardware real**.
 - Las pantallas con un formato de color poco habitual, o a las que el firmware no da acceso directo, no se usan. El cargador
   lo avisa.
 - El modo de escritura rápida en pantalla (*write-combining*) no se nota en QEMU: su efecto solo se verá en los portátiles.
-- La imagen de `cargo xtask image` ya muestra el registro en pantalla, pero la primera prueba en un portátil es la tarea 17.
+- Windows no da letra a la partición del USB, porque es de sistema EFI: las instrucciones de la prueba traen la orden que la muestra.
 - **Informe en el USB:** hay que comprobar en cada portátil que el firmware conserva la RAM al reiniciar. En QEMU tampoco se
   puede comprobar que los datos salen de la caché de la CPU a la RAM antes de reiniciar.
 - Tras un fallo hay que volver a elegir el USB en el menú de arranque si el equipo no lo hace solo. No se puede fijar sin
@@ -210,7 +213,9 @@ Todo en QEMU y **sin probar en hardware real**.
 
 ## Siguiente paso
 
-Tarea 17: primera prueba en el Lenovo, con una versión preliminar. La hace el usuario.
+Tarea 17: publicar la versión preliminar en Releases con su SHA-256, confirmar con el usuario qué USB se borra, y que haga la
+[prueba](pruebas/01-lenovo.md). Con `LOG01.TXT`: guardar las medidas en `rendimiento/`, quitar `sin probar en hardware real` de lo que
+haya funcionado y cerrar la fase 1.
 
 ## Pendiente del usuario
 
@@ -219,7 +224,7 @@ Tarea 17: primera prueba en el Lenovo, con una versión preliminar. La hace el u
   PCID.
 - Ejecutar el [script de inventario](../tools/hwinfo/README.md) en el MSI, cuando pueda. Los del HP y el Lenovo están en
   [`HARDWARE.md`](HARDWARE.md).
-- Antes de probar en el Lenovo: copia de seguridad, y mirar si el cifrado del dispositivo está activo y guardar su clave.
+- La prueba en el Lenovo. La copia de seguridad está hecha y BitLocker, desactivado.
 
 ## Datos del entorno en la nube
 

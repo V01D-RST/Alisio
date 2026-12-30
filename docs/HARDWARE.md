@@ -72,8 +72,8 @@ Qué cambia para el proyecto:
 - El teclado PS/2 y el panel táctil HID por I2C son del mismo tipo que los del HP: deberían servir los mismos drivers.
 - La red por cable es Realtek y la del HP, Intel: hacen falta dos drivers.
 - Tiene dos discos internos, y ninguno se toca hasta la fase 12.
-- **BitLocker, sin aclarar:** Windows responde con un código (0) para el que no se ha encontrado documentación oficial. Hay que
-  mirarlo en Configuración, Privacidad y seguridad, Cifrado del dispositivo, antes de la primera prueba en este equipo.
+- **BitLocker, desactivado** en la unidad `C:`, según `manage-bde -status` del 2026-12-30: 0 % cifrado y sin claves. Ese programa no
+  muestra ninguna unidad en el otro disco.
 
 ## C. MSI Katana 15 B13V
 

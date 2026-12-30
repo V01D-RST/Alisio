@@ -30,7 +30,10 @@ mod time;
 mod view;
 mod waits;
 
+use core::fmt;
+
 use alisio_abi::boot::{BootInfo, DIRECT_MAP_BASE, MemoryRegion, PhysSlice};
+use alisio_abi::crash_log::Reason;
 use alisio_abi::qemu::{EXIT_FAILURE, EXIT_SUCCESS};
 use alisio_arch::{cpu, machine_check, qemu};
 use alisio_kcore::memory::{is_ram, usable_bytes};
@@ -92,18 +95,28 @@ extern "sysv64" fn kernel_main(boot_info: *const BootInfo) -> ! {
         is_ram(regions, address, len as u64)
             .then(|| unsafe { core::slice::from_raw_parts((DIRECT_MAP_BASE + address) as *const u8, len) })
     };
+    let names = fmt::from_fn(|f| {
+        acpi::signatures(info.acpi_root, tables).try_for_each(|name| write!(f, " {}", name.escape_ascii()))
+    });
+    println!("ACPI tables:{names}");
     let computer = acpi::fixed_description(info.acpi_root, tables);
     let acpi_clock = computer.and_then(|c| c.timer).and_then(AcpiClock::new);
     let restart =
         computer.and_then(|c| Some(Restart { reset: c.reset?, clock: acpi_clock?, delay_s: delay }));
+    let can_restart = restart.map(restart::prepare).is_some();
     println!(
         "crash reports: {}",
-        match (restart.map(restart::prepare).is_some(), info.crash_log.len) {
+        match (can_restart, info.crash_log.len) {
             (true, 1..) => "saved on the USB drive",
             (false, 1..) => "only on screen, this computer cannot restart itself",
             _ => "only on screen, there is nowhere to save them",
         }
     );
+    let wants_log = cmdline::value(cmdline, "report") == Some("always");
+    let saves_log = wants_log && can_restart && info.crash_log.len > 0;
+    if wants_log && !saves_log {
+        println!("report=always: the log cannot be saved either");
+    }
     // SAFETY: this only happens once, and `usable_bytes` has checked the map. From here on,
     // the kernel uses free memory only through this allocator.
     unsafe { memory::take_over(info, regions, processor) };
@@ -124,8 +137,15 @@ extern "sysv64" fn kernel_main(boot_info: *const BootInfo) -> ! {
 
     // SAFETY: as above.
     let programs = unsafe { [info.first_program, info.other_programs].map(|file| from_loader::<u8>(file)) };
-    let first =
-        threads::spawn(Importance::Normal, move || first_thread(programs, [info.loader_start, kernel_start]));
+    let times = [info.loader_start, kernel_start];
+    let first = threads::spawn(Importance::Normal, move || {
+        let went_well = first_thread(programs, times);
+        qemu::exit(if went_well { EXIT_SUCCESS } else { EXIT_FAILURE });
+        if saves_log {
+            crash::restart_to_save_log(if went_well { Reason::Requested } else { Reason::Crash });
+        }
+        println!("Hold the power button for 10 seconds to turn the computer off.");
+    });
     first.expect("there must be memory for a thread");
     // SAFETY: this only happens once, everything has started, and the timer is free.
     unsafe { threads::run(startup::place_of(cpus::current())) }
@@ -139,8 +159,8 @@ const COMMIT: &str = match option_env!("ALISIO_COMMIT") {
 };
 
 /// `first` is the file with the first program, and `others` the archive that it gets. The last two
-/// are what the clock said when the loader and the kernel started.
-fn first_thread([first, others]: [&'static [u8]; 2], [loader_start, kernel_start]: [u64; 2]) {
+/// are what the clock said when the loader and the kernel started. Returns whether all went well.
+fn first_thread([first, others]: [&'static [u8]; 2], [loader_start, kernel_start]: [u64; 2]) -> bool {
     #[cfg(feature = "qemu")]
     selftest::run_with_threads(first, others);
 
@@ -156,20 +176,19 @@ fn first_thread([first, others]: [&'static [u8]; 2], [loader_start, kernel_start
         Err(e) => {
             println!("ALISIO CANNOT START: \\ALISIO\\INIT.ELF cannot run: {e}");
             println!("Copy the system to the USB drive again.");
-            return qemu::exit(EXIT_FAILURE);
+            return false;
         }
     };
     println!("init {ending}");
     if !matches!(ending, Ending::Exit(0)) {
         println!("ALISIO CANNOT GO ON without its first program.");
-        return qemu::exit(EXIT_FAILURE);
+        return false;
     }
     let [threads, waits] = [threads::waited(), waits::waited()].map(time::microseconds);
     println!("measured: thread lock {threads} us, wait lock {waits} us");
     // Again: a photo of the screen only has the end.
     println!("{NAME} {VERSION} ({COMMIT}): boot complete, nothing else to do yet");
-    qemu::exit(EXIT_SUCCESS);
-    println!("Hold the power button for 10 seconds to turn the computer off.");
+    true
 }
 
 /// # Safety

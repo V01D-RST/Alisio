@@ -1,11 +1,37 @@
 //! The kernel's log in a piece of RAM that survives a warm restart, so that the loader
-//! can save it after a crash. RAM keeps garbage as happily as text, hence the checksum.
+//! can save it after a crash, or after a start without problems if somebody wants to see its
+//! log. RAM keeps garbage as happily as text, hence the checksum.
 //!
 //! A header and then the text, which wraps around over its oldest part when it is full.
-//! Header, in little-endian 64-bit numbers: [`SEALED`], bytes ever written, checksum.
+//! Header, in little-endian 64-bit numbers: the mark of a [`Reason`], bytes ever written, checksum.
 
 const HEADER: usize = 24;
-const SEALED: u64 = u64::from_le_bytes(*b"ALISIOCR");
+
+/// Why there is a log for the loader.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reason {
+    Crash,
+    /// All went well, and the command line asked for the log.
+    Requested,
+}
+
+impl Reason {
+    /// Tells a log that the kernel has finished from anything else that RAM may hold.
+    const fn mark(self) -> u64 {
+        u64::from_le_bytes(match self {
+            Self::Crash => *b"ALISIOCR",
+            Self::Requested => *b"ALISIOOK",
+        })
+    }
+}
+
+/// A log that the kernel has finished.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Sealed<'a> {
+    pub reason: Reason,
+    /// Oldest part first.
+    pub text: [&'a [u8]; 2],
+}
 
 /// The log while the kernel writes it.
 pub struct CrashLog<'a> {
@@ -31,28 +57,31 @@ impl<'a> CrashLog<'a> {
         }
     }
 
-    /// Marks the log as the report of a crash. Without this the loader ignores it.
-    pub fn seal(self) {
+    /// Marks the log as finished. Without this the loader ignores it.
+    pub fn seal(self, reason: Reason) {
         let (header, text) = self.memory.split_at_mut(HEADER);
         let checksum = checksum(self.written, in_use(text, self.written));
-        for (field, value) in header.as_chunks_mut::<8>().0.iter_mut().zip([SEALED, self.written, checksum]) {
+        for (field, value) in
+            header.as_chunks_mut::<8>().0.iter_mut().zip([reason.mark(), self.written, checksum])
+        {
             *field = value.to_le_bytes();
         }
     }
 }
 
-/// The text of a sealed log, oldest part first.
-pub fn sealed(memory: &[u8]) -> Option<[&[u8]; 2]> {
+/// The log in `memory`, if the kernel finished it and it is intact.
+pub fn sealed(memory: &[u8]) -> Option<Sealed<'_>> {
     let (header, text) = memory.split_at_checked(HEADER)?;
     let field = |i: usize| u64::from_le_bytes(header[i * 8..][..8].try_into().expect("8 bytes"));
-    let (mark, written) = (field(0), field(1));
+    let reason = [Reason::Crash, Reason::Requested].into_iter().find(|r| r.mark() == field(0))?;
+    let written = field(1);
     let used = in_use(text, written);
-    if text.is_empty() || mark != SEALED || field(2) != checksum(written, used) {
+    if text.is_empty() || field(2) != checksum(written, used) {
         return None;
     }
     // Until the text wraps around, its oldest part is at the start.
     let oldest = if written > text.len() as u64 { (written % text.len() as u64) as usize } else { 0 };
-    Some([&used[oldest..], &used[..oldest]])
+    Some(Sealed { reason, text: [&used[oldest..], &used[..oldest]] })
 }
 
 /// Forgets a log, so that it is not reported twice.
@@ -79,13 +108,13 @@ mod tests {
     use std::vec::Vec;
 
     fn read(memory: &[u8]) -> Option<Vec<u8>> {
-        sealed(memory).map(|parts| parts.concat())
+        sealed(memory).map(|log| log.text.concat())
     }
 
     fn write(memory: &mut [u8], texts: &[&[u8]]) {
         let mut log = CrashLog::new(memory).unwrap();
         texts.iter().for_each(|t| log.append(t));
-        log.seal();
+        log.seal(Reason::Crash);
     }
 
     #[test]
@@ -97,6 +126,17 @@ mod tests {
         assert_eq!(read(&memory).unwrap(), b"exactly 16 bytes");
         write(&mut memory, &[]);
         assert_eq!(read(&memory).unwrap(), b"");
+    }
+
+    #[test]
+    fn a_log_says_why_it_was_left() {
+        for reason in [Reason::Crash, Reason::Requested] {
+            let mut memory = [0; HEADER + 16];
+            let mut log = CrashLog::new(&mut memory).unwrap();
+            log.append(b"text");
+            log.seal(reason);
+            assert_eq!(sealed(&memory), Some(Sealed { reason, text: [b"text", b""] }));
+        }
     }
 
     #[test]

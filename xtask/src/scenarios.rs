@@ -141,6 +141,16 @@ const SAVED_REPORT: &[&str] = &[
     "r15 ", // the end of the report
 ];
 
+/// What comes back from a test on a laptop.
+const SAVED_LOG: &[&str] = &[
+    "Alisio kernel",
+    "MiB usable",
+    "init: a new one says that 5 and 6 are 11",
+    "measured: full switch ",
+    "measured: thread lock ",
+    "boot complete",
+];
+
 const WAITS_DONE: &[&str] = &[
     "probe: self-test: whoever waits is told, and nobody else",
     "self-test: waiting left nothing behind",
@@ -259,6 +269,54 @@ const SCENARIOS: &[Scenario] = &[
             "The computer restarts in 1 s",
         ],
         new_files: &[("/ALISIO/CRASH01.TXT", SAVED_REPORT), ("/ALISIO/CRASH02.TXT", SAVED_REPORT)],
+        ..BOOT
+    },
+    Scenario {
+        name: "the log of a start without problems is saved too, if asked for",
+        cmdline: "report=always crash-delay=1",
+        kernel: Kernel::Release,
+        restarts: true,
+        end: End::TextSeen,
+        output: &[
+            "log is in \\ALISIO\\LOG02.TXT",
+            "log is in \\ALISIO\\LOG01.TXT",
+            "boot complete",
+            "The computer restarts in 1 s",
+        ],
+        new_files: &[("/ALISIO/LOG01.TXT", SAVED_LOG), ("/ALISIO/LOG02.TXT", SAVED_LOG)],
+        ..BOOT
+    },
+    // As similar to the first test on a laptop as it gets here.
+    Scenario {
+        name: "what the laptops get works on a USB drive that is larger",
+        cmdline: "report=always crash-delay=1",
+        kernel: Kernel::Release,
+        cpus: "8,cores=4,threads=2",
+        memory_mib: 24 * 1024,
+        display: Display::FullHd,
+        drive: Drive::LargerUsb,
+        restarts: true,
+        end: End::TextSeen,
+        output: &["log is in \\ALISIO\\LOG01.TXT", "screen: 1920x1080", "ACPI tables: FACP", "8 working"],
+        new_files: &[("/ALISIO/LOG01.TXT", SAVED_LOG)],
+        ..BOOT
+    },
+    Scenario {
+        name: "the log is saved, if asked for, when the first program cannot run",
+        cmdline: "report=always crash-delay=1",
+        program: FirstProgram::Truncated,
+        kernel: Kernel::Release,
+        restarts: true,
+        end: End::TextSeen,
+        output: &["report is in \\ALISIO\\CRASH01.TXT", "ALISIO CANNOT START"],
+        new_files: &[("/ALISIO/CRASH01.TXT", &["Alisio kernel", "INIT.ELF cannot run"])],
+        ..BOOT
+    },
+    Scenario {
+        name: "asking for the log changes nothing where it cannot be saved",
+        cmdline: "report=always crash-delay=1",
+        drive: Drive::Internal,
+        output: &["crash reports: only on screen", "the log cannot be saved", "boot complete"],
         ..BOOT
     },
     Scenario {
@@ -1038,6 +1096,10 @@ fn run(scenario: &Scenario, artifacts: &Artifacts, release: &Artifacts) -> Resul
         Others::Missing => None,
     };
     write_image(&disk, &artifacts.loader, kernel, [program, others], scenario.cmdline)?;
+    if scenario.drive == Drive::LargerUsb {
+        // As after copying the image to a real one, which keeps what it had behind.
+        image::enlarge(&disk)?;
+    }
     let before = std::fs::read(&disk).map_err(|e| e.to_string())?;
     // The worst temptation: an internal disk that looks just like the USB drive.
     let decoy = scenario.restarts.then(|| dir.join(format!("{id}.decoy.img")));
@@ -1179,7 +1241,10 @@ pub fn run_interactive(cmdline: &str) -> Result<(), String> {
     if end == End::Success { Ok(()) } else { Err("the kernel did not report success".into()) }
 }
 
-/// Image without test code. Not yet meant for the laptops: see docs/STATE.md.
+/// The command line of what is published: each test on a laptop has to give its log back.
+const PUBLISHED_CMDLINE: &str = "report=always";
+
+/// Image for the laptops, without test code: see docs/pruebas.
 pub fn write_release_image() -> Result<(), String> {
     println!("{}", release_image("alisio.img")?.display());
     Ok(())
@@ -1190,7 +1255,7 @@ fn release_image(name: &str) -> Result<PathBuf, String> {
     check_no_test_code(&artifacts)?;
     let disk = build::output_dir()?.join(name);
     let programs = [Some(&artifacts.init[..]), Some(&artifacts.others())];
-    write_image(&disk, &artifacts.loader, Some(&artifacts.kernel), programs, "")?;
+    write_image(&disk, &artifacts.loader, Some(&artifacts.kernel), programs, PUBLISHED_CMDLINE)?;
     Ok(disk)
 }
 

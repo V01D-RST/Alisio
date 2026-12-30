@@ -1,0 +1,66 @@
+# Follows on Windows the instructions to get a log back from the USB drive, on a virtual disk with
+# the same partition. Windows minutes cost double, so only when something about it changes.
+name: USB drive on Windows
+
+on:
+  pull_request:
+    paths:
+      - docs/pruebas/*.md
+      - xtask/src/image.rs
+      - xtask/examples/usb_image.rs
+      - .gitattributes
+      - .github/workflows/usb-windows.yml
+
+permissions:
+  contents: read
+
+jobs:
+  windows-powershell:
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - name: Write the image on a virtual disk
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $disk = "$env:RUNNER_TEMP\usb.vhd"
+          "create vdisk file=`"$disk`" maximum=256 type=fixed", 'attach vdisk' | Set-Content "$env:RUNNER_TEMP\new.txt"
+          diskpart /s "$env:RUNNER_TEMP\new.txt"
+          if ($LASTEXITCODE) { throw 'no virtual disk' }
+          $number = (Get-DiskImage $disk).Number
+          # The only disk that this may write to.
+          if ((Get-Disk $number).BusType -ne 'File Backed Virtual') { throw "disk $number is not the virtual one" }
+          "the virtual disk is number $number"
+          cargo run --quiet --package xtask --example usb_image -- "$env:RUNNER_TEMP\usb.img" "\\.\PhysicalDrive$number"
+          if ($LASTEXITCODE) { throw 'the image could not be written' }
+          # Like unplugging the drive and plugging it in again.
+          "select vdisk file=`"$disk`"", 'detach vdisk', 'attach vdisk' | Set-Content "$env:RUNNER_TEMP\again.txt"
+          diskpart /s "$env:RUNNER_TEMP\again.txt"
+          if ($LASTEXITCODE) { throw 'the virtual disk did not come back' }
+          Start-Sleep 5
+          Get-Disk | Format-Table Number, FriendlyName, BusType, PartitionStyle, IsOffline, IsReadOnly
+          Get-Partition | Format-Table DiskNumber, PartitionNumber, DriveLetter, Type, Guid, Size
+      - name: Follow the instructions
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $text = [IO.File]::ReadAllText("$PWD\docs\pruebas\01-lenovo.md")
+          $commands = [regex]::Matches($text, '(?s)```powershell\r?\n(.*?)```') | ForEach-Object { $_.Groups[1].Value }
+          $copy = @($commands | Where-Object { $_ -match 'Copy-Item' })
+          if ($copy.Count -ne 1) { throw "expected one block that copies the log, found $($copy.Count)" }
+          $copy[0]
+          $before = Get-Partition | Where-Object DriveLetter | ForEach-Object { "$($_.DriveLetter) $($_.Guid)" }
+          Invoke-Expression $copy[0]
+          $desktop = [Environment]::GetFolderPath('Desktop')
+          $found = @(Get-ChildItem $desktop -Filter *.TXT | Where-Object Name -match '^(LOG|CRASH|CMDLINE)')
+          $found | Format-Table Name, Length
+          if ("$($found.Name)" -ne 'LOG01.TXT') { throw 'expected only the log' }
+          if ((Get-Content $found.FullName) -ne 'boot complete') { throw 'the log is not the same' }
+          # Nothing else got or lost its letter.
+          $after = Get-Partition | Where-Object DriveLetter | ForEach-Object { "$($_.DriveLetter) $($_.Guid)" }
+          $new = @(Compare-Object @($before) @($after) | ForEach-Object InputObject)
+          "new letters: $new"
+          if ($new.Count -ne 1 -or $new[0] -notmatch 'a1151001-0001-4000-8041-4c4953494f00') { throw 'letters changed' }

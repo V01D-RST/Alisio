@@ -4,7 +4,7 @@
 use core::fmt::{self, Write};
 
 use alisio_abi::boot::{DIRECT_MAP_BASE, FRAMEBUFFER_BASE, Framebuffer, PhysSlice};
-use alisio_abi::crash_log::CrashLog;
+use alisio_abi::crash_log::{CrashLog, Reason};
 use alisio_arch::cpu;
 use alisio_arch::port::CpuPorts;
 use alisio_arch::serial::{COM1, Uart};
@@ -43,10 +43,10 @@ pub unsafe fn save_log_in(memory: PhysSlice) {
     }
 }
 
-/// Closes the copy of the log, as the report of a crash. Returns whether there was one.
-pub fn seal_log() -> bool {
+/// Closes the copy of the log, for the loader to save it. Returns whether there was one.
+pub fn seal_log(reason: Reason) -> bool {
     let Some(log) = CONSOLE.lock().saved_log.take() else { return false };
-    log.seal();
+    log.seal(reason);
     cpu::write_back_caches();
     true
 }
@@ -65,11 +65,11 @@ pub unsafe fn attach_screen(framebuffer: Framebuffer) {
     }
 }
 
-/// Makes what follows stand out, and possible even if the log was being written.
+/// Makes the last messages possible even if the log was being written, in the style that they need.
 ///
 /// # Safety
 /// What was running, on any CPU, must never continue.
-pub unsafe fn begin_report() {
+pub unsafe fn begin_report(style: Style) {
     // SAFETY: promised by the caller. A half-finished write leaves, at worst, a wrong
     // character on screen: indices are checked on every use.
     // `CrashLog` only counts what is completely written.
@@ -77,7 +77,7 @@ pub unsafe fn begin_report() {
         println!(); // after a message that was cut
     }
     if let Some(screen) = &mut CONSOLE.lock().screen {
-        screen.set_style(Style::Alert);
+        screen.set_style(style);
     }
 }
 

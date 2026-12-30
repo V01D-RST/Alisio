@@ -42,6 +42,16 @@ pub fn write(path: &Path, files: &[(&str, &[u8])]) -> Result<(), String> {
     store().map_err(|e| format!("{}: {e}", path.display()))
 }
 
+/// Makes `disk` four times larger, with something that is not zero in the new part.
+pub fn enlarge(disk: &Path) -> Result<(), String> {
+    let store = || -> std::io::Result<()> {
+        let mut file = std::fs::OpenOptions::new().append(true).open(disk)?;
+        let old_data = vec![0x5a; IMAGE_SIZE as usize];
+        (0..3).try_for_each(|_| file.write_all(&old_data))
+    };
+    store().map_err(|e| format!("{}: {e}", disk.display()))
+}
+
 /// Checks what a machine did to a disk that held `before`: `added` lists the files that must
 /// have appeared, with texts they must contain. Anything else must be as it was.
 pub fn check_changes(disk: &Path, before: &[u8], added: &[(&str, &[&str])]) -> Result<(), String> {
