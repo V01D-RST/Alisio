@@ -54,7 +54,9 @@ impl<T> Lock<T> {
             let turn = self.turn.load(Ordering::Relaxed);
             let start = cpu::timestamp();
             while is_held(turn) && self.turn.load(Ordering::Relaxed) == turn {
-                assert!(cpu::timestamp() - start < TOO_LONG, "a lock has been busy for too long");
+                // This may have changed to a CPU with a clock that is a little behind.
+                let waited = cpu::timestamp().saturating_sub(start);
+                assert!(waited < TOO_LONG, "a lock has been busy for too long");
                 spin_loop();
             }
         }
@@ -68,7 +70,7 @@ impl<T> Lock<T> {
         }
         let start = cpu::timestamp();
         let guard = self.lock();
-        waited.fetch_add(cpu::timestamp() - start, Ordering::Relaxed);
+        waited.fetch_add(cpu::timestamp().saturating_sub(start), Ordering::Relaxed);
         guard
     }
 
