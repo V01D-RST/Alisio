@@ -53,7 +53,7 @@ El prototipo expresa sin rodeos las dos primitivas que faltaban por probar.
 
 | Qué | Cuándo |
 |---|---|
-| Decir al traductor que falta memoria para copiar una página. Hoy lo ve como un fallo de escritura normal | Con `Group`, fase 2 |
+| Decir al traductor que falta memoria para copiar una página | Hecho: [0012](0012-grupos.md) |
 | Copiar en el momento lo que use un dispositivo | Con los primeros drivers, fase 2 |
 | Devolver la memoria al quitar solo una parte de una zona | Fase 2 |
 | Cambiar el tipo o los permisos de una zona que ya existe (`madvise`, `mprotect`) | Fase 7a |

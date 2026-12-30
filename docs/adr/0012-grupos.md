@@ -14,6 +14,8 @@ seguían vivos al terminar él. Y dos canales metidos cada uno en un mensaje del
 - **Cierre:** termina todos sus procesos y los de sus grupos, y ya no puede empezar nada dentro. Ocurre con `KILL` o **al cerrarse su último
   identificador**: quien arranca programas en un grupo no puede dejarlos olvidados, tampoco si falla.
 - Se puede esperar a que esté cerrado y vacío, y preguntar cuánto gasta y cuál es su límite.
+- `init` arranca cada programa en un grupo propio, con sus límites. Los programas que arranquen otros harán lo mismo: lo hace la
+  biblioteca (`user/src/programs.rs`).
 
 ## Cómo se cuenta la memoria
 
@@ -45,6 +47,8 @@ cada CPU**, tenga los que tenga. Con menos hilos que CPU nada cambia: el reparto
   dos, y entre los del mismo grupo, según lo suyo.
 - Crear hilos sin parar no sirve de nada: los nuevos heredan lo que ya ha gastado su grupo.
 - Los trabajos en segundo plano de un grupo se cuentan aparte, para que no frenen a los normales.
+- Los hilos que esperan se guardan en montículos cuyos enlaces están en los propios hilos. Con miles de hilos, cada cambio sigue siendo
+  corto y no necesita memoria.
 
 | Descartado | Por qué |
 |---|---|
@@ -54,13 +58,36 @@ cada CPU**, tenga los que tenga. Con menos hilos que CPU nada cambia: el reparto
 ## Canales dentro de canales
 
 Un mensaje no se puede enviar si con él un canal quedaría esperando dentro de sí mismo, directamente o a través de otros: nadie podría
-recibirlo jamás. Se comprueba solo cuando el mensaje lleva canales. Se descartó buscar esos ciclos al cerrar: habría que parar a todos los que
-envían, y la memoria tardaría en volver.
+recibirlo jamás. Se comprueba solo cuando el mensaje lleva canales, y esos envíos van de uno en uno. También se rechaza si habría que mirar más
+de 1024 mensajes y canales metidos unos en otros: ningún programa normal se acerca. Se descartó buscar esos ciclos al cerrar: habría que
+parar a todos los que envían, y la memoria tardaría en volver.
 
 ## Lo que se queda el kernel
 
-Para reutilizarlo y sin pasar nunca de lo que hubo en el peor momento: hasta 32 pilas libres, y unos 400 bytes por cada hilo que haya existido a la
-vez. No se cuenta a ningún grupo.
+Para reutilizarlo y sin pasar nunca de lo que hubo en el peor momento: hasta 48 pilas libres, que se devuelven de 16 en 16, y unos 400 bytes por
+cada hilo que haya existido a la vez. Mientras alguien espera a que cambie una palabra de la memoria, unos 48 bytes por palabra. Nada de esto se
+cuenta a ningún grupo.
+
+## Resultado
+
+En QEMU, con 4 CPU:
+
+| Un grupo que… | Los demás |
+|---|---|
+| pide sin parar memoria, objetos, hilos, procesos, mensajes o tablas de páginas | Siguen creando programas, memoria y canales. Al cerrar el grupo vuelve todo |
+| tiene 2000 hilos que no descansan | Un hilo solo de otro grupo recibe entre el 17 y el 29 % de lo que reciben los 2000 juntos. Lo justo es un 25 %. Sin repartir por grupos, con 100 hilos ya era menos del 1 % |
+
+**Coste.** Millones de cambios de hilo por segundo entre todas las CPU, con dos hilos en cada una que se turnan. Solo la lógica, en 4 CPU de
+verdad del entorno de desarrollo. Mediana de tres medidas:
+
+| CPU a la vez | Antes | Sin grupos | Con un grupo por pareja |
+|---:|---:|---:|---:|
+| 1 | 5,8 | 5,9 | 5,1 |
+| 2 | 9,8 | 11,5 | 10,3 |
+| 4 | 13,4 | 21,0 | 19,4 |
+
+La primera versión era entre un 15 y un 45 % más lenta que la de antes. Contando instrucciones aparecieron dos búsquedas que el compilador resolvía mal, una
+de ellas anterior a los grupos. Sin probar en hardware real.
 
 ## Qué nos haría cambiar de idea
 

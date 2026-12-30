@@ -93,13 +93,18 @@ En el HP y el MSI no se ha probado nada.
 - **Programas:** el kernel ejecuta el primero, `\ALISIO\INIT.ELF`. Los demás los arranca un programa con llamadas, desde
   `\ALISIO\PROGRAMS.BIN`, que trae el cargador. Cada uno tiene su memoria y uno o varios hilos, que pueden cambiar de CPU. Sus registros, también los SSE y AVX, se conservan. Probado con 12 programas a la vez en 4 CPU, y sin memoria
   suficiente para otro.
+- **Grupos:** cada programa que arranca `init` está en un grupo, con un límite de memoria y de hilos, y todo lo del grupo se cierra junto
+  ([decisión 0012](adr/0012-grupos.md)). Se cuenta también lo que el kernel usa por cada programa. Probado con programas que piden
+  sin parar memoria, objetos, hilos, procesos y mensajes: los demás siguen, y al cerrar el grupo vuelve todo.
+- **Reparto de CPU por grupo:** tener más hilos no da más CPU cuando otros la quieren. Con 2000 hilos en un grupo, un hilo de otro recibe lo
+  que le toca.
 - **Un programa falla y los demás siguen:** en cada arranque, `init` pone en marcha otro programa, le pregunta y recibe la respuesta.
   Después le pide que falle: `init` recibe un error en vez de esperar para siempre, sabe por qué terminó y pone uno nuevo en su
   lugar. Probado también con cientos de programas que fallan de 13 formas mientras cuatro hilos les preguntan: cada pregunta acaba
   con su respuesta o con un error, y toda la memoria vuelve.
-- **Llamadas al sistema:** con `SYSCALL`, como dice la decisión 0007. Hay 28. Un número desconocido, una dirección que no es del
+- **Llamadas al sistema:** con `SYSCALL`, como dice la decisión 0007. Hay 31. Un número desconocido, una dirección que no es del
   programa o un argumento erróneo devuelven un error.
-- **Objetos con permisos:** proceso, hilo, memoria, espacio de memoria, evento, canal y respuesta. Un programa solo puede usar los
+- **Objetos con permisos:** proceso, hilo, memoria, espacio de memoria, evento, canal, respuesta y grupo. Un programa solo puede usar los
   que le han dado, y cada identificador dice para qué. Los permisos se quitan, nunca se añaden. Usar uno ajeno, cerrado, sin permiso o de otro tipo da el
   error que toca, también con decenas de miles de llamadas al azar que la prueba compara con lo que debería pasar.
 - **Memoria compartida:** varios programas pueden ver la misma, cada uno con sus permisos. Nunca hay memoria en la que se pueda
@@ -174,25 +179,23 @@ En el HP y el MSI no se ha probado nada.
 - Los archivos del USB no llevan suma de comprobación: uno cortado se detecta, pero un byte cambiado, no siempre.
 - **Objetos:**
   - La memoria se reserva entera al crearla, no al usarla, y cada objeto tiene como mucho 1 GiB.
-  - Un programa puede dejar sin memoria a los demás, y los hijos siguen vivos si su padre termina. Los límites y el cierre en
-    grupo llegan con `Group`, en la fase 2.
+  - Un grupo que llega a su límite de memoria se entera al fallar una llamada, sin aviso previo. Un programa que escribe en una página
+    copiada sin memoria para ella termina; un traductor recibe un aviso.
   - Un hilo que solo calcula tarda hasta 3 ms en enterarse de que su programa ha terminado, o de que alguien lo interrumpe.
   - Quitar solo una parte de una zona de memoria no libera sus páginas hasta que se quita el resto.
 - **Prototipos de la tarea 16:** la [decisión 0008](adr/0008-modo-restringido-y-copia.md) dice qué les falta y cuándo se hará. Lo
-  principal: si falta memoria para copiar una página, el programa ve un fallo de escritura normal, y un traductor no debe tener datos que su
-  programa no pueda saber, porque la CPU podría filtrarlos (Spectre).
+  principal: un traductor no debe tener datos que su programa no pueda saber, porque la CPU podría filtrarlos (Spectre).
   - Las tablas de páginas de un espacio no se liberan hasta que se libera el espacio.
 - **Esperas y mensajes:**
   - En el Lenovo, con las 16 CPU cambiando de hilo a la vez, cada cambio tardaba 22 veces más ([medidas](rendimiento/README.md)). Los
     candados de las esperas y de los hilos ya están repartidos ([0009](adr/0009-candados-de-las-esperas.md) y
     [0010](adr/0010-cola-por-cpu.md)), **sin probar en hardware real**: la cifra saldrá en la segunda prueba.
   - Despertar a miles de hilos a la vez se hace con las interrupciones cortadas.
-  - Dos canales metidos cada uno en un mensaje del otro no se liberan nunca, ni al terminar el programa. Se resolverá con `Group`.
+  - Un mensaje con canales se rechaza si alguno quedaría dentro de sí mismo, o si habría que mirar más de 1024 mensajes y canales para saberlo.
   - Mientras nadie recibe un mensaje, no se sabe quién hará el trabajo, así que quien pregunta aún no presta su importancia.
   - Un programa sin sitio en su tabla para los objetos de una respuesta los pierde: su pregunta acaba con el error de falta de
     memoria.
   - Leer la hora es una llamada (`TIME`). Se leerá sin llamar cuando el kernel comparta el reloj con los programas.
-  - No hay límite de hilos por programa hasta que exista `Group`.
 - El kernel necesita `XSAVE` y `FSGSBASE` para ejecutar programas. Los tres portátiles los tienen; sin ellos, se detiene y lo
   explica.
 - Los datos de CPU de las pruebas salen del inventario del HP, de las tablas de Intel y de registros públicos de equipos
@@ -201,7 +204,7 @@ En el HP y el MSI no se ha probado nada.
 - **Planificador:** usa como mucho 64 CPU, y avisa si hay más. Todavía no usa Intel Thread Director, que QEMU no imita. Una CPU
   ocupada recibe una interrupción cada 3 ms aunque nadie más la quiera. La espera es con `hlt`; los estados que más batería
   ahorran llegarán con la gestión de energía.
-- Las pilas de los hilos, de 32 KiB, se reutilizan, pero no se devuelven a la memoria libre.
+- El kernel guarda hasta 48 pilas de hilos que han terminado, de 32 KiB, para los siguientes. Las demás vuelven a la memoria libre.
 - Los hilos del kernel no pueden usar registros SSE ni AVX: son de los programas.
 - Corregir el reloj de un núcleo solo se puede probar en GitHub Actions. Que a un núcleo le falte una función que otro tiene
   no se puede probar en QEMU, donde todos son iguales.
@@ -232,9 +235,10 @@ En el HP y el MSI no se ha probado nada.
 
 ## Siguiente paso
 
-La tercera de las [tareas de la fase 2](fase-2-tareas.md), [#41](https://github.com/V01D-RST/Alisio/issues/41): grupos, con límites y
-cierre de varios programas juntos. Las dos primeras, [#37](https://github.com/V01D-RST/Alisio/issues/37) y
-[#38](https://github.com/V01D-RST/Alisio/issues/38), están hechas a falta de lo que diga el Lenovo en la prueba 2.
+La cuarta de las [tareas de la fase 2](fase-2-tareas.md), [#42](https://github.com/V01D-RST/Alisio/issues/42): el documento con el diseño de
+servicios, drivers y archivos, que **necesita la aprobación del usuario** antes de programar. Las tres primeras,
+[#37](https://github.com/V01D-RST/Alisio/issues/37), [#38](https://github.com/V01D-RST/Alisio/issues/38) y
+[#41](https://github.com/V01D-RST/Alisio/issues/41), están hechas a falta de lo que diga el Lenovo en la prueba 2.
 
 Las siguientes versiones las publica el usuario con un [flujo de GitHub Actions](pruebas/README.md). Su último paso, crear la versión,
 está sin probar hasta que lo lance por primera vez.
