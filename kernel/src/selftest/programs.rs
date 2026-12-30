@@ -565,7 +565,9 @@ fn clones(file: &'static [u8]) {
     without_leaks(5, copies_cost_what_is_written);
     without_leaks(5, copies_without_memory);
     println!("self-test: only the pages where somebody writes are copied");
-    without_leaks(3, || expect_success(load(file, CLONES, 0).run()));
+    without_leaks(1, || expect_success(load(file, CLONES, 0).run()));
+    space::FORGET_LATE.store(true, Ordering::Relaxed);
+    without_leaks(1, || expect_success(load(file, CLONES, 0).run()));
     println!("self-test: copies left nothing behind");
 }
 

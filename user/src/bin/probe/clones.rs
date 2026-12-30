@@ -1,7 +1,7 @@
 //! Copies of a space: what each one sees of the others.
 
 use core::hint::spin_loop;
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use alisio_abi::program::*;
 use system::messages::{create_channel, receive, send};
@@ -15,20 +15,27 @@ use crate::objects::{PAGE, RW};
 use crate::team::{MS, sleep, soon};
 
 /// Things of three pages each, in different page tables. All the memory starts with the number of
-/// each page, from 1.
+/// each page, from 1, at the beginning and at the end of it.
 const SHARED: u64 = 0x1000_0000;
 const PRIVATE: u64 = 0x1040_0000 - PAGE;
 const ABSENT: u64 = 0x1080_0000;
 const EMPTY: u64 = 0x10c0_0000;
 const CONSTANT: u64 = 0x1100_0000;
+/// Only the last page of the shared memory.
+const TAIL: u64 = 0x1140_0000;
 const SIZE: u64 = 3 * PAGE;
+/// The last word of a page.
+const LAST: u64 = PAGE - 8;
 
 pub fn make_them(process: Handle, own_space: Handle) {
     let data = create_memory(PAGE).expect("there is memory");
     let space = create_program(own_space, data);
     let memory = create_memory(SIZE).expect("there is memory");
     map(own_space, WINDOW, memory, 0, SIZE, RW).expect("nothing uses these addresses");
-    (0..3).for_each(|page| write(WINDOW + page * PAGE, page + 1));
+    for page in 0..3 {
+        write(WINDOW + page * PAGE, page + 1);
+        write(WINDOW + page * PAGE + LAST, page + 1);
+    }
     check_mistakes(space, memory);
 
     let private = copy(memory, Rights::READ).expect("it has it");
@@ -37,6 +44,7 @@ pub fn make_them(process: Handle, own_space: Handle) {
     map_as(OMITTED, space, ABSENT, memory, 0, SIZE, RW).expect("nothing uses these addresses");
     map_as(ZEROED, space, EMPTY, memory, 0, SIZE, RW).expect("nothing uses these addresses");
     map_as(COPIED, space, CONSTANT, private, PAGE, PAGE, Rights::READ).expect("nothing uses it");
+    map(space, TAIL, memory, 2 * PAGE, PAGE, RW).expect("nothing uses these addresses");
     close(private).expect("it is open");
 
     let mut first = Machine::new(space);
@@ -46,6 +54,7 @@ pub fn make_them(process: Handle, own_space: Handle) {
     let mut team = Team::new(process, own_space, 8);
     words(&mut team, &mut first);
     copies_while_it_runs(&mut team, &mut first);
+    threads_without_calls(&mut team, &first);
     log!("self-test: each copy only had what it should");
 }
 
@@ -79,11 +88,12 @@ fn each_kind(first: &mut Machine) {
         assert_eq!(second.fail_to_load(ABSENT + place), (PAGE_FAULT, 4, ABSENT + place));
         assert_eq!(second.load(EMPTY + place), 0);
     }
+    assert_eq!(second.load(TAIL), 3);
     // One writes, then the other, and in the last page, nobody.
     second.store(SHARED, 10);
     assert_eq!([first.load(SHARED), read(WINDOW)], [10, 10]);
     second.store(PRIVATE, 20);
-    assert_eq!([second.load(PRIVATE), read(PRIVATE)], [20, 20]);
+    assert_eq!([second.load(PRIVATE), read(PRIVATE), read(PRIVATE + LAST)], [20, 20, 1]);
     // Nobody had written there: it still was the same memory.
     assert_eq!(first.load(PRIVATE), 10);
     first.store(PRIVATE + PAGE, 30);
@@ -294,4 +304,95 @@ fn copies_while_it_runs(team: &mut Team, first: &mut Machine) {
     assert_eq!(read_all(first, 32), after(marks, 1));
     let (last, _) = previous.expect("there were some");
     close(last.space).expect("it is open");
+}
+
+/// The kernel cannot count on threads that call it, or on the pages that a CPU remembers going away by
+/// themselves. Two threads count in the same pages, another one looks, and this one makes copies.
+fn threads_without_calls(team: &mut Team, first: &Machine) {
+    const PLACE: u64 = 0x1180_0000;
+    const PAGES: usize = 16;
+    const COPIES: u32 = 60;
+    /// No counter gets there.
+    const OTHER: u32 = 1 << 31;
+    /// How far each counter is, for sure. This is not in the copies.
+    static PROGRESS: [[AtomicU32; PAGES]; 2] = [const { [const { AtomicU32::new(0) }; PAGES] }; 2];
+    static IS_OVER: AtomicBool = AtomicBool::new(false);
+    /// Whether the second one goes on.
+    static ARE_BOTH: AtomicBool = AtomicBool::new(true);
+
+    fn counter(number: usize, page: usize) -> &'static AtomicU32 {
+        word_at(PLACE + page as u64 * PAGE + 8 * number as u64)
+    }
+    fn look_at(own: &Own) -> (Machine, usize) {
+        let mut machine = Machine::new(Handle((own.number >> 8) as u32));
+        machine.load(DATA);
+        (machine, (own.number & 0xff) as usize)
+    }
+    fn count(own: Own) {
+        let (mut machine, number) = look_at(&own);
+        for round in 0.. {
+            for (page, progress) in PROGRESS[number].iter().enumerate() {
+                let before = counter(number, page).fetch_add(1, Ordering::AcqRel);
+                assert_eq!(before, round, "something was lost in page {page}");
+                progress.store(round + 1, Ordering::Release);
+            }
+            if IS_OVER.load(Ordering::Relaxed) {
+                return;
+            }
+            if number == 1 {
+                // The CPU forgets the pages. The other one does not.
+                machine.load(DATA);
+                while !ARE_BOTH.load(Ordering::Relaxed) && !IS_OVER.load(Ordering::Relaxed) {
+                    spin_loop();
+                }
+            }
+        }
+    }
+    fn look(own: Own) {
+        let _machine = look_at(&own);
+        while !IS_OVER.load(Ordering::Relaxed) {
+            for (number, page) in (0..2 * PAGES).map(|i| (i % 2, i / 2)) {
+                let progress = PROGRESS[number][page].load(Ordering::Acquire);
+                let now = counter(number, page).load(Ordering::Acquire);
+                assert!((progress..OTHER).contains(&now), "{now:#x} after {progress:#x} in page {page}");
+            }
+        }
+    }
+
+    let memory = create_memory(PAGES as u64 * PAGE).expect("there is memory");
+    map_as(COPIED, first.space, PLACE, memory, 0, PAGES as u64 * PAGE, RW).expect("nothing uses it");
+    close(memory).expect("it is open");
+    let space = u64::from(first.space.0) << 8;
+    team.start(count, space);
+    team.start(count, space | 1);
+    team.start(look, space);
+    let read_all =
+        || core::array::from_fn::<_, { 2 * PAGES }, _>(|i| counter(i % 2, i / 2).load(Ordering::Relaxed));
+    let mut previous = None;
+    for copy in 0..COPIES {
+        let is_only_one = copy % 2 == 0;
+        ARE_BOTH.store(!is_only_one, Ordering::Relaxed);
+        let mut new = clone_of(first);
+        // From here on, this thread sees the copy.
+        new.load(DATA);
+        if is_only_one {
+            let before = read_all();
+            let start = now();
+            while now() < start + MS / 50 {}
+            assert_eq!(read_all(), before, "somebody still writes in the copy");
+        } else {
+            // While the others get their own pages. Nobody may see this there. They come from the other
+            // end, so in some page this is just after them.
+            (0..2 * PAGES).rev().for_each(|i| counter(i % 2, i / 2).store(OTHER, Ordering::Relaxed));
+        }
+        if let Some(space) = previous.replace(new.space) {
+            close(space).expect("it is open");
+        }
+    }
+    IS_OVER.store(true, Ordering::Relaxed);
+    team.join();
+    close(previous.expect("there were some")).expect("it is open");
+    Machine::new(first.space).load(DATA);
+    let expected = |i: usize| PROGRESS[i % 2][i / 2].load(Ordering::Relaxed);
+    assert_eq!(read_all(), core::array::from_fn(expected));
 }

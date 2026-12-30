@@ -181,6 +181,7 @@ pub fn run_them(process: Handle, own_space: Handle) {
     flags(&mut machine);
     take_turns(own_space);
     let mut team = Team::new(process, own_space, 8);
+    segments_at_once(&mut team, &machine);
     interruptions(&mut team, &mut machine);
     words(&mut team, &mut machine);
     share(&mut team, &mut machine);
@@ -335,24 +336,62 @@ fn both_see_the_same(machine: &mut Machine) {
     // SAFETY: that is as long as it is, and it is less than a page.
     unsafe { (FAR as *mut u8).copy_from_nonoverlapping(text.as_ptr(), text.len()) };
     // SAFETY: the kernel only reads the text.
-    let log = || unsafe { call(LOG, [FAR, text.len() as u64]) }.map(drop);
-    assert_eq!(log(), Ok(()));
+    let log = |address| unsafe { call(LOG, [address, text.len() as u64]) }.map(drop);
+    assert_eq!(log(FAR), Ok(()));
     // SAFETY: nothing uses it any more.
     unsafe { unmap(machine.space, FAR, PAGE) }.expect("it is there");
-    assert_eq!(log(), Err(Error::BAD_ADDRESS));
+    assert_eq!(log(FAR), Err(Error::BAD_ADDRESS));
     assert_eq!(machine.fail(at!(guest_load), FAR), (PAGE_FAULT, 4, FAR));
+    // The other one could also have something in the upper part, but this does not see it there.
+    let both_parts = UPPER_PART.start - PAGE;
+    map(machine.space, both_parts, memory, 0, PAGE, RW).expect("nothing uses these addresses");
+    map(machine.space, UPPER_PART.start, memory, 0, PAGE, RW).expect("nothing uses these addresses");
+    assert_eq!(machine.load(UPPER_PART.start), read(both_parts));
+    assert_eq!(log(UPPER_PART.start - text.len() as u64 + 1), Err(Error::BAD_ADDRESS));
+    assert_eq!(log(UPPER_PART.start), Err(Error::BAD_ADDRESS));
+    // SAFETY: nothing uses it any more.
+    unsafe { unmap(machine.space, both_parts, 2 * PAGE) }.expect("it is there");
     close(memory).expect("it is open");
 }
 
-fn registers_that_the_kernel_does_not_use(machine: &mut Machine) {
-    let segments = || {
-        let (fs, gs): (u64, u64);
-        // SAFETY: they only read.
-        unsafe { asm!("rdfsbase {}", "rdgsbase {}", out(reg) fs, out(reg) gs) };
-        [fs, gs]
-    };
+fn segments() -> [u64; 2] {
+    let (fs, gs): (u64, u64);
+    // SAFETY: they only read.
+    unsafe { asm!("rdfsbase {}", "rdgsbase {}", out(reg) fs, out(reg) gs) };
+    [fs, gs]
+}
+
+fn set_segments([fs, gs]: [u64; 2]) {
     // SAFETY: nothing here uses these segments.
-    unsafe { asm!("wrfsbase {}", "wrgsbase {}", in(reg) 0x1111u64, in(reg) 0x2222u64) };
+    unsafe { asm!("wrfsbase {}", "wrgsbase {}", in(reg) fs, in(reg) gs) };
+}
+
+/// More threads than CPUs: at any moment, others can use the registers of this one.
+fn segments_at_once(team: &mut Team, machine: &Machine) {
+    fn enter_often(own: Own) {
+        let mut machine = Machine::new(Handle((own.number >> 8) as u32));
+        let place = DATA + 64 + (own.number & 0xff) * 16;
+        let bases = [place, place + 8];
+        let own_bases = [place << 4, place << 5];
+        machine.store(place, place);
+        machine.store(place + 8, place + 8);
+        machine.guest.fs_base = bases[0];
+        machine.guest.gs_base = bases[1];
+        set_segments(own_bases);
+        for _ in 0..2000 {
+            machine.ask(at!(guest_segments), 0, 0);
+            let Registers { rax, rdx, rsi, rdi, .. } = machine.guest.registers;
+            assert_eq!([[rax, rdx], [rsi, rdi]], [bases; 2]);
+            assert_eq!([machine.guest.fs_base, machine.guest.gs_base], bases);
+            assert_eq!(segments(), own_bases);
+        }
+    }
+    (0..8).for_each(|number| _ = team.start(enter_often, u64::from(machine.space.0) << 8 | number));
+    team.join();
+}
+
+fn registers_that_the_kernel_does_not_use(machine: &mut Machine) {
+    set_segments([0x1111, 0x2222]);
     write(DATA + 24, 24);
     write(DATA + 32, 32);
     [machine.guest.fs_base, machine.guest.gs_base] = [DATA + 24, DATA + 32];

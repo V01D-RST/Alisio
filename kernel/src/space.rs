@@ -13,6 +13,8 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::hint::spin_loop;
 use core::ops::Range;
+#[cfg(feature = "qemu")]
+use core::sync::atomic::AtomicBool;
 use core::sync::atomic::{AtomicU64, Ordering, fence};
 
 use alisio_abi::boot::PAGE_SIZE;
@@ -198,6 +200,11 @@ struct Mapped {
     access: Access,
     when_cloned: WhenCloned,
 }
+
+/// The CPUs remember what there was for longer. If something was done too early, there is time for a test
+/// to see it.
+#[cfg(feature = "qemu")]
+pub static FORGET_LATE: AtomicBool = AtomicBool::new(false);
 
 /// The most that is changed at once, with interrupts off: what a single table reaches.
 const STEP: u64 = LARGE_PAGE_SIZE;
@@ -458,6 +465,13 @@ impl Space {
 
     /// Returns when no CPU remembers what the tables said before (Intel SDM vol. 3A, 5.10.5).
     fn make_cpus_forget(&self) {
+        #[cfg(feature = "qemu")]
+        if FORGET_LATE.load(Ordering::Relaxed) {
+            let start = cpu::timestamp();
+            while cpu::timestamp() - start < crate::time::ticks_in(50) {
+                spin_loop();
+            }
+        }
         // Either a CPU that is arriving at this space sees the change in the tables, or this sees
         // that it has arrived. The other half is in `Presence::arrive`.
         fence(Ordering::SeqCst);

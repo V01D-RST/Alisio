@@ -124,6 +124,13 @@ mod tests {
     }
 
     #[test]
+    fn a_write_to_a_page_that_is_there_is_not_like_the_others() {
+        assert!(is_write_to_protected(0b0_0111) && is_write_to_protected(0b0_0011));
+        // Nothing there, a read, code that is not, and tables that are wrong.
+        assert!([0b0_0110, 0b0_0101, 0b1_0101, 0b0_1111].iter().all(|code| !is_write_to_protected(*code)));
+    }
+
+    #[test]
     fn the_first_page_is_reported_as_a_null_pointer() {
         assert_eq!(cause(14, 0b10, 0), "null pointer: write to unmapped memory at 0x0");
         assert_eq!(cause(14, 0b00, 0xfff), "null pointer: read of unmapped memory at 0xfff");
