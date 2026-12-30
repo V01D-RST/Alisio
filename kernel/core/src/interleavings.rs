@@ -113,6 +113,7 @@ fn run<S>(
         choices: RefCell::new(order),
         made: Cell::new(0),
         changes_left: Cell::new(changes_left),
+        steps: Cell::new(0),
         failure: Cell::new(None),
         is_stopping: Cell::new(false),
         outside: Cell::new(0),
@@ -143,6 +144,8 @@ struct Run {
     /// How many of them have been made in this run.
     made: Cell<usize>,
     changes_left: Cell<u32>,
+    /// How many times somebody could have given way.
+    steps: Cell<u32>,
     /// What the first one that failed panicked with.
     failure: Cell<Option<Box<dyn Any + Send>>>,
     is_stopping: Cell<bool>,
@@ -328,6 +331,8 @@ impl Run {
         if std::thread::panicking() {
             return state;
         }
+        self.steps.set(self.steps.get() + 1);
+        assert!(self.steps.get() < 10_000 || self.is_stopping.get(), "this never ends");
         let current = self.turn.get();
         let this = &self.threads[current];
         this.state.set(state);
@@ -542,6 +547,16 @@ mod tests {
             })
         };
         outcomes(Grain::Everything, 1, setup, &[job(0), job(1)], |_, _| String::new());
+    }
+
+    #[test]
+    #[should_panic(expected = "this never ends")]
+    fn it_finds_who_goes_round_for_ever() {
+        let wait: Job<Lock<u32>> = Box::new(|lock| {
+            while *lock.lock() == 0 {}
+            String::new()
+        });
+        everything(&[wait], 0);
     }
 
     #[test]

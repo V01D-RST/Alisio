@@ -215,6 +215,7 @@ impl Machine {
 
     fn run_for(&mut self, time: u64) {
         let end = self.now + time;
+        let mut at_once = 0;
         while self.now < end {
             let next_event = |cpu: usize| {
                 let work_ends = self.doing[cpu].map(|t| self.now.saturating_add(self.threads[t].left));
@@ -230,6 +231,8 @@ impl Machine {
                 thread.left -= passed;
             }
             self.now += passed;
+            at_once = if passed == 0 { at_once + 1 } else { 0 };
+            assert!(at_once < 10_000, "the CPUs always have something to do before time goes on");
             if time >= end {
                 break;
             }
