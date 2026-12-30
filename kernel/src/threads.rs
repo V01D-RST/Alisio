@@ -91,6 +91,11 @@ impl Handle {
     }
 }
 
+/// Ticks of the clock that the CPUs have waited to change something here.
+pub fn waited() -> u64 {
+    THREADS.waited()
+}
+
 /// Before any CPU runs threads, but after `time::start`.
 pub fn start() {
     let scheduler = Scheduler::new(time::ticks_in(1000));

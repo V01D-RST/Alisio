@@ -120,6 +120,11 @@ pub fn ticks_in(microseconds: u64) -> u64 {
     clock().ticks(microseconds)
 }
 
+/// That many ticks of the clock, in microseconds.
+pub fn microseconds(ticks: u64) -> u64 {
+    scale(ticks, 1_000_000, clock().hz)
+}
+
 const NANOSECONDS: u64 = 1_000_000_000;
 
 /// Nanoseconds since the clock started, which is when the computer did.

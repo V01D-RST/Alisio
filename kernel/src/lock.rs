@@ -10,13 +10,15 @@
 use core::cell::UnsafeCell;
 use core::hint::spin_loop;
 use core::ops::{Deref, DerefMut};
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use alisio_arch::cpu;
 
 pub struct Lock<T> {
     /// Odd while it is held. It never goes back, so that those that wait see progress.
     turn: AtomicU32,
+    /// Ticks of the clock that all the CPUs together have waited for it.
+    waited: AtomicU64,
     value: UnsafeCell<T>,
 }
 
@@ -36,7 +38,7 @@ const fn is_held(turn: u32) -> bool {
 
 impl<T> Lock<T> {
     pub const fn new(value: T) -> Self {
-        Self { turn: AtomicU32::new(0), value: UnsafeCell::new(value) }
+        Self { turn: AtomicU32::new(0), waited: AtomicU64::new(0), value: UnsafeCell::new(value) }
     }
 
     /// Waits until nobody else holds it. If the same one holds it for seconds, something is
@@ -45,8 +47,13 @@ impl<T> Lock<T> {
     pub fn lock(&self) -> Guard<'_, T> {
         /// Between 1 and 4 seconds, in any CPU.
         const TOO_LONG: u64 = 1 << 32;
+        if let Some(guard) = self.try_lock() {
+            return guard;
+        }
+        let first = cpu::timestamp();
         loop {
             if let Some(guard) = self.try_lock() {
+                self.waited.fetch_add(cpu::timestamp() - first, Ordering::Relaxed);
                 return guard;
             }
             let turn = self.turn.load(Ordering::Relaxed);
@@ -56,6 +63,11 @@ impl<T> Lock<T> {
                 spin_loop();
             }
         }
+    }
+
+    /// Ticks of the clock that all the CPUs together have waited for it, until now.
+    pub fn waited(&self) -> u64 {
+        self.waited.load(Ordering::Relaxed)
     }
 
     /// `None` if it is busy.

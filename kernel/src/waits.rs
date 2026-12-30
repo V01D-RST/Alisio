@@ -54,6 +54,11 @@ impl World for Threads {
     }
 }
 
+/// Ticks of the clock that the CPUs have waited to change something here.
+pub fn waited() -> u64 {
+    WAITS.waited()
+}
+
 /// Runs something that can start or end waits.
 pub fn with<R>(job: impl FnOnce(&mut Waits<Object, Threads>) -> R) -> R {
     let mut waits = WAITS.lock();

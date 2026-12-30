@@ -24,7 +24,7 @@ pub const FRAMEBUFFER_BASE: u64 = 0xffff_c000_0000_0000;
 
 pub const MAGIC: u64 = u64::from_le_bytes(*b"ALISIOBT");
 /// Bumped on every incompatible change; loader and kernel must match exactly.
-pub const VERSION: u32 = 5;
+pub const VERSION: u32 = 6;
 
 /// `len` elements at physical address `addr`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -61,6 +61,9 @@ pub struct BootInfo {
     pub first_program: PhysSlice,
     /// Bytes of the [archive](crate::archive) with what that one can start.
     pub other_programs: PhysSlice,
+    /// Time-stamp counter of the CPU when the firmware started the loader. It counts from when the
+    /// computer was turned on, or restarted.
+    pub loader_start: u64,
 }
 
 /// Order of the colours in memory. The fourth byte of each pixel is ignored.
@@ -136,6 +139,7 @@ impl BootInfo {
         acpi_root: 0,
         first_program: PhysSlice::EMPTY,
         other_programs: PhysSlice::EMPTY,
+        loader_start: 0,
     };
 
     /// Must be called before trusting any other field.

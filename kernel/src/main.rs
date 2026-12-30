@@ -31,7 +31,7 @@ mod waits;
 
 use alisio_abi::boot::{BootInfo, DIRECT_MAP_BASE, MemoryRegion, PhysSlice};
 use alisio_abi::qemu::{EXIT_FAILURE, EXIT_SUCCESS};
-use alisio_arch::{machine_check, qemu};
+use alisio_arch::{cpu, machine_check, qemu};
 use alisio_kcore::memory::{is_ram, usable_bytes};
 use alisio_kcore::scheduler::Importance;
 use alisio_kcore::{acpi, cmdline};
@@ -48,6 +48,7 @@ const CRASH_DELAY_S: u32 = 60;
 
 /// Called by [`stack::_start`] on the kernel's own stack.
 extern "sysv64" fn kernel_main(boot_info: *const BootInfo) -> ! {
+    let kernel_start = cpu::timestamp();
     // SAFETY: this is the first CPU, and it comes through here once.
     unsafe { crash::catch_exceptions() };
     console::init();
@@ -126,17 +127,25 @@ extern "sysv64" fn kernel_main(boot_info: *const BootInfo) -> ! {
 
     // SAFETY: as above.
     let programs = unsafe { [info.first_program, info.other_programs].map(|file| from_loader::<u8>(file)) };
-    let first = threads::spawn(Importance::Normal, move || first_thread(programs));
+    let first =
+        threads::spawn(Importance::Normal, move || first_thread(programs, [info.loader_start, kernel_start]));
     first.expect("there must be memory for a thread");
     // SAFETY: this only happens once, everything has started, and the timer is free.
     unsafe { threads::run(startup::place_of(cpus::current())) }
 }
 
-/// `first` is the file with the first program, and `others` the archive that it gets.
-fn first_thread([first, others]: [&'static [u8]; 2]) {
+/// `first` is the file with the first program, and `others` the archive that it gets. The last two
+/// are what the clock said when the loader and the kernel started.
+fn first_thread([first, others]: [&'static [u8]; 2], [loader_start, kernel_start]: [u64; 2]) {
     #[cfg(feature = "qemu")]
     selftest::run_with_threads(first, others);
 
+    // Whatever the firmware did to the clock, this is not a reason to stop.
+    let since = |start| cpu::timestamp().saturating_sub(start);
+    let kernel = since(kernel_start);
+    let parts = [loader_start, since(loader_start).saturating_sub(kernel), kernel];
+    let [firmware, loader, kernel] = parts.map(time::microseconds);
+    println!("measured: firmware {firmware} us, loader {loader} us, kernel {kernel} us");
     let ending = match Program::load("init", first, 0).and_then(|init| init.with_others(others)) {
         Ok(init) => init.run(),
         // Restarting would not help, so this is not a crash.
@@ -151,6 +160,8 @@ fn first_thread([first, others]: [&'static [u8]; 2]) {
         println!("ALISIO CANNOT GO ON without its first program.");
         return qemu::exit(EXIT_FAILURE);
     }
+    let [threads, waits] = [threads::waited(), waits::waited()].map(time::microseconds);
+    println!("measured: thread lock {threads} us, wait lock {waits} us");
     println!("boot complete, nothing else to do yet");
     qemu::exit(EXIT_SUCCESS);
     println!("Hold the power button for 10 seconds to turn the computer off.");

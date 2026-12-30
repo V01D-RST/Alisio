@@ -1,6 +1,6 @@
 //! CPU state changes on the way to the kernel. References are to the Intel SDM.
 
-use core::arch::x86_64::__cpuid;
+use core::arch::x86_64::{__cpuid, _rdtsc};
 use core::arch::{asm, naked_asm};
 
 const EXTENDED_FEATURES: u32 = 0x8000_0001;
@@ -17,6 +17,11 @@ const EDX_PAGE_ATTRIBUTE_TABLE: u32 = 1 << 16;
 /// `IA32_PAT`, vol. 3A, 14.12.2.
 const PAGE_ATTRIBUTE_TABLE: u32 = 0x277;
 const WRITE_COMBINING: u32 = 1;
+
+pub fn timestamp() -> u64 {
+    // SAFETY: every 64-bit CPU has it, and UEFI applications run in ring 0, where it always works.
+    unsafe { _rdtsc() }
+}
 
 /// Checks what our page tables rely on.
 pub fn check() -> Result<(), &'static str> {
