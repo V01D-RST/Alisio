@@ -226,7 +226,7 @@ mod tests {
 
     #[test]
     fn says_which_tables_there_are() {
-        let names = |ram: &[u8]| signatures(ROOT as u64, reader(ram)).map(|name| *name).collect::<Vec<_>>();
+        let names = |ram: &[u8]| signatures(ROOT as u64, reader(ram)).copied().collect::<Vec<_>>();
         let mut ram = computer(|_| ());
         assert_eq!(names(&ram), [*b"APIC", *b"FACP"]);
         ram[OTHER + 50] ^= 1; // damaged

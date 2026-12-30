@@ -37,6 +37,8 @@ pwsh -NoProfile -File tools/hwinfo/tests/Test-HardwareInventory.ps1
 ## Dónde está cada cosa
 
 - `abi/src/boot.rs`: contrato entre cargador y kernel. Al cambiarlo, subir `VERSION`.
+- `docs/pruebas/`: instrucciones de cada prueba en un portátil. La imagen publicada (`cargo xtask image`) lleva `report=always`, y el
+  registro vuelve en `LOG01.TXT`. Sus órdenes de PowerShell se prueban en Windows con `usb-windows.yml`.
 - `abi/src/crash_log.rs`: formato del registro que sobrevive al reinicio. Lo escribe el kernel y lo guarda
   `boot/src/crash_report.rs`, el único código que escribe en un disco.
 - `boot/`: lógica probada en `lib.rs`; lo que toca el firmware, en `main.rs`, `firmware.rs` y `uefi.rs`.

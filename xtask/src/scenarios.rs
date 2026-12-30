@@ -1241,7 +1241,10 @@ pub fn run_interactive(cmdline: &str) -> Result<(), String> {
     if end == End::Success { Ok(()) } else { Err("the kernel did not report success".into()) }
 }
 
-/// Image without test code. Not yet meant for the laptops: see docs/STATE.md.
+/// The command line of what is published: each test on a laptop has to give its log back.
+const PUBLISHED_CMDLINE: &str = "report=always";
+
+/// Image for the laptops, without test code: see docs/pruebas.
 pub fn write_release_image() -> Result<(), String> {
     println!("{}", release_image("alisio.img")?.display());
     Ok(())
@@ -1252,7 +1255,7 @@ fn release_image(name: &str) -> Result<PathBuf, String> {
     check_no_test_code(&artifacts)?;
     let disk = build::output_dir()?.join(name);
     let programs = [Some(&artifacts.init[..]), Some(&artifacts.others())];
-    write_image(&disk, &artifacts.loader, Some(&artifacts.kernel), programs, "")?;
+    write_image(&disk, &artifacts.loader, Some(&artifacts.kernel), programs, PUBLISHED_CMDLINE)?;
     Ok(disk)
 }
 
