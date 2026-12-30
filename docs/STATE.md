@@ -1,6 +1,7 @@
 # Estado del proyecto
 
-Las fases 0 y **1, kernel**, están cerradas. Lo siguiente es la **2, sistema base**: sus tareas están por proponer.
+Las fases 0 y **1, kernel**, están cerradas. Lo siguiente es la **2, sistema base**: sus [tareas](fase-2-tareas.md) están
+aprobadas.
 
 | Tarea | Estado |
 |---|---|
@@ -220,10 +221,8 @@ En el HP y el MSI no se ha probado nada.
 
 ## Siguiente paso
 
-Proponer las tareas de la fase 2 y esperar la aprobación del usuario. Dos salen de la prueba en el Lenovo:
-
-- Repartir el candado de las esperas: [#37](https://github.com/V01D-RST/Alisio/issues/37).
-- Que el registro vuelva en el USB: [#38](https://github.com/V01D-RST/Alisio/issues/38).
+La primera de las [tareas de la fase 2](fase-2-tareas.md): repartir el candado de las esperas,
+[#37](https://github.com/V01D-RST/Alisio/issues/37).
 
 Las siguientes versiones las publica el usuario con un [flujo de GitHub Actions](pruebas/README.md). Su último paso, crear la versión,
 está sin probar hasta que lo lance por primera vez.
