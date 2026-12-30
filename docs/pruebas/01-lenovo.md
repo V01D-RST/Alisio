@@ -42,9 +42,9 @@ Si Rufus no acepta la imagen o no muestra el USB, para y dímelo.
 
 1. Deja el USB puesto y elige **Reiniciar** en Windows. No uses Apagar: puede dejar Windows a medio cerrar.
 2. En cuanto se apague la pantalla, pulsa **F12** varias veces (o Fn+F12) hasta que salga el menú de arranque.
-3. Elige el USB.
+3. Elige el USB. **Si no sale en la lista**, quítalo y vuelve a ponerlo sin salir del menú: en este portátil ha hecho falta siempre.
 
-F12 es la tecla habitual en los portátiles Lenovo, pero no está confirmada en este modelo. Si no funciona, hay otras dos formas:
+Si F12 no funciona, hay otras dos formas:
 
 - En Windows: Configuración, Sistema, Recuperación, Inicio avanzado, **Reiniciar ahora**, y después **Usar un dispositivo**.
 - Con el portátil apagado, pulsa con un clip el botón Novo, en un agujero de la parte de abajo, y elige el menú de arranque
@@ -63,6 +63,8 @@ El programa que falla en medio (`failing on purpose`) lo hace a propósito.
 
 ## 4. Guardar el registro
 
+En este portátil el registro no se guardó [la primera vez](01-lenovo-resultado.md): la foto del paso 3 es lo importante.
+
 1. El portátil se reinicia solo. Pulsa **F12** otra vez y elige el mismo USB. Si se te escapa y arranca Windows, el registro se
    pierde: repite desde el paso 3.
 2. **Deberías ver** esto:
@@ -71,7 +73,7 @@ El programa que falla en medio (`failing on purpose`) lo hace a propósito.
 
 3. **Haz otra foto** y mantén pulsado el botón de encendido 10 segundos para apagar.
 
-Si en vez de ese aviso Alisio arranca de nuevo como en el paso 3, el firmware ha borrado la RAM al reiniciar. Es un resultado posible y
+Si en vez de ese aviso Alisio arranca de nuevo como en el paso 3, el registro se ha perdido al reiniciar. Es un resultado posible y
 útil: apaga igual y dímelo. En ese caso basta con la foto.
 
 ## 5. Devolver el resultado

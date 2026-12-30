@@ -2,7 +2,7 @@
 
 | Prueba | Equipo | Resultado |
 |---|---|---|
-| [1. Arrancar](01-lenovo.md) | Lenovo LOQ 15IAX9 | Pendiente |
+| [1. Arrancar](01-lenovo.md) | Lenovo LOQ 15IAX9 | [Arranca y todo funciona, salvo guardar el registro](01-lenovo-resultado.md) |
 
 ## Publicar una versión
 
