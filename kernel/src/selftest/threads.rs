@@ -344,8 +344,14 @@ fn run_out_of_memory() {
     static GO: AtomicBool = AtomicBool::new(false);
     const LEFT: u64 = 16 << 20 >> 12;
     let mut waste: Vec<Vec<u8>> = Vec::with_capacity(4096);
+    // The stacks that the kernel keeps can be anywhere, so what is free may be in smaller pieces.
+    let mut size = 1 << 20;
     while free_pages() > LEFT {
-        waste.push(Vec::with_capacity(1 << 20));
+        let mut block = Vec::new();
+        match block.try_reserve_exact(size) {
+            Ok(()) => waste.push(block),
+            Err(_) => size /= 2,
+        }
     }
     let witness = Arc::new(());
     let mut threads = Vec::with_capacity(10_000);

@@ -162,6 +162,9 @@ pub fn call_anything(seed: u64, process: Handle, space: Handle) {
                 EXIT | LOG | EXIT_THREAD => (),
                 // It ends in a report in the log.
                 START_THREAD if state.random.below(20) > 0 => (),
+                // Very few find the right space, memory, size and place.
+                TIME if state.random.below(8) > 0 => break MAP,
+                CREATE_SPACE | CREATE_CHANNEL if state.random.below(2) == 0 => break MAP,
                 number => break number,
             }
         };
@@ -217,7 +220,8 @@ fn one_call(state: &mut State, number: u64, step: u32) -> bool {
         group => state.check(group, &[Kind::Group], Rights::CONTROL),
     };
     let resource = state.random.one_of([MEMORY, MEMORY, THREADS]);
-    let mut can_have_ended = false;
+    // For something that comes before the last handle.
+    let mut other_errors: &[Error] = &[];
     // What the handles deserve, if the arguments are not wrong by themselves.
     let (arguments, expected) = match number {
         CLOSE => ([first, 0, 0, 0, 0, 0], state.check(first, &ALL_KINDS, Rights::NONE)),
@@ -274,8 +278,8 @@ fn one_call(state: &mut State, number: u64, step: u32) -> bool {
             let mut expected = state.check(first, &[Kind::Process], Rights::CONTROL);
             if expected.is_ok() && given != 0 {
                 expected = state.check(given, &ALL_KINDS, Rights::SEND);
-                // The process had ended, and that comes before.
-                can_have_ended = true;
+                // The process had ended, or its group has a limit.
+                other_errors = &[Error::ENDED, Error::OUT_OF_MEMORY];
             }
             ([first, address, size, 0, given, offset], expected)
         }
@@ -292,7 +296,7 @@ fn one_call(state: &mut State, number: u64, step: u32) -> bool {
     // SAFETY: this program does not have its own space nor its own process.
     let answer = unsafe { call(number, arguments) };
     let is_right = match (expected, answer) {
-        (Err(expected), Err(error)) => error == expected || can_have_ended && error == Error::ENDED,
+        (Err(expected), Err(error)) => error == expected || other_errors.contains(&error),
         (Err(_), Ok(_)) => false,
         (Ok(()), Ok(_)) => true,
         // The handles were right, but not the rest.

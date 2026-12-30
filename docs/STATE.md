@@ -205,6 +205,7 @@ En el HP y el MSI no se ha probado nada.
   ocupada recibe una interrupción cada 3 ms aunque nadie más la quiera. La espera es con `hlt`; los estados que más batería
   ahorran llegarán con la gestión de energía.
 - El kernel guarda hasta 48 pilas de hilos que han terminado, de 32 KiB, para los siguientes. Las demás vuelven a la memoria libre.
+  Las guardadas pueden estar lejos unas de otras: tras tener 1000 hilos a la vez, unos 25 MiB libres quedan en trozos de menos de 1 MiB.
 - Los hilos del kernel no pueden usar registros SSE ni AVX: son de los programas.
 - Corregir el reloj de un núcleo solo se puede probar en GitHub Actions. Que a un núcleo le falte una función que otro tiene
   no se puede probar en QEMU, donde todos son iguales.
