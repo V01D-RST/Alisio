@@ -1250,7 +1250,8 @@ pub fn write_release_image() -> Result<(), String> {
     Ok(())
 }
 
-fn release_image(name: &str) -> Result<PathBuf, String> {
+/// The same, with another name.
+pub fn release_image(name: &str) -> Result<PathBuf, String> {
     let artifacts = build::artifacts(false)?;
     check_no_test_code(&artifacts)?;
     let disk = build::output_dir()?.join(name);

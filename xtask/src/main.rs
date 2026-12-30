@@ -4,6 +4,7 @@ mod build;
 mod image;
 mod measure;
 mod qemu;
+mod release;
 mod scenarios;
 mod screen;
 
@@ -17,7 +18,9 @@ Usage: cargo xtask <command>
   check   formatting and lints, then everything in `test`; what CI runs
   measure measure how long things take in QEMU, and add it to its history in docs/rendimiento;
           with a computer and a file, add what a boot wrote there: `measure lenovo photo.txt`
-  image   build the disk image only (target/alisio/alisio.img)";
+  image   build the disk image only (target/alisio/alisio.img)
+  release prepare the image and the notes of a version for a test on a laptop, in target/alisio:
+          `release v0.0.1-preview.2 01-lenovo.md`";
 
 fn main() -> ExitCode {
     let command = std::env::args().nth(1).unwrap_or_default();
@@ -30,6 +33,7 @@ fn main() -> ExitCode {
         "run" => scenarios::run_interactive(&words),
         "measure" => measure::run(&arguments),
         "image" => scenarios::write_release_image(),
+        "release" => release::prepare(&arguments),
         _ => Err(USAGE.into()),
     };
     match result {

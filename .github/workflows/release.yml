@@ -1,0 +1,64 @@
+# Publishes the image of main for a test on a laptop. The owner of the repository starts it by hand:
+# see docs/pruebas/README.md. Its names are in Spanish because they are on the page with the button.
+name: Publicar versión de prueba
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Nombre de la versión, como v0.0.1-preview.2
+        required: true
+      instructions:
+        description: Instrucciones de la prueba, un archivo de docs/pruebas
+        required: true
+        default: 01-lenovo.md
+
+# Creating a release needs it. Only the steps that run nothing but `gh` receive the token.
+permissions:
+  contents: write
+
+concurrency:
+  group: release
+
+jobs:
+  publish:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      # Never written inside a script: they could have anything.
+      VERSION: ${{ inputs.version }}
+      INSTRUCTIONS: ${{ inputs.instructions }}
+    steps:
+      - name: Only main, and only new versions
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [ "$GITHUB_REF" != refs/heads/main ]; then
+            echo "::error::Solo se publica desde la rama main"
+            exit 1
+          fi
+          tags=$(gh api --paginate "repos/$GITHUB_REPOSITORY/tags" --jq '.[].name')
+          if grep --quiet --line-regexp --fixed-strings -- "$VERSION" <<< "$tags"; then
+            echo "::error::Esa versión ya existe: elige el número siguiente"
+            exit 1
+          fi
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - name: Install tools
+        run: tools/setup-dev.sh
+      - name: Allow hardware virtualization if the runner has it
+        run: if [ -e /dev/kvm ]; then sudo chmod 666 /dev/kvm; else echo "no KVM, using emulation"; fi
+      # Before the tests: a wrong name is noticed in a minute.
+      - name: Prepare the image and its notes
+        run: cargo xtask release "$VERSION" "$INSTRUCTIONS"
+      - name: Formatting, lints, unit tests and QEMU scenarios
+        run: cargo xtask check
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$VERSION" "target/alisio/alisio-$VERSION.img" \
+            --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --prerelease \
+            --title "Alisio $VERSION" --notes-file target/alisio/release-notes.md
+          echo "Publicada: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/tag/$VERSION" >> "$GITHUB_STEP_SUMMARY"
