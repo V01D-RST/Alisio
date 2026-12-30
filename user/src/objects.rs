@@ -13,6 +13,33 @@ pub fn close(handle: Handle) -> Result<(), Error> {
     unsafe { call(CLOSE, [handle.0.into()]) }.map(drop)
 }
 
+/// A handle that is closed when it is not needed any more.
+#[derive(Debug)]
+pub struct Owned(Handle);
+
+impl Owned {
+    /// Nobody else can close it.
+    pub fn new(handle: Handle) -> Self {
+        Self(handle)
+    }
+
+    pub fn get(&self) -> Handle {
+        self.0
+    }
+
+    /// Leaves it open, or it already belongs to another program.
+    pub fn release(self) -> Handle {
+        core::mem::ManuallyDrop::new(self).0
+    }
+}
+
+impl Drop for Owned {
+    fn drop(&mut self) {
+        // If somebody else closed it, there is nothing left to do.
+        _ = close(self.0);
+    }
+}
+
 pub fn copy(handle: Handle, rights: Rights) -> Result<Handle, Error> {
     // SAFETY: nothing else changes.
     unsafe { call(COPY, [handle.0.into(), rights.0.into()]) }.map(to_handle)

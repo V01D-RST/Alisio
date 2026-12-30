@@ -29,6 +29,7 @@ use uefi::{Handle, Status, SystemTable};
 const KERNEL_PATH: &str = "\\ALISIO\\KERNEL.ELF";
 const CMDLINE_PATH: &str = "\\ALISIO\\CMDLINE.TXT";
 const PROGRAM_PATH: &str = "\\ALISIO\\INIT.ELF";
+const OTHERS_PATH: &str = "\\ALISIO\\PROGRAMS.BIN";
 
 enum LoadError {
     Firmware(&'static str, Status),
@@ -95,8 +96,9 @@ fn load(mut firmware: Firmware) -> Result<Infallible, LoadError> {
     let entry = elf.entry();
     firmware.free(file);
 
-    // The kernel checks it, because it is the one that runs it.
+    // Whoever runs them checks them: the kernel the first one, and that one the others.
     let first_program = place_of(&read(PROGRAM_PATH, "read the first program")?);
+    let other_programs = place_of(&read(OTHERS_PATH, "read the other programs")?);
     let cmdline = firmware.read_file(CMDLINE_PATH).map_err(doing("read the command line"))?;
     let cmdline = cmdline.as_ref().map_or(PhysSlice::EMPTY, place_of);
 
@@ -163,6 +165,7 @@ fn load(mut firmware: Firmware) -> Result<Infallible, LoadError> {
             .map_or(PhysSlice::EMPTY, |log| PhysSlice { addr: log.address, len: log.size() as u64 }),
         acpi_root,
         first_program,
+        other_programs,
         ..BootInfo::EMPTY
     };
     // SAFETY: `info` is our own page, large and aligned enough. The tables map the kernel,

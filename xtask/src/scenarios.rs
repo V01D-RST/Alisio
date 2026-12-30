@@ -32,6 +32,7 @@ struct Scenario {
     on_screen: bool,
     kernel: Kernel,
     program: FirstProgram,
+    others: Others,
     end: End,
     /// Must appear in the output. With [`End::TextSeen`] the first one stops the machine;
     /// on screen, all of them at once do.
@@ -63,6 +64,13 @@ enum FirstProgram {
     Missing,
 }
 
+/// What the first program can start.
+enum Others {
+    Intact,
+    Truncated,
+    Missing,
+}
+
 const BOOT: Scenario = Scenario {
     name: "boots and reports success",
     cmdline: "",
@@ -76,6 +84,7 @@ const BOOT: Scenario = Scenario {
     on_screen: false,
     kernel: Kernel::Intact,
     program: FirstProgram::Init,
+    others: Others::Intact,
     end: End::Success,
     output: &[
         "Alisio loader",
@@ -85,6 +94,12 @@ const BOOT: Scenario = Scenario {
         "timer: ",
         "protection: ",
         "init: hello from outside the kernel",
+        "init: another program says that 2 and 40 are 42",
+        "init-1: failing on purpose",
+        "init-1 failed: null pointer: write to unmapped memory at 0x0",
+        "init: that program failed, and this one goes on",
+        "init: a new one says that 5 and 6 are 11",
+        "init: it ended when nobody needed it",
         "init ended with code 0",
         "boot complete",
     ],
@@ -126,6 +141,12 @@ const MESSAGES_DONE: &[&str] = &[
     "boot complete",
 ];
 
+const FAILURES_DONE: &[&str] = &[
+    "probe: self-test: 40 programs failed; ",
+    "self-test: nothing was left of those that failed",
+    "boot complete",
+];
+
 const LOAD_DONE: &[&str] =
     &["probe: self-test: nobody was forgotten in ", "self-test: nothing was left waiting", "boot complete"];
 
@@ -154,7 +175,12 @@ const SCENARIOS: &[Scenario] = &[
         name: "the release image boots",
         kernel: Kernel::Release,
         end: End::TextSeen,
-        output: &["boot complete", "Alisio kernel", "init: hello", "init ended with code 0"],
+        output: &[
+            "boot complete",
+            "Alisio kernel",
+            "init: a new one says that 5 and 6 are 11",
+            "init ended with code 0",
+        ],
         ..BOOT
     },
     Scenario {
@@ -614,6 +640,24 @@ const SCENARIOS: &[Scenario] = &[
         ..BOOT
     },
     Scenario {
+        name: "damaged programs are explained",
+        others: Others::Truncated,
+        end: End::Failure,
+        output: &[
+            "init: another program cannot start: the file with the programs is damaged",
+            "init ended with code 1",
+            "ALISIO CANNOT GO ON without its first program",
+        ],
+        ..BOOT
+    },
+    Scenario {
+        name: "missing programs are explained",
+        others: Others::Missing,
+        end: End::TextSeen,
+        output: &["PROGRAMS.BIN is missing"],
+        ..BOOT
+    },
+    Scenario {
         name: "programs are told what they do wrong, with the kernel hidden",
         cmdline: "test=program-calls protection=all",
         output: &[
@@ -798,6 +842,25 @@ const SCENARIOS: &[Scenario] = &[
         output: LOAD_DONE,
         ..PROGRAM
     },
+    Scenario {
+        name: "programs that fail are noticed and replaced, with the kernel hidden",
+        cmdline: "test=program-failures protection=all",
+        output: FAILURES_DONE,
+        ..PROGRAM
+    },
+    Scenario {
+        name: "programs that fail are noticed and replaced, with the kernel in sight",
+        cmdline: "test=program-failures protection=none",
+        output: FAILURES_DONE,
+        ..PROGRAM
+    },
+    Scenario {
+        name: "programs that fail are noticed and replaced, with one CPU",
+        cmdline: "test=program-failures",
+        cpus: "1",
+        output: FAILURES_DONE,
+        ..PROGRAM
+    },
     // With one CPU it does not depend on how fast each one of this computer is.
     Scenario {
         name: "whoever makes something important wait is important too",
@@ -907,7 +970,16 @@ fn run(scenario: &Scenario, artifacts: &Artifacts, release: &Artifacts) -> Resul
         FirstProgram::Truncated => Some(&artifacts.init[..100]),
         FirstProgram::Missing => None,
     };
-    write_image(&disk, &artifacts.loader, kernel, program, scenario.cmdline)?;
+    let others = match scenario.program {
+        FirstProgram::Probe => artifacts.others_for_probe(),
+        _ => artifacts.others(),
+    };
+    let others = match scenario.others {
+        Others::Intact => Some(&others[..]),
+        Others::Truncated => Some(&others[..others.len() / 2]),
+        Others::Missing => None,
+    };
+    write_image(&disk, &artifacts.loader, kernel, [program, others], scenario.cmdline)?;
     let before = std::fs::read(&disk).map_err(|e| e.to_string())?;
     // The worst temptation: an internal disk that looks just like the USB drive.
     let decoy = scenario.restarts.then(|| dir.join(format!("{id}.decoy.img")));
@@ -998,9 +1070,11 @@ fn is_mixed(line: &str) -> bool {
 /// Self-tests and the exit device must never reach a real laptop (docs/adr/0004).
 fn check_no_test_code(release: &Artifacts) -> Result<(), String> {
     let marker = b"self-test";
-    for (name, file) in [("kernel", &release.kernel), ("first program", &release.init)] {
+    for (name, file) in
+        [("kernel", &release.kernel), ("first program", &release.init), ("others", &release.others())]
+    {
         if file.windows(marker.len()).any(|w| w == marker) {
-            return Err(format!("the release {name} contains test code"));
+            return Err(format!("test code in the release: {name}"));
         }
     }
     Ok(())
@@ -1010,12 +1084,13 @@ fn write_image(
     disk: &std::path::Path,
     loader: &[u8],
     kernel: Option<&[u8]>,
-    program: Option<&[u8]>,
+    [program, others]: [Option<&[u8]>; 2],
     cmdline: &str,
 ) -> Result<(), String> {
     let mut files = vec![("/EFI/BOOT/BOOTX64.EFI", loader), ("/ALISIO/CMDLINE.TXT", cmdline.as_bytes())];
     files.extend(kernel.map(|k| ("/ALISIO/KERNEL.ELF", k)));
     files.extend(program.map(|p| ("/ALISIO/INIT.ELF", p)));
+    files.extend(others.map(|o| ("/ALISIO/PROGRAMS.BIN", o)));
     image::write(disk, &files)
 }
 
@@ -1023,8 +1098,12 @@ pub fn run_interactive(cmdline: &str) -> Result<(), String> {
     let artifacts = build::artifacts(true)?;
     let dir = build::output_dir()?;
     let disk = dir.join("run.img");
-    let program = if cmdline.contains("test=program-") { &artifacts.probe } else { &artifacts.init };
-    write_image(&disk, &artifacts.loader, Some(&artifacts.kernel), Some(program), cmdline)?;
+    let (program, others) = match cmdline.contains("test=program-") {
+        true => (&artifacts.probe, artifacts.others_for_probe()),
+        false => (&artifacts.init, artifacts.others()),
+    };
+    let programs = [Some(&program[..]), Some(&others[..])];
+    write_image(&disk, &artifacts.loader, Some(&artifacts.kernel), programs, cmdline)?;
     let hardware = Hardware {
         cpu: BOOT.cpu,
         cpus: BOOT.cpus,
@@ -1047,7 +1126,8 @@ pub fn write_release_image() -> Result<(), String> {
     let artifacts = build::artifacts(false)?;
     check_no_test_code(&artifacts)?;
     let disk = build::output_dir()?.join("alisio.img");
-    write_image(&disk, &artifacts.loader, Some(&artifacts.kernel), Some(&artifacts.init), "")?;
+    let programs = [Some(&artifacts.init[..]), Some(&artifacts.others())];
+    write_image(&disk, &artifacts.loader, Some(&artifacts.kernel), programs, "")?;
     println!("{}", disk.display());
     Ok(())
 }

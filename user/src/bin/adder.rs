@@ -1,0 +1,37 @@
+//! The second program: adds up the numbers that it gets, until nobody can ask it any more. Without
+//! a number it fails, so that we can see that the others go on.
+#![no_std]
+#![no_main]
+
+use core::arch::asm;
+
+use alisio_abi::program::{Error, Handle, Letter, NEVER};
+use system::messages::{answer, receive, receive_own};
+
+system::entry!(main);
+
+fn main(_: u64, channel: Handle) -> u32 {
+    receive_own(channel).expect("whoever started this left them there");
+    let mut letter = Letter::EMPTY;
+    let mut total = 0u64;
+    loop {
+        let reply = match receive(channel, &mut letter, NEVER) {
+            Ok(reply) => reply,
+            Err(Error::CLOSED) => return 0,
+            Err(error) => panic!("the channel does not work: {error:?}"),
+        };
+        match letter.bytes().try_into() {
+            Ok(number) => total = total.wrapping_add(u64::from_le_bytes(number)),
+            Err(_) => fail(),
+        }
+        letter.write(&total.to_le_bytes(), &[]);
+        // Whoever asked may have ended.
+        _ = reply.map(|reply| answer(reply, &letter));
+    }
+}
+
+fn fail() -> ! {
+    system::log!("failing on purpose, to see that only this program ends");
+    // SAFETY: there never is anything there, so nothing changes and nothing continues after this.
+    unsafe { asm!("mov byte ptr [0], 1", "ud2", options(noreturn)) }
+}

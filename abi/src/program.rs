@@ -10,8 +10,10 @@
 //! program, with `WRFSBASE` and `WRGSBASE`.
 //!
 //! The kernel only starts the first program, at the entry point of its file and with a stack that
-//! ends at [`STACK_END`]. Like any other, it gets one handle, in `rsi`: a channel. There is a
-//! message there with its own process and its own space, in this order.
+//! ends at [`STACK_END`]. Like any other, it gets one handle, in `rsi`: a channel to whoever started
+//! it. There is a message there with its own process and its own space, in this order. That of the
+//! first program has something more: a memory with the [archive](crate::archive) of the others, that
+//! it can only read, and the length of the archive in its 8 bytes.
 //!
 //! A call is the instruction `SYSCALL`, with its number in `rax` and up to six arguments in
 //! `rdi`, `rsi`, `rdx`, `r10`, `r8` and `r9`. It leaves an [`Error`] in `rax`, which is 0 if
@@ -31,7 +33,7 @@ pub const STACK_END: u64 = ADDRESSES.end;
 /// Whole program: ends with the code that comes first, of 32 bits.
 pub const EXIT: u64 = 1;
 /// STUB: writes a line of the kernel's log. First, the address of a text in UTF-8, and then its
-/// length. Any program can do it until there is another one to ask.
+/// length. Any program can do it until there is one in charge of the screen.
 pub const LOG: u64 = 2;
 
 /// The longest text that [`LOG`] takes, in bytes.

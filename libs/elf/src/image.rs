@@ -3,6 +3,7 @@
 use core::ops::Range;
 
 use alisio_abi::boot::PAGE_SIZE;
+use alisio_abi::program::{ADDRESSES, Rights, STACK_END, STACK_SIZE};
 
 use crate::Elf;
 
@@ -45,12 +46,42 @@ pub fn check(elf: &Elf, allowed: Range<u64>) -> Result<Span, ImageError> {
     if entry_is_code { Ok(span) } else { Err(ImageError::BadEntry) }
 }
 
+/// Something that a program has in its memory when it starts.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Part<'a> {
+    /// Whole pages.
+    pub addresses: Range<u64>,
+    /// What goes at the beginning. The rest are zeros.
+    pub contents: &'a [u8],
+    pub rights: Rights,
+}
+
+/// Checks a program, and gives all that it needs: its segments and its stack.
+pub fn parts<'a>(elf: &Elf<'a>) -> Result<impl Iterator<Item = Part<'a>> + use<'a>, ImageError> {
+    let stack = STACK_END - STACK_SIZE..STACK_END;
+    // With a page in between that is never mapped.
+    check(elf, ADDRESSES.start..stack.start - PAGE_SIZE)?;
+    let data = Rights::READ.and(Rights::WRITE);
+    let segments = elf.segments().filter(|s| s.mem_size > 0).map(move |segment| Part {
+        // It cannot wrap: `check` has seen where it ends.
+        addresses: segment.vaddr..(segment.vaddr + segment.mem_size).next_multiple_of(PAGE_SIZE),
+        contents: segment.data,
+        rights: match (segment.writable, segment.executable) {
+            (true, _) => data,
+            (false, true) => Rights::READ.and(Rights::EXECUTE),
+            (false, false) => Rights::READ,
+        },
+    });
+    Ok(segments.chain([Part { addresses: stack, contents: &[], rights: data }]))
+}
+
 #[cfg(test)]
 mod tests {
     extern crate std;
     use super::*;
     use alisio_abi::boot::KERNEL_BASE;
     use std::vec;
+    use std::vec::Vec;
 
     /// `(flags, vaddr, mem_size)` per segment.
     fn check_image(entry: u64, segments: &[(u32, u64, u64)]) -> Result<Span, ImageError> {
@@ -62,6 +93,10 @@ mod tests {
         entry: u64,
         segments: &[(u32, u64, u64)],
     ) -> Result<Span, ImageError> {
+        check(&Elf::parse(&file(entry, segments)).unwrap(), allowed)
+    }
+
+    fn file(entry: u64, segments: &[(u32, u64, u64)]) -> Vec<u8> {
         let mut f = vec![0u8; 64 + 56 * segments.len()];
         f[..7].copy_from_slice(&[0x7f, b'E', b'L', b'F', 2, 1, 1]);
         f[16] = 2;
@@ -77,7 +112,7 @@ mod tests {
             header[16..24].copy_from_slice(&vaddr.to_le_bytes());
             header[40..48].copy_from_slice(&mem.to_le_bytes());
         }
-        check(&Elf::parse(&f).unwrap(), allowed)
+        f
     }
 
     const RX: u32 = 5;
@@ -97,6 +132,35 @@ mod tests {
         assert_eq!(check(0x8_0000, 1), Err(ImageError::BadLayout));
         assert_eq!(check(0, 1), Err(ImageError::BadLayout));
         assert_eq!(check(KERNEL_BASE, 1), Err(ImageError::BadLayout));
+    }
+
+    #[test]
+    fn a_program_starts_with_its_segments_and_a_stack() {
+        let rights = |rights: &[Rights]| rights.iter().fold(Rights::NONE, |all, right| all.and(*right));
+        let start = 0x40_0000;
+        let file = file(start + 8, &[(RX, start, 0x1234), (4, start + 0x2000, 0), (RW, start + 0x3000, 1)]);
+        let elf = Elf::parse(&file).unwrap();
+        let all: Vec<_> = parts(&elf).unwrap().map(|p| (p.addresses, p.contents.len(), p.rights)).collect();
+        let rx = rights(&[Rights::READ, Rights::EXECUTE]);
+        let rw = rights(&[Rights::READ, Rights::WRITE]);
+        assert_eq!(
+            all,
+            [
+                (start..start + 0x2000, 0, rx),
+                (start + 0x3000..start + 0x4000, 0, rw),
+                (STACK_END - STACK_SIZE..STACK_END, 0, rw)
+            ]
+        );
+    }
+
+    #[test]
+    fn a_program_cannot_be_next_to_its_stack() {
+        let last = STACK_END - STACK_SIZE - PAGE_SIZE;
+        let refused = |entry, segments: &[_]| parts(&Elf::parse(&file(entry, segments)).unwrap()).err();
+        assert_eq!(refused(last - PAGE_SIZE, &[(RX, last - PAGE_SIZE, PAGE_SIZE)]), None);
+        assert_eq!(refused(last, &[(RX, last, 1)]), Some(ImageError::BadLayout));
+        assert_eq!(refused(0x1000, &[(RX, 0x1000, 1)]), Some(ImageError::BadLayout));
+        assert_eq!(refused(0x40_0000, &[(7, 0x40_0000, 1)]), Some(ImageError::WritableCode));
     }
 
     #[test]

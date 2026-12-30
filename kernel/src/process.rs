@@ -9,7 +9,7 @@ use alloc::vec::Vec;
 use core::fmt;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use alisio_abi::program::{Error, Status, first_rights};
+use alisio_abi::program::{Error, Rights, Status, first_rights};
 use alisio_arch::gateway::{CALL, Registers, Stop};
 use alisio_kcore::exception::Exception;
 use alisio_kcore::handles::HandleTable;
@@ -20,7 +20,7 @@ use crate::calls::{self, Caller};
 use crate::console::println;
 use crate::interrupts;
 use crate::lock::Lock;
-use crate::program::Presence;
+use crate::program::{Others, Presence};
 use crate::space::{Memory, Space};
 use crate::waits::{Channel, Event, Message, Parcel, Reply, Waiter};
 use crate::{threads, waits};
@@ -318,18 +318,27 @@ impl Process {
     }
 
     /// Runs the first thread in this one, and waits for the rest. There is nobody else to give the
-    /// program anything, so it gets a channel with a message that has its process and its space.
-    pub fn run_first(self: Arc<Self>, mut registers: Registers) -> Ending {
+    /// program anything, so it gets a channel with a message that has its process and its space, and
+    /// maybe the archive with others.
+    pub fn run_first(self: Arc<Self>, mut registers: Registers, others: Option<Others>) -> Ending {
         // It may have been ended before it could start.
         let Ok(space) = self.join() else { return self.wait() };
-        let [own, others] = End::pair().map(|end| Arc::new(Channel(end)));
-        let objects = alloc::vec![
+        let [own, other] = End::pair().map(|end| Arc::new(Channel(end)));
+        let mut objects = alloc::vec![
             (Object::Process(self.clone()), first_rights::PROCESS),
             (Object::Space(space.clone()), first_rights::SPACE),
         ];
-        let mut parcel = Parcel::from([Message { bytes: Vec::new(), objects, reply: None }]);
-        waits::with(|waits| waits.send(&others.0, &mut parcel)).expect("there is room for one");
-        drop(others);
+        let mut bytes = Vec::new();
+        if let Some((memory, len)) = others {
+            objects.push((
+                Object::Memory(memory),
+                first_rights::MEMORY.without(Rights::WRITE.and(Rights::EXECUTE)),
+            ));
+            bytes.extend(len.to_le_bytes());
+        }
+        let mut parcel = Parcel::from([Message { bytes, objects, reply: None }]);
+        waits::with(|waits| waits.send(&other.0, &mut parcel)).expect("there is room for one");
+        drop(other);
         let handle = self.handles.lock().insert(Object::Channel(own), first_rights::CHANNEL);
         registers.rsi = handle.map_err(|(_, e)| e).expect("there is room for one").0.into();
         self.run(space, registers, &Thread::new(Importance::Normal));

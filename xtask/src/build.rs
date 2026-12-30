@@ -3,6 +3,8 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use alisio_abi::archive;
+
 const LOADER: [&str; 4] = ["--package=alisio-boot", "--target=x86_64-unknown-uefi", "--release", "--bins"];
 const KERNEL: [&str; 3] = ["--package=alisio-kernel", "--target=x86_64-unknown-none", "--release"];
 const PROGRAMS: [&str; 4] = ["--package=alisio-user", "--target=x86_64-unknown-none", "--release", "--bins"];
@@ -24,8 +26,31 @@ pub struct Artifacts {
     pub kernel: Vec<u8>,
     /// The first program.
     pub init: Vec<u8>,
+    /// The one that it starts.
+    pub adder: Vec<u8>,
     /// What the tests of the kernel run instead.
     pub probe: Vec<u8>,
+}
+
+impl Artifacts {
+    /// The file with what the first program can start.
+    pub fn others(&self) -> Vec<u8> {
+        pack(&[("adder", &self.adder)])
+    }
+
+    /// The same for [`Self::probe`], which also starts itself.
+    pub fn others_for_probe(&self) -> Vec<u8> {
+        pack(&[("adder", &self.adder), ("probe", &self.probe)])
+    }
+}
+
+fn pack(programs: &[(&str, &[u8])]) -> Vec<u8> {
+    let mut archive = archive::MAGIC.to_vec();
+    for (name, contents) in programs {
+        archive.extend(archive::header(name, contents.len()));
+        archive.extend(*contents);
+    }
+    archive
 }
 
 pub fn root() -> &'static Path {
@@ -50,6 +75,7 @@ pub fn artifacts(for_qemu: bool) -> Result<Artifacts, String> {
         loader: read("target/x86_64-unknown-uefi/release/bootx64.efi")?,
         kernel: read("target/x86_64-unknown-none/release/kernel")?,
         init: read("target/x86_64-unknown-none/release/init")?,
+        adder: read("target/x86_64-unknown-none/release/adder")?,
         probe: read("target/x86_64-unknown-none/release/probe")?,
     })
 }

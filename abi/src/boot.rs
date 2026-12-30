@@ -24,7 +24,7 @@ pub const FRAMEBUFFER_BASE: u64 = 0xffff_c000_0000_0000;
 
 pub const MAGIC: u64 = u64::from_le_bytes(*b"ALISIOBT");
 /// Bumped on every incompatible change; loader and kernel must match exactly.
-pub const VERSION: u32 = 4;
+pub const VERSION: u32 = 5;
 
 /// `len` elements at physical address `addr`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -59,6 +59,8 @@ pub struct BootInfo {
     pub acpi_root: u64,
     /// Bytes of the first [program](crate::program), as they are on the drive.
     pub first_program: PhysSlice,
+    /// Bytes of the [archive](crate::archive) with what that one can start.
+    pub other_programs: PhysSlice,
 }
 
 /// Order of the colours in memory. The fourth byte of each pixel is ignored.
@@ -133,6 +135,7 @@ impl BootInfo {
         crash_log: PhysSlice::EMPTY,
         acpi_root: 0,
         first_program: PhysSlice::EMPTY,
+        other_programs: PhysSlice::EMPTY,
     };
 
     /// Must be called before trusting any other field.

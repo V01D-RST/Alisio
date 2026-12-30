@@ -11,6 +11,7 @@ use alisio_abi::program::{self, Error};
 
 pub mod messages;
 pub mod objects;
+pub mod programs;
 pub mod waits;
 
 /// Defines where the program starts: a function that takes the number and the handle that it was

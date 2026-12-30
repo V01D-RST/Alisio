@@ -24,8 +24,9 @@ use crate::space::{self, Memory, Space};
 use crate::threads::{self, Handle};
 use crate::{cpus, crash, time};
 
-pub fn run(test: &str, file: &'static [u8]) {
+pub fn run(test: &str, file: &'static [u8], others: &'static [u8]) {
     let test = match test {
+        "failures" => return failures(file, others),
         "calls" => calls,
         "registers" => registers,
         "faults" => faults,
@@ -73,11 +74,13 @@ fn free_pages() -> u64 {
 
 /// Runs several programs at once in each CPU.
 fn at_once(file: &'static [u8], per_cpu: u64, what: u64) {
+    all_at_once(per_cpu, move |detail| expect_success(load(file, what, detail).run()));
+}
+
+/// The same for anything that takes a number, from 1.
+fn all_at_once(per_cpu: u64, job: impl Fn(u64) + Copy + Send + 'static) {
     let count = cpus::working().count() as u64 * per_cpu;
-    let start = |detail| {
-        let job = move || expect_success(load(file, what, detail).run());
-        threads::spawn(Normal, job).expect("there is memory")
-    };
+    let start = |number| threads::spawn(Normal, move || job(number)).expect("there is memory");
     let threads: Vec<_> = (1..=count).map(start).collect();
     threads.into_iter().for_each(Handle::join);
 }
@@ -553,6 +556,17 @@ fn messages(file: &'static [u8]) {
 fn load_waits(file: &'static [u8]) {
     without_leaks(1, || at_once(file, 1, LOAD));
     println!("self-test: nothing was left waiting");
+}
+
+/// Programs start others, which fail in every way. Nothing is left of them.
+fn failures(file: &'static [u8], others: &'static [u8]) {
+    let run = move |seed| {
+        let program = load(file, FAILURES, seed).with_others(others).expect("there is memory");
+        expect_success(program.run());
+    };
+    without_leaks(5, || run(0));
+    without_leaks(1, || all_at_once(1, run));
+    println!("self-test: nothing was left of those that failed");
 }
 
 /// Several threads change a space at once. What the CPU would see must be what the kernel

@@ -37,9 +37,20 @@ pub fn answer(reply: Handle, letter: &Letter) -> Result<(), Error> {
     unsafe { call(REPLY, [reply.0.into(), letter as *const Letter as u64]) }.map(drop)
 }
 
-/// The process and the space of this program, which the first one gets in its channel.
-pub fn receive_own(channel: Handle) -> Result<[Handle; 2], Error> {
+/// What any program finds in its channel when it starts.
+#[derive(Clone, Copy, Debug)]
+pub struct Own {
+    pub process: Handle,
+    pub space: Handle,
+    /// Only for the first one: the archive with the others, and its length.
+    pub others: Option<(Handle, u64)>,
+}
+
+pub fn receive_own(channel: Handle) -> Result<Own, Error> {
     let mut letter = Letter::EMPTY;
     receive(channel, &mut letter, NOW)?;
-    Ok(letter.handles().try_into().expect("it has both"))
+    let (own, rest) = letter.handles().split_first_chunk().expect("it has at least two");
+    let [process, space] = *own;
+    let len = letter.bytes().try_into().map(u64::from_le_bytes);
+    Ok(Own { process, space, others: rest.first().copied().zip(len.ok()) })
 }
