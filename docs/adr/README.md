@@ -14,6 +14,9 @@
 | [0010](0010-cola-por-cpu.md) | Una cola de hilos en cada CPU | Aceptada |
 | [0011](0011-registro-en-pantalla.md) | El registro sale también en la pantalla, como códigos QR | Aceptada |
 | [0012](0012-grupos.md) | Grupos: cuánto puede gastar un programa y cómo se cierra todo junto | Aceptada |
+| [0013](0013-servicios.md) | Servicios: puertas que se dan al nacer, conexiones y anillos | **Propuesta** |
+| [0014](0014-drivers.md) | Drivers: qué recibe cada uno, IOMMU y quién puede escribir en un disco | **Propuesta** |
+| [0015](0015-archivos.md) | Archivos: carpetas que se dan, mayúsculas, caché y qué se garantiza | **Propuesta** |
 
 Cada una recoge opciones, elección, motivo y qué nos haría cambiar de idea. Una decisión no se borra: se marca
 como sustituida y se enlaza la nueva.

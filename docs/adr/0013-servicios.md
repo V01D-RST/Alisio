@@ -1,0 +1,134 @@
+# 0013. Servicios: cómo se encuentran, cómo se habla con ellos y qué pasa si fallan
+
+**Propuesta el 2026-12-30. Espera la aprobación del usuario.** Es un diseño: no hay nada programado ni medido, salvo donde se dice.
+
+Concreta la [0003](0003-objetos-y-anillos.md) y la [0007](0007-interfaz-nativa.md) para la fase 2. Va junto con la [0014](0014-drivers.md),
+de drivers, y la [0015](0015-archivos.md), de archivos.
+
+```
+programa ──"files"────▶ archivos de una partición ──▶ driver del disco ────▶ disco
+         ──"console"──▶ consola ◀── driver del teclado ◀── teclado
+         ──"log"──────▶ registro
+```
+
+Cada nombre de la figura es un proceso aparte, y lo único que puede hacer es usar lo que le han dado.
+
+## Cómo se encuentra un servicio
+
+| Opción | A favor | En contra |
+|---|---|---|
+| Una lista global de nombres, a la que pregunta cualquiera | Lo más conocido | Todo programa puede intentar hablar con todo. Lo descarta la 0007 |
+| Preguntar a quien te arrancó cada vez que hace falta algo | Se decide en el momento | `init` atiende todas las peticiones, y si se atasca se para todo |
+| **Al nacer, cada programa recibe una lista de nombres con lo que puede usar** | Se ve de antemano qué puede hacer. Sin intermediario después | Lo que se quiera dar más tarde hay que enviarlo en un mensaje |
+
+- La lista llega en el primer mensaje, junto a lo que ya recibe hoy: `"files"`, `"console"`, `"log"`… El nombre solo vale dentro de ese
+  programa. **Lo que no está en su lista no existe para él.** [Fuchsia][fuchsia] hace algo parecido.
+- Qué recibe cada servicio lo dice una tabla en `init`: programa, qué servicios usa, qué dispositivos lleva, sus límites y qué hacer si
+  falla. De momento es código, y viaja en la misma copia del sistema. Una prueba comprueba que nadie dependa de sí mismo a través de otros.
+- La consola, y luego el escritorio, dan a los programas que arrancan una parte de lo suyo, nunca más.
+- `log` recibe lo que escriben los programas, lo guarda en un archivo cuando hay dónde y lo pasa al registro del kernel. Así sigue saliendo
+  en la pantalla de fallo, y ningún otro programa escribe ahí directamente.
+
+## Puertas y conexiones
+
+Lo que hay en la lista es una **puerta**: el lado de un canal por el que solo se puede pedir una conexión. No hace falta nada nuevo en el
+kernel: un ensayo en QEMU, con un solo programa que hacía todos los papeles, siguió estos tres pasos y la vuelta tras un fallo con las
+llamadas de hoy.
+
+1. Al arrancar un programa, quien lo arranca crea una puerta por cada servicio. Da un lado al programa y el otro al servicio, con lo que ese
+   programa puede hacer: «solo lectura», «esta carpeta», «se llama así». El programa no puede cambiarlo ni mentir sobre quién es.
+2. Para conectarse, el programa crea un canal y envía un lado por la puerta. No espera respuesta: ya puede enviar su primera petición.
+3. Lo que se envía a un servicio que aún no ha arrancado espera en el canal. Por eso **no hay orden de arranque**: todos arrancan a la vez.
+
+Quien no es `init` y quiere dar una puerta a otro hace lo mismo: la crea y se la presenta al servicio por su propia conexión, que solo la
+acepta con los mismos permisos o menos.
+
+## Si un servicio falla
+
+- `init` lo ve terminar y lo arranca otra vez, en un grupo nuevo. Conserva una copia del lado de cada puerta que tenía el servicio, que
+  nunca usa, y se la entrega al nuevo. Cualquiera que haya creado una puerta hace lo mismo con la suya. **Las puertas sobreviven; las
+  conexiones, no.**
+- Quien tenía una conexión recibe un error y vuelve a llamar a la misma puerta. Si no tenía respuesta, no sabe si su petición se cumplió:
+  repetirla o no depende de cuál sea, así que la biblioteca no lo hace por su cuenta.
+- La espera antes de cada arranque crece: nada, 0,1 s, 1 s… Con cinco fallos en un minuto se da por perdido: se cierran sus puertas, el
+  registro lo dice y el resto del sistema sigue.
+- Un servicio atascado, que no termina, no se detecta solo. Quien espera puede poner un límite, y la consola puede cerrarlo.
+- **Si falla `init`, el sistema se detiene como con un fallo del kernel**, con su pantalla y su registro. Por eso hace lo mínimo: arrancar,
+  vigilar y repartir.
+- **Al apagar o reiniciar**, `init` pide a cada servicio que termine, en el orden contrario a quién usa a quién: primero los programas,
+  luego los archivos, y al final los discos. Quien no lo hace a tiempo se cierra, y queda dicho.
+
+## Mensajes
+
+Cada servicio tiene su lista de peticiones en un módulo de Rust que usan los dos lados, con pruebas: una petición desconocida o mal formada
+da error, nunca un fallo. Se descarta un lenguaje propio para describirlas, con su generador de código: todos los que las usan se compilan
+juntos.
+
+Un servicio no se fía de sus clientes: cada conexión tiene un máximo de archivos abiertos, memorias y peticiones pendientes.
+
+## Anillos
+
+Los mensajes sirven para pedir cosas sueltas. Para datos (disco, red, archivos grandes) hay demasiados: en el Lenovo, cada pregunta con su
+respuesta tarda entre 4,7 y 7,1 µs.
+
+| Opción | A favor | En contra |
+|---|---|---|
+| Solo mensajes | Nada nuevo | Una ida y vuelta por cada bloque |
+| Anillos en el kernel, como [`io_uring`][uring] | El kernel comprueba cada petición | Código complejo en el kernel, y aquí quien atiende es otro proceso: el kernel solo haría de intermediario |
+| **Anillos en memoria compartida, entre los dos procesos** | Si los dos están ocupados, ninguna llamada | Cada lado tiene que desconfiar de lo que lee |
+
+**Forma.** Dos colas, y en cada una escribe un solo lado y lee el otro:
+
+| | Peticiones | Resultados |
+|---|---|---|
+| Escribe | El cliente | El servicio |
+| Cada una ocupa | 64 bytes: qué se pide, un identificador, dónde y cuánto | 16 bytes: el identificador, y un error o una cantidad |
+| Orden | El de llegada | Cualquiera: lo que acaba antes sale antes |
+
+- Caben una potencia de dos, hasta 4096. La memoria la pone el cliente, así que cuenta en su grupo.
+- Los datos no van en las colas. Van en memorias que el cliente presenta una sola vez, por el canal, y que cada petición menciona por su
+  número. Así un driver las presta a su dispositivo una vez, y no en cada petición.
+- El cliente no puede tener más peticiones pendientes que sitio para sus resultados, así que un servicio nunca espera por un cliente lento.
+
+**Avisos.** Quien se queda sin trabajo apunta que se va a dormir, mira una vez más y espera a que cambie el contador del otro. Quien añade
+algo solo hace una llamada si ve ese apunte. La espera incluye también el cierre de la conexión: si el otro lado muere, nadie se queda
+esperando para siempre.
+
+**Desconfianza.** El otro lado puede cambiar esa memoria en cualquier momento. Por eso:
+
+- Cada petición se copia una vez, y se comprueba y se usa la copia. Con los nombres de archivo, igual.
+- Cada lado guarda sus propios contadores y nunca los lee de la memoria compartida. Si el del otro es imposible, se cierra la conexión.
+- Las memorias que presenta un cliente tienen que ser normales. Una que rellenara él mismo, como las de los archivos, podría dejar al
+  servicio esperando.
+
+La lógica irá en una biblioteca aparte, probada con todos los órdenes posibles (`kernel/core/src/interleavings.rs`) y con un lado que
+miente.
+
+**Límite conocido.** Un anillo no presta la importancia de quien espera, como sí hace un mensaje. Los servicios corren con importancia
+normal. Si el audio necesita más, se decidirá con el permiso que dejó abierto la 0007.
+
+## Biblioteca del sistema
+
+Por ahora sigue siendo un módulo que se compila dentro de cada programa nuestro, porque todos viajan juntos. La que se carga aparte, y que
+no cambia entre versiones, llega con la biblioteca de C (tarea 21), la primera que pueden usar programas compilados fuera.
+
+## Qué añaden al kernel las tres decisiones
+
+| Tarea | Qué |
+|---|---|
+| 5 | Casi nada: `init` recibe `Machine`, el permiso para reiniciar el equipo y para usar el registro del kernel |
+| 6 | `Device` e `Interrupt`, la memoria de los registros de un dispositivo, y prestarle memoria |
+| 7 | Nada en la interfaz: las mismas llamadas, con la IOMMU detrás |
+| 8 | Los puertos de los dispositivos antiguos y la memoria de la pantalla. Desaparece `LOG` |
+| 16 | `Queue`, para vigilar más de 128 cosas a la vez, y las memorias que alguien rellena cuando hacen falta |
+
+`Timer`, prevista para esta fase en la 0007, se deja hasta que algo la necesite: todas las esperas ya tienen un límite de tiempo.
+
+## Qué nos haría cambiar de idea
+
+- Que los servicios que instale el usuario necesiten su propia tabla. Entonces saldría del código a un archivo.
+- Que con cientos de programas sean demasiadas puertas para un servicio. Entonces, una para todos los que tengan los mismos permisos.
+- Que las medidas de la tarea 22 superen el 10 % de CPU de la [0001](0001-kernel-hibrido.md).
+
+[fuchsia]: https://fuchsia.dev/fuchsia-src/concepts/components/v2/capabilities/protocol
+[uring]: https://man7.org/linux/man-pages/man7/io_uring.7.html
