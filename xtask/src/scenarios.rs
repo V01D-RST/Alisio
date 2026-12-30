@@ -272,6 +272,25 @@ const SCENARIOS: &[Scenario] = &[
         ..BOOT
     },
     Scenario {
+        name: "one intact copy of the log is enough, and the loader says what happened to the others",
+        cmdline: "test=damaged-logs crash-delay=1",
+        memory_mib: 8 * 1024,
+        restarts: true,
+        end: End::TextSeen,
+        output: &[
+            "the log of the last start, in RAM: intact at 128 MiB, damaged at 256 MiB, \
+             intact at 512 MiB, zeros at 1024 MiB, something else at 6144 MiB",
+            "request to erase the RAM in the next start: none",
+            "report is in \\ALISIO\\CRASH01.TXT",
+            "report is in \\ALISIO\\CRASH02.TXT",
+        ],
+        new_files: &[
+            ("/ALISIO/CRASH01.TXT", &["Alisio kernel, first log"]),
+            ("/ALISIO/CRASH02.TXT", &["Alisio kernel, second log"]),
+        ],
+        ..BOOT
+    },
+    Scenario {
         name: "the log of a start without problems is saved too, if asked for",
         cmdline: "report=always crash-delay=1",
         kernel: Kernel::Release,

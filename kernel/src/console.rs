@@ -1,10 +1,10 @@
-//! Kernel log output: the serial port and the screen, whichever exist, and a copy in RAM
-//! that survives a restart.
+//! Kernel log output: the serial port and the screen, whichever exist, and a copy in RAM. That one
+//! survives a restart, if the firmware does not mind.
 
 use core::fmt::{self, Write};
 
 use alisio_abi::boot::{DIRECT_MAP_BASE, FRAMEBUFFER_BASE, Framebuffer, PhysSlice};
-use alisio_abi::crash_log::{CrashLog, Reason};
+use alisio_abi::crash_log::{COPIES, CrashLog, Reason, SIZE};
 use alisio_arch::cpu;
 use alisio_arch::port::CpuPorts;
 use alisio_arch::serial::{COM1, Uart};
@@ -13,13 +13,15 @@ use alisio_kcore::terminal::{Canvas, Cell, Color, Style, Terminal};
 use crate::lock::Lock;
 
 /// Held during a whole message, so that those of different CPUs do not mix.
-pub static CONSOLE: Lock<Console> = Lock::new(Console { serial: None, saved_log: None, screen: None });
+pub static CONSOLE: Lock<Console> =
+    Lock::new(Console { serial: None, log: None, places: [PhysSlice::EMPTY; COPIES], screen: None });
 
 /// Where messages go: those of these that exist.
 pub struct Console {
     serial: Option<Uart<CpuPorts>>,
-    /// The copy for the loader.
-    saved_log: Option<CrashLog<'static>>,
+    log: Option<CrashLog<'static>>,
+    /// Where the loader looks for the log.
+    places: [PhysSlice; COPIES],
     screen: Option<Terminal<'static, Screen>>,
 }
 
@@ -30,25 +32,34 @@ pub fn init() {
     CONSOLE.lock().serial = serial.init().is_ok().then_some(serial);
 }
 
-/// Keeps a copy of the log there from now on.
+/// Keeps a copy of the log from now on, which will end in those places.
 ///
 /// # Safety
 /// Must be called only once, with the memory that the loader reserved for this.
-pub unsafe fn save_log_in(memory: PhysSlice) {
-    if memory.len > 0 {
-        let start = (DIRECT_MAP_BASE + memory.addr) as *mut u8;
-        // SAFETY: RAM in the direct map, for this use only, and this runs once.
-        let memory = unsafe { core::slice::from_raw_parts_mut(start, memory.len as usize) };
-        CONSOLE.lock().saved_log = CrashLog::new(memory);
-    }
+pub unsafe fn keep_log(places: [PhysSlice; COPIES]) {
+    static mut LOG: [u8; SIZE] = [0; SIZE];
+    let memory = &raw mut LOG;
+    let mut console = CONSOLE.lock();
+    // SAFETY: this runs once, so there is no other reference.
+    console.log = CrashLog::new(unsafe { &mut *memory });
+    console.places = places;
 }
 
-/// Closes the copy of the log, for the loader to save it. Returns whether there was one.
+/// Closes the copy of the log, for the loader to save it. Returns whether it will find it, if the
+/// memory survives.
 pub fn seal_log(reason: Reason) -> bool {
-    let Some(log) = CONSOLE.lock().saved_log.take() else { return false };
-    log.seal(reason);
+    let mut console = CONSOLE.lock();
+    let Some(log) = console.log.take() else { return false };
+    let log = log.seal(reason);
+    let places = console.places.iter().filter(|place| place.len as usize >= log.len());
+    let copies = places.map(|place| {
+        let start = (DIRECT_MAP_BASE + place.addr) as *mut u8;
+        // SAFETY: RAM in the direct map that the loader reserved for this, with room.
+        unsafe { core::ptr::copy_nonoverlapping(log.as_ptr(), start, log.len()) };
+    });
+    let saved = copies.count() > 0;
     cpu::write_back_caches();
-    true
+    saved
 }
 
 /// Clears the screen and shows the log there from now on.
@@ -111,7 +122,7 @@ impl Write for Console {
                 serial.send(byte);
             }
         }
-        if let Some(log) = &mut self.saved_log {
+        if let Some(log) = &mut self.log {
             log.append(text.as_bytes());
         }
         self.screen.as_mut().map_or(Ok(()), |screen| screen.write_str(text))

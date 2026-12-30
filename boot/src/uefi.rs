@@ -1,7 +1,8 @@
 //! The few UEFI interfaces the loader needs, straight from the UEFI 2.10 specification.
 //!
-//! There is deliberately no binding for runtime services nor for raw disk access: the
-//! loader has no way to write firmware variables, or anything on a disk that is not a file.
+//! There is deliberately no binding for raw disk access, nor for any runtime service other than
+//! reading a firmware variable: the loader has no way to write one, or anything on a disk that is
+//! not a file.
 
 use core::ffi::c_void;
 use core::fmt;
@@ -54,6 +55,14 @@ pub const DEVICE_PATH_PROTOCOL: Guid =
 pub const ACPI_20_TABLE: Guid =
     Guid(0x8868e871, 0xe4f1, 0x11d3, [0xbc, 0x22, 0x00, 0x80, 0xc7, 0x3c, 0x88, 0x81]);
 
+/// Vendor of [`MEMORY_OVERWRITE_REQUEST`]. TCG PC Client Platform Reset Attack Mitigation
+/// Specification 1.2 rev. 10, 4.1.
+pub const MEMORY_OVERWRITE_VENDOR: Guid =
+    Guid(0xe20939be, 0x32d4, 0x41be, [0xa1, 0x50, 0x89, 0x7f, 0x85, 0xd4, 0x98, 0x29]);
+/// Variable of one byte. If bit 0 is set, the firmware erases the RAM in the next start, and then
+/// clears the bit: a system sets it while it has secrets in RAM.
+pub const MEMORY_OVERWRITE_REQUEST: &str = "MemoryOverwriteRequestControl";
+
 /// 12.9.2
 pub const GRAPHICS_OUTPUT_PROTOCOL: Guid =
     Guid(0x9042a9de, 0x23dc, 0x4a38, [0x96, 0xfb, 0x7a, 0xde, 0xd0, 0x80, 0x51, 0x6a]);
@@ -79,7 +88,7 @@ pub struct SystemTable {
     pub console_out_handle: Handle,
     pub console_out: *mut TextOutput,
     _standard_error: [usize; 2],
-    _runtime_services: *const c_void,
+    pub runtime_services: *const RuntimeServices,
     pub boot_services: *const BootServices,
     pub table_count: usize,
     pub tables: *const ConfigurationTable,
@@ -133,10 +142,27 @@ pub struct BootServices {
         unsafe extern "efiapi" fn(seconds: usize, code: u64, data_size: usize, data: *const u16) -> Status,
 }
 
+/// 4.5.1, up to the only service used. The one that writes variables comes later.
+#[repr(C)]
+pub struct RuntimeServices {
+    _header: TableHeader,
+    _time: [usize; 4],
+    _virtual_memory: [usize; 2],
+    /// 8.2.1
+    pub get_variable: unsafe extern "efiapi" fn(
+        name: *const u16,
+        vendor: *const Guid,
+        attributes: *mut u32,
+        size: *mut usize,
+        data: *mut c_void,
+    ) -> Status,
+}
+
 // Field order checked against section 4.4.1: a 24-byte header, then 8-byte pointers.
 const _: () = {
     assert!(offset_of!(SystemTable, console_in) == 48);
     assert!(offset_of!(SystemTable, console_out) == 64);
+    assert!(offset_of!(SystemTable, runtime_services) == 88);
     assert!(offset_of!(SystemTable, boot_services) == 96);
     assert!(offset_of!(SystemTable, tables) == 112);
     assert!(offset_of!(BootServices, allocate_pages) == 24 + 8 * 2);
@@ -146,6 +172,7 @@ const _: () = {
     assert!(offset_of!(BootServices, exit_boot_services) == 24 + 8 * 26);
     assert!(offset_of!(BootServices, stall) == 24 + 8 * 28);
     assert!(offset_of!(BootServices, set_watchdog_timer) == 24 + 8 * 29);
+    assert!(offset_of!(RuntimeServices, get_variable) == 24 + 8 * 6);
 };
 
 /// `AllocateAnyPages`, `AllocateAddress` and `EfiLoaderData` (7.2.1).

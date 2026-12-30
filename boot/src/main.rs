@@ -9,6 +9,7 @@
 mod cpu;
 mod crash_report;
 mod firmware;
+mod notes;
 mod uefi;
 
 use core::convert::Infallible;
@@ -18,12 +19,14 @@ use alisio_abi::boot::{
     BootInfo, DIRECT_MAP_BASE, FRAMEBUFFER_BASE, Framebuffer, KERNEL_BASE, MemoryRegion, PAGE_SIZE,
     PhysSlice, ram_ranges,
 };
+use alisio_abi::crash_log::COPIES;
 use alisio_boot::memory_map::{kind_after_boot, normalize, overlaps_ram};
 use alisio_elf::image::{self, ImageError, Span};
 use alisio_elf::{Elf, ElfError};
 use alisio_paging::{Access, Caching, FrameSource, MapError, PageTables};
 
 use firmware::{Contents, Firmware, MemoryMap, Pages};
+use notes::Notes;
 use uefi::{Handle, Status, SystemTable};
 
 const KERNEL_PATH: &str = "\\ALISIO\\KERNEL.ELF";
@@ -82,7 +85,10 @@ extern "efiapi" fn efi_main(image: Handle, system_table: *const SystemTable) -> 
 /// Only returns on failure, and only before boot services have ended.
 fn load(mut firmware: Firmware, loader_start: u64) -> Result<Infallible, LoadError> {
     // Before anything else takes the memory it is in.
-    let crash_log = firmware.usb_drive().and_then(|drive| crash_report::recover(firmware, drive));
+    let mut notes = Notes::new();
+    let crash_logs = firmware
+        .usb_drive()
+        .map_or([PhysSlice::EMPTY; COPIES], |drive| crash_report::recover(firmware, drive, &mut notes));
     cpu::check().map_err(LoadError::Unsupported)?;
 
     let read = |path, what| {
@@ -111,6 +117,12 @@ fn load(mut firmware: Firmware, loader_start: u64) -> Result<Infallible, LoadErr
     let raw_map = allocate(raw_size)?;
     let regions = allocate(raw_size)?; // our entries are smaller than the firmware's
     let info = allocate(size_of::<BootInfo>())?;
+    let loader_notes = allocate(notes.bytes().len().max(1))?;
+    // SAFETY: that memory is ours, and as large as this.
+    unsafe {
+        let start = loader_notes.as_ptr::<u8>();
+        core::ptr::copy_nonoverlapping(notes.bytes().as_ptr(), start, notes.bytes().len());
+    }
 
     let map = firmware.memory_map(raw_map).map_err(doing("read the memory map"))?;
     let known = convert(&map, raw_map, regions);
@@ -162,8 +174,8 @@ fn load(mut firmware: Firmware, loader_start: u64) -> Result<Infallible, LoadErr
         cmdline,
         kernel_image: kernel,
         framebuffer: screen,
-        crash_log: crash_log
-            .map_or(PhysSlice::EMPTY, |log| PhysSlice { addr: log.address, len: log.size() as u64 }),
+        crash_logs,
+        loader_notes: PhysSlice { addr: loader_notes.address, len: notes.bytes().len() as u64 },
         acpi_root,
         first_program,
         other_programs,

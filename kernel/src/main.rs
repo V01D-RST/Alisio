@@ -36,6 +36,7 @@ use alisio_abi::boot::{BootInfo, DIRECT_MAP_BASE, MemoryRegion, PhysSlice};
 use alisio_abi::crash_log::Reason;
 use alisio_abi::qemu::{EXIT_FAILURE, EXIT_SUCCESS};
 use alisio_arch::{cpu, machine_check, qemu};
+use alisio_kcore::acpi::ResetRegister;
 use alisio_kcore::memory::{is_ram, usable_bytes};
 use alisio_kcore::scheduler::Importance;
 use alisio_kcore::{acpi, cmdline};
@@ -65,14 +66,18 @@ extern "sysv64" fn kernel_main(boot_info: *const BootInfo) -> ! {
     let screen = info.framebuffer;
     // SAFETY: this only happens once, and `info` comes from the loader and is valid.
     unsafe {
-        console::save_log_in(info.crash_log);
+        console::keep_log(info.crash_logs);
         console::attach_screen(screen);
     }
     println!("{NAME} {VERSION} ({COMMIT})");
     println!("screen: {}x{}", screen.width, screen.height);
     // SAFETY: `info` is valid, so it describes arrays the loader placed in RAM.
-    let (regions, cmdline) =
-        unsafe { (from_loader::<MemoryRegion>(info.memory_map), from_loader::<u8>(info.cmdline)) };
+    let (regions, [cmdline, notes]) = unsafe {
+        let texts = [info.cmdline, info.loader_notes];
+        (from_loader::<MemoryRegion>(info.memory_map), texts.map(|text| from_loader::<u8>(text)))
+    };
+    let notes = core::str::from_utf8(notes).unwrap_or_default().trim_end();
+    println!("{notes}");
     let usable = usable_bytes(regions).expect("the loader must provide a sane memory map");
     println!("memory: {} MiB usable in {} regions", usable >> 20, regions.len());
     println!("kernel: {} KiB at physical {:#x}", info.kernel_image.len >> 10, info.kernel_image.addr);
@@ -104,16 +109,20 @@ extern "sysv64" fn kernel_main(boot_info: *const BootInfo) -> ! {
     let restart =
         computer.and_then(|c| Some(Restart { reset: c.reset?, clock: acpi_clock?, delay_s: delay }));
     let can_restart = restart.map(restart::prepare).is_some();
+    if let Some(ResetRegister { port, value }) = computer.and_then(|c| c.reset) {
+        println!("restart, as the firmware says: write {value:#04x} to port {port:#06x}");
+    }
+    let has_places = info.crash_logs.iter().any(|place| place.len > 0);
     println!(
         "crash reports: {}",
-        match (can_restart, info.crash_log.len) {
-            (true, 1..) => "saved on the USB drive",
-            (false, 1..) => "only on screen, this computer cannot restart itself",
+        match (can_restart, has_places) {
+            (true, true) => "saved on the USB drive",
+            (false, true) => "only on screen, this computer cannot restart itself",
             _ => "only on screen, there is nowhere to save them",
         }
     );
     let wants_log = cmdline::value(cmdline, "report") == Some("always");
-    let saves_log = wants_log && can_restart && info.crash_log.len > 0;
+    let saves_log = wants_log && can_restart && has_places;
     if wants_log && !saves_log {
         println!("report=always: the log cannot be saved either");
     }

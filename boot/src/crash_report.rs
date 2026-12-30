@@ -3,35 +3,58 @@
 
 use core::fmt::{self, Write};
 
-use alisio_abi::crash_log::{self, Reason, Sealed};
+use alisio_abi::boot::{PAGE_SIZE, PhysSlice};
+use alisio_abi::crash_log::{self, COPIES, Found, Reason, SIZE};
 
-use crate::firmware::{Firmware, Pages, UsbDrive};
+use crate::firmware::{Firmware, UsbDrive};
+use crate::notes::Notes;
 use crate::uefi::Status;
 
-/// Where the log may be: it has to stay in the same place after a restart. Ordinary RAM on
-/// any PC, far from where firmware usually works. There are several because any of them may
-/// be taken; which one the last start used is not known, so all are searched.
-const PLACES: [u64; 4] = [128 << 20, 256 << 20, 512 << 20, 1 << 30];
-const PAGES: usize = 16;
+/// Where the copies of the log are: they have to be in the same places after a restart. Ordinary
+/// RAM on any PC, far from where firmware usually works, but nobody promises it, so they are far
+/// from each other too. The last place is above what 32-bit code of the firmware can reach; a
+/// computer without that much memory does without it.
+const PLACES: [u64; COPIES] = [128 << 20, 256 << 20, 512 << 20, 1 << 30, 6 << 30];
+const PAGES: usize = SIZE / PAGE_SIZE as usize;
 
-/// Saves the log that the last start left, if there is one, and returns memory for the next log.
-pub fn recover(firmware: Firmware, drive: UsbDrive) -> Option<Pages> {
-    let mut log = None;
-    for pages in PLACES.into_iter().filter_map(|place| firmware.allocate_at(place, PAGES)) {
-        // SAFETY: the pages are ours and identity-mapped, and there is no other reference.
-        let memory = unsafe { core::slice::from_raw_parts_mut(pages.as_ptr::<u8>(), pages.size()) };
-        if let Some(Sealed { reason, text }) = crash_log::sealed(memory) {
-            announce(firmware, reason, save(drive, reason, text));
-        }
-        crash_log::erase(memory);
-        if log.is_none() {
-            log = Some(pages);
-        } else {
-            // SAFETY: allocated above; `memory` is not used again.
-            unsafe { firmware.free_pages(pages) };
+/// Saves the log that the last start left, if there is one, and returns places for the next one.
+/// `notes` gets what happened to the memory meanwhile.
+pub fn recover(firmware: Firmware, drive: UsbDrive, notes: &mut Notes) -> [PhysSlice; COPIES] {
+    let places = PLACES.map(|place| firmware.allocate_at(place, PAGES));
+    let found = places.each_ref().map(|pages| {
+        // SAFETY: the pages are ours and identity-mapped, and nothing writes to them until all of
+        // this has been used for the last time.
+        pages.as_ref().map(|p| crash_log::look(unsafe { core::slice::from_raw_parts(p.as_ptr(), SIZE) }))
+    });
+    let _ = write!(notes, "the log of the last start, in RAM:");
+    for (i, (place, found)) in PLACES.iter().zip(&found).enumerate() {
+        let what = match found {
+            None => "not free",
+            Some(Found::Log(_)) => "intact",
+            Some(Found::DamagedLog) => "damaged",
+            Some(Found::Zeros) => "zeros",
+            Some(Found::Other) => "something else",
+        };
+        let _ = write!(notes, "{} {what} at {} MiB", if i > 0 { "," } else { "" }, place >> 20);
+    }
+    let _ = match firmware.memory_overwrite_request() {
+        Ok(value) => writeln!(notes, "\nrequest to erase the RAM in the next start: {value:#04x}"),
+        Err(Status::NOT_FOUND) => writeln!(notes, "\nrequest to erase the RAM in the next start: none"),
+        Err(e) => writeln!(notes, "\nrequest to erase the RAM in the next start: {e}"),
+    };
+    for (i, copy) in found.iter().enumerate() {
+        // They are all the same, unless one comes from an earlier start that could not be saved.
+        if let Some(Found::Log(log)) = copy
+            && !found[..i].contains(copy)
+        {
+            announce(firmware, log.reason, save(drive, log.reason, log.text));
         }
     }
-    log
+    for pages in places.iter().flatten() {
+        // SAFETY: as above, and `found` is not used again.
+        crash_log::erase(unsafe { core::slice::from_raw_parts_mut(pages.as_ptr(), SIZE) });
+    }
+    places.map(|pages| pages.map_or(PhysSlice::EMPTY, |p| PhysSlice { addr: p.address, len: SIZE as u64 }))
 }
 
 enum SaveError {

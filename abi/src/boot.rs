@@ -14,6 +14,8 @@
 //! Nothing else is mapped. The GDT and IDT registers still point to firmware tables
 //! that are no longer reachable: the kernel must load its own before any interrupt.
 
+use crate::crash_log;
+
 /// Virtual address where physical address 0 appears.
 pub const DIRECT_MAP_BASE: u64 = 0xffff_8000_0000_0000;
 /// Lowest address the kernel image may be linked at (top 2 GiB, `code-model=kernel`).
@@ -24,7 +26,7 @@ pub const FRAMEBUFFER_BASE: u64 = 0xffff_c000_0000_0000;
 
 pub const MAGIC: u64 = u64::from_le_bytes(*b"ALISIOBT");
 /// Bumped on every incompatible change; loader and kernel must match exactly.
-pub const VERSION: u32 = 6;
+pub const VERSION: u32 = 7;
 
 /// `len` elements at physical address `addr`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -52,9 +54,14 @@ pub struct BootInfo {
     /// Bytes of physical memory holding the loaded kernel image.
     pub kernel_image: PhysSlice,
     pub framebuffer: Framebuffer,
-    /// Bytes of RAM for the kernel's [log](crate::crash_log). The next start saves it if it
-    /// is sealed. Empty if the loader could not save it.
-    pub crash_log: PhysSlice,
+    /// Places in RAM for copies of the kernel's [log](crate::crash_log), each of [`SIZE`] bytes or
+    /// empty. The next start saves it if there is an intact one. All are empty if the loader could
+    /// not save it.
+    ///
+    /// [`SIZE`]: crash_log::SIZE
+    pub crash_logs: [PhysSlice; crash_log::COPIES],
+    /// What the loader has to tell, in UTF-8: the firmware erases what it writes on the screen.
+    pub loader_notes: PhysSlice,
     /// Physical address of the ACPI root pointer (RSDP), or 0.
     pub acpi_root: u64,
     /// Bytes of the first [program](crate::program), as they are on the drive.
@@ -135,7 +142,8 @@ impl BootInfo {
         cmdline: PhysSlice::EMPTY,
         kernel_image: PhysSlice::EMPTY,
         framebuffer: Framebuffer::NONE,
-        crash_log: PhysSlice::EMPTY,
+        crash_logs: [PhysSlice::EMPTY; crash_log::COPIES],
+        loader_notes: PhysSlice::EMPTY,
         acpi_root: 0,
         first_program: PhysSlice::EMPTY,
         other_programs: PhysSlice::EMPTY,

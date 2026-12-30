@@ -132,7 +132,7 @@ impl<'a> Firmware<'a> {
 
     /// Opens a file of the partition the loader was started from.
     fn open(&self, path: impl fmt::Display, mode: u64) -> Result<*mut File, Status> {
-        let mut name = FileName { units: [0; 64], len: 0 };
+        let mut name = Utf16 { units: [0; 64], len: 0 };
         write!(name, "{path}").map_err(|_| Status::NOT_FOUND)?;
         // SAFETY: every pointer below comes from the firmware or from a live local, and
         // each call follows the prototypes in sections 7.3.9, 9.1, 13.4 and 13.5.
@@ -179,6 +179,27 @@ impl<'a> Firmware<'a> {
             Some((kind, sub_type))
         });
         device_path::is_usb_drive(nodes.take(MAX_NODES)).then_some(UsbDrive(*self))
+    }
+
+    /// What the firmware will do with the RAM in the next start: see [`MEMORY_OVERWRITE_REQUEST`].
+    pub fn memory_overwrite_request(&self) -> Result<u8, Status> {
+        let mut name = Utf16 { units: [0; 64], len: 0 };
+        write!(name, "{MEMORY_OVERWRITE_REQUEST}").map_err(|_| Status::NOT_FOUND)?;
+        let mut value = 0u8;
+        let mut size = size_of_val(&value);
+        // SAFETY: the table is genuine, and so is its pointer (4.3.1). A terminated name and a buffer
+        // of the stated size (8.2.1); the attributes are optional.
+        unsafe {
+            ((*self.system.runtime_services).get_variable)(
+                name.units.as_ptr(),
+                &MEMORY_OVERWRITE_VENDOR,
+                null_mut(),
+                &mut size,
+                (&raw mut value).cast(),
+            )
+        }
+        .ok()?;
+        Ok(value)
     }
 
     /// Physical address of the ACPI 2.0 root pointer, or 0.
@@ -371,13 +392,13 @@ impl UsbDrive<'_> {
     }
 }
 
-/// A path as the firmware wants it: UTF-16 and ending in zero.
-struct FileName {
+/// A path or a name as the firmware wants it: UTF-16 and ending in zero.
+struct Utf16 {
     units: [u16; 64],
     len: usize,
 }
 
-impl Write for FileName {
+impl Write for Utf16 {
     fn write_str(&mut self, text: &str) -> fmt::Result {
         for unit in text.encode_utf16() {
             if self.len + 1 == self.units.len() {
