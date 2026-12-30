@@ -1,0 +1,2 @@
+date,commit,cpu,cpus,firmware (us),loader (us),kernel (us),call (ns),guest call (ns),clone (ns),first write (ns),idle switch (ns),idle message (ns),switch (ns),message (ns),full switch (ns),thread lock (us),wait lock (us)
+2026-12-30,76f78406e,AMD EPYC 9V74 80-Core Processor,2,1654480,21376,82639,317,1492,8152,1025,37391,75643,9069,21989,10496,24550,660

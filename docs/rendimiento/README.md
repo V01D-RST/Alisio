@@ -40,3 +40,12 @@ medio milisegundo, y de 20 grupos, el más rápido: a los otros los ha molestado
 | `thread lock`, `wait lock` | Cuánto han esperado en total las CPU por esos dos candados del kernel durante el arranque. |
 
 Las unidades son microsegundos (`us`) y nanosegundos (`ns`). Una casilla vacía es algo que esa versión no medía.
+
+## Qué dicen hasta ahora
+
+Solo hay cifras de QEMU, así que esto es provisional:
+
+- Con KVM y 2 CPU, una llamada de un programa ajeno cuesta casi 5 veces una nuestra (1,5 µs frente a 0,3 µs). Decidirá el HP, donde
+  cada llamada cuesta más: ver la [0008](../adr/0008-modo-restringido-y-copia.md).
+- Con todas las CPU cambiando de hilo a la vez, cada cambio tarda un 16 % más. Con 2 CPU, el candado único no pesa mucho. Con las 16 del
+  Lenovo puede ser distinto: ver la [0006](../adr/0006-planificador.md).
