@@ -98,10 +98,39 @@ struct Door {
 pub struct Server {
     starter: Handle,
     doors: [Option<Door>; MAX_DOORS],
-    /// The first door to be looked at, so that everyone has a turn.
-    next: usize,
+    turns: Turns,
     /// The last request. What it has is closed unless somebody takes it from there.
     pub letter: Letter,
+}
+
+/// Who is looked at first, so that nobody waits for ever because another one always has something to do:
+/// neither a client, nor a connection of a client that has several.
+struct Turns {
+    door: usize,
+    connections: [usize; MAX_DOORS],
+}
+
+impl Turns {
+    const START: Self = Self { door: 0, connections: [0; MAX_DOORS] };
+
+    fn doors(&self) -> impl Iterator<Item = usize> + use<> {
+        (self.door..MAX_DOORS).chain(0..self.door)
+    }
+
+    fn connections(&self, door: usize) -> impl Iterator<Item = usize> + use<> {
+        let first = self.connections[door];
+        (first..CONNECTIONS_EACH).chain(0..first)
+    }
+
+    /// Something of this door was attended to, so the next time it is the last one.
+    fn door_had_one(&mut self, door: usize) {
+        self.door = (door + 1) % MAX_DOORS;
+    }
+
+    fn connection_had_one(&mut self, Connection { door, index }: Connection) {
+        self.door_had_one(door);
+        self.connections[door] = (index + 1) % CONNECTIONS_EACH;
+    }
 }
 
 /// What a condition is about.
@@ -115,7 +144,7 @@ enum Place {
 impl Server {
     /// `starter` is the channel that the program starts with, without its first message.
     pub fn new(starter: Handle) -> Self {
-        Self { starter, doors: array::from_fn(|_| None), next: 0, letter: Letter::EMPTY }
+        Self { starter, doors: array::from_fn(|_| None), turns: Turns::START, letter: Letter::EMPTY }
     }
 
     /// Who is there.
@@ -156,13 +185,14 @@ impl Server {
 
     fn for_each_place(&self, mut job: impl FnMut(Place, Handle)) {
         job(Place::Starter, self.starter);
-        for number in (self.next..MAX_DOORS).chain(0..self.next) {
+        for number in self.turns.doors() {
             let Some(door) = &self.doors[number] else { continue };
+            // It only has a turn after another connection is closed, so it does not take all of them.
             let has_room = door.connections.iter().any(Option::is_none);
             door.side.iter().filter(|_| has_room).for_each(|side| job(Place::Door(number), side.get()));
-            for (index, connection) in door.connections.iter().enumerate() {
+            for index in self.turns.connections(number) {
                 let place = Place::Connection(Connection { door: number, index });
-                connection.iter().for_each(|connection| job(place, connection.get()));
+                door.connections[index].iter().for_each(|connection| job(place, connection.get()));
             }
         }
     }
@@ -171,11 +201,11 @@ impl Server {
         match place {
             Place::Starter => self.obey(),
             Place::Door(number) => {
-                self.next = (number + 1) % MAX_DOORS;
+                self.turns.door_had_one(number);
                 self.open(number)
             }
             Place::Connection(connection) => {
-                self.next = (connection.door + 1) % MAX_DOORS;
+                self.turns.connection_had_one(connection);
                 self.read(connection)
             }
         }
@@ -283,6 +313,24 @@ fn pause() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn everyone_has_a_turn_although_all_of_them_always_want_something() {
+        const CLIENTS: [usize; 3] = [0, 7, MAX_DOORS - 1];
+        let mut turns = Turns::START;
+        let mut attended = [0; MAX_CONNECTIONS];
+        for _ in 0..10 * CLIENTS.len() * CONNECTIONS_EACH {
+            let door = turns.doors().find(|door| CLIENTS.contains(door)).expect("they are there");
+            let index = turns.connections(door).next().expect("they are there");
+            let connection = Connection { door, index };
+            attended[connection.number()] += 1;
+            turns.connection_had_one(connection);
+        }
+        for door in CLIENTS {
+            let each = (0..CONNECTIONS_EACH).map(|index| attended[Connection { door, index }.number()]);
+            assert_eq!(each.collect::<Vec<_>>(), [10; CONNECTIONS_EACH], "client {door}");
+        }
+    }
 
     #[test]
     fn an_order_is_understood_at_the_other_side() {

@@ -35,7 +35,7 @@ pub const LIES: u64 = CHILDREN + 20;
 pub const IS_IN_BETWEEN: u64 = CHILDREN + 21;
 /// Gives time to the others.
 pub const WAITS_A_WHILE: u64 = CHILDREN + 22;
-/// Until one of the services is given up.
+/// Until all the services that fail are given up.
 pub const WAITS_FOR_THE_END: u64 = CHILDREN + 23;
 /// Writes the log, and fails after a few lines.
 pub const WRITES_A_LITTLE: u64 = CHILDREN + 24;
@@ -48,7 +48,6 @@ const BROKEN: Name = Name::new("broken");
 const DEAF: Name = Name::new("deaf");
 const MISSING: Name = Name::new("missing");
 const VICTIM: Name = Name::new("victim");
-const LAST: Name = Name::new("b12");
 
 const fn service(name: Name, number: u64, uses: &'static [Name]) -> Entry {
     Entry { name, program: "probe", number, kind: Kind::Service, uses, writes_log: false, limits: LIMITS }
@@ -90,9 +89,27 @@ const TOO_MANY_DOORS: &[Entry] = &[
     service(Name::new("b9"), NEVER_STARTS, &[DEAF]),
     service(Name::new("b10"), NEVER_STARTS, &[DEAF]),
     service(Name::new("b11"), NEVER_STARTS, &[DEAF]),
-    service(LAST, NEVER_STARTS, &[DEAF]),
-    once(Name::new("patient"), WAITS_FOR_THE_END, &[LAST]),
+    service(Name::new("b12"), NEVER_STARTS, &[DEAF]),
+    once(Name::new("patient"), WAITS_FOR_THE_END, THOSE_THAT_FAIL),
 ];
+
+/// Together, they start more times than the messages that fit in a channel. All of them are needed for that.
+const THOSE_THAT_FAIL: &[Name] = &[
+    Name::new("b0"),
+    Name::new("b1"),
+    Name::new("b2"),
+    Name::new("b3"),
+    Name::new("b4"),
+    Name::new("b5"),
+    Name::new("b6"),
+    Name::new("b7"),
+    Name::new("b8"),
+    Name::new("b9"),
+    Name::new("b10"),
+    Name::new("b11"),
+    Name::new("b12"),
+];
+const _: () = assert!(5 * THOSE_THAT_FAIL.len() > MAX_QUEUED);
 
 /// When the only one that had something to do ends, two of the others are not there: they are waiting to
 /// start again. Without them nobody needs the last ones, and nothing else is going to happen.
@@ -135,7 +152,9 @@ pub fn be_one(what: u64, channel: Handle) {
             (1..=3 * LINES).for_each(|line| log!("self-test: message {line} of {}", 3 * LINES));
             _ = wait_any(&[], limit);
         }
-        WAITS_FOR_THE_END => wait_until_it_is_gone(&mut service_of(&own, LAST)),
+        WAITS_FOR_THE_END => {
+            THOSE_THAT_FAIL.iter().for_each(|name| wait_until_it_is_gone(&mut service_of(&own, *name)));
+        }
         _ => unreachable!("nobody else comes here"),
     }
 }
@@ -294,6 +313,28 @@ fn several_connections(door: Handle) {
     assert_eq!(add(&all[MOST], after(100 * MS)), Err(Error::TIMED_OUT));
     all[0] = None;
     assert_eq!(add(&all[MOST], soon()), Ok(()));
+    for busy in 1..=MOST {
+        for other in (1..=MOST).filter(|other| *other != busy) {
+            let [busy, other] = [busy, other].map(|index| all[index].as_ref().expect("it is there").get());
+            share_the_turns(busy, other);
+        }
+    }
+}
+
+/// Although there always is something to do in one connection, the others of the same client have a turn.
+fn share_the_turns(busy: Handle, other: Handle) {
+    let mut letter = Letter::EMPTY;
+    letter.write(&[ADD], &[]);
+    let limit = soon();
+    while send(other, &letter) != Err(Error::FULL) {
+        assert!(now() < limit, "it cannot be so fast");
+        _ = send(busy, &letter);
+    }
+    let limit = after(2 * SECOND);
+    while wait_for(ConditionKind::ROOM, other, NOW).is_err() {
+        assert!(now() < limit, "nobody looks at a connection because another one is busy");
+        while send(busy, &letter).is_ok() {}
+    }
 }
 
 fn lie(own: Own) {
@@ -335,9 +376,12 @@ fn lie(own: Own) {
     for _ in 0..200 {
         drop(connect(door, soon()).expect("it is still there"));
     }
-    // This one, and that of the witness, which may not have been there at the beginning.
-    let (after, _) = request(&mut victim, &[HANDLES]).expect("it answers");
-    assert!(after <= before + 2, "it had {before} handles, and now {after}");
+    // It is still opening and closing those. In the end there only can be one more, that of the witness.
+    let limit = soon();
+    let handles = |victim: &mut Service| request(victim, &[HANDLES]).expect("it answers").0;
+    while handles(&mut victim) > before + 1 {
+        assert!(now() < limit, "it had {before} handles, and now {}", handles(&mut victim));
+    }
 
     let log =
         connect(own.find(LOG_SERVICE).expect("it is in the table"), soon()).expect("there is a service");
