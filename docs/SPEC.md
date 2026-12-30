@@ -235,3 +235,10 @@ En esta primera sesión haz solo la fase 0:
 2. **Red de los portátiles:** en la fase 4. En la 2, solo en QEMU.
 3. **Biblioteca de cifrado:** se pide permiso cuando algo la necesite, no en la fase 2.
 4. **Pruebas en el Lenovo durante la fase 2:** dos, a mitad y al final.
+5. **Servicios, drivers y archivos:** las decisiones [0013](adr/0013-servicios.md), [0014](adr/0014-drivers.md) y [0015](adr/0015-archivos.md). Lo
+   que más se nota:
+   - En las carpetas normales no se distinguen mayúsculas de minúsculas. En las de los programas de Linux, sí.
+   - Sin IOMMU activa, los drivers funcionan igual y el sistema avisa en cada arranque.
+   - Con dos USB de Alisio conectados que no se puedan distinguir, no se escribe en ninguno.
+   - El driver NVMe que se publica no contiene ninguna orden de escritura.
+   - Un corte de luz puede perder los últimos segundos sin guardar, pero nunca lo anterior.

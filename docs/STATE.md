@@ -236,10 +236,11 @@ En el HP y el MSI no se ha probado nada.
 
 ## Siguiente paso
 
-La cuarta de las [tareas de la fase 2](fase-2-tareas.md), [#42](https://github.com/V01D-RST/Alisio/issues/42): el documento con el diseño de
-servicios, drivers y archivos, que **necesita la aprobación del usuario** antes de programar. Las tres primeras,
-[#37](https://github.com/V01D-RST/Alisio/issues/37), [#38](https://github.com/V01D-RST/Alisio/issues/38) y
-[#41](https://github.com/V01D-RST/Alisio/issues/41), están hechas a falta de lo que diga el Lenovo en la prueba 2.
+La quinta de las [tareas de la fase 2](fase-2-tareas.md), [#43](https://github.com/V01D-RST/Alisio/issues/43): el gestor de servicios y la
+biblioteca del sistema, como dice la decisión [0013](adr/0013-servicios.md). El usuario ha aprobado el diseño de la cuarta: servicios,
+[drivers](adr/0014-drivers.md) y [archivos](adr/0015-archivos.md). Las tres primeras, [#37](https://github.com/V01D-RST/Alisio/issues/37),
+[#38](https://github.com/V01D-RST/Alisio/issues/38) y [#41](https://github.com/V01D-RST/Alisio/issues/41), están hechas a falta de lo que diga
+el Lenovo en la prueba 2.
 
 Las siguientes versiones las publica el usuario con un [flujo de GitHub Actions](pruebas/README.md). Su último paso, crear la versión,
 está sin probar hasta que lo lance por primera vez.
