@@ -185,7 +185,7 @@ pub fn call_anything(seed: u64, process: Handle, space: Handle) {
 /// Returns whether it did something.
 fn one_call(state: &mut State, number: u64, step: u32) -> bool {
     let kind = match number {
-        MAP | UNMAP | CREATE_PROCESS => Kind::Space,
+        MAP | UNMAP | CREATE_PROCESS | CLONE => Kind::Space,
         SIGNAL | CLEAR => Kind::Event,
         INTERRUPT => Kind::Thread,
         _ => Kind::Process,
@@ -199,7 +199,8 @@ fn one_call(state: &mut State, number: u64, step: u32) -> bool {
         1 => Rights::ALL.0.into(),
         _ => state.random.below(1 << 8),
     };
-    let access = state.random.one_of([1, 1, 3, 3, 5, 7]);
+    let when_cloned = state.random.one_of([0, 0, COPIED, COPIED, OMITTED, ZEROED, ZEROED + COPIED]);
+    let access = state.random.one_of([1, 1, 3, 3, 5, 7]) | when_cloned;
     let [first, second] = handles;
     let are_known = |rights: u64| rights <= Rights::ALL.0.into();
     let as_rights = |rights: u64| Rights(rights as u32);
@@ -220,12 +221,15 @@ fn one_call(state: &mut State, number: u64, step: u32) -> bool {
         }
         CREATE_SPACE => ([0; 6], Ok(())),
         MAP => {
-            let expected = if !are_known(access) {
+            let rights = access & u64::from(Rights::ALL.0);
+            let expected = if ![0, COPIED, OMITTED, ZEROED].contains(&(access - rights)) {
                 Err(Error::BAD_ARGUMENT)
             } else if address.checked_add(size).is_none() {
                 Err(Error::BAD_ADDRESS)
             } else {
-                let needed = as_rights(access).and(Rights::READ);
+                let is_copied = access - rights == COPIED;
+                let needed = as_rights(rights).and(Rights::READ);
+                let needed = if is_copied { needed.without(Rights::WRITE) } else { needed };
                 let space = state.check(first, &[Kind::Space], Rights::CONTROL);
                 space.and_then(|()| state.check(second, &[Kind::Memory], needed))
             };
@@ -235,7 +239,9 @@ fn one_call(state: &mut State, number: u64, step: u32) -> bool {
             ([first, address, size, 0, 0, 0], Err(Error::BAD_ADDRESS))
         }
         UNMAP => ([first, address, size, 0, 0, 0], state.check(first, &[Kind::Space], Rights::CONTROL)),
-        CREATE_PROCESS => ([first, 0, 0, 0, 0, 0], state.check(first, &[Kind::Space], Rights::CONTROL)),
+        CREATE_PROCESS | CLONE => {
+            ([first, 0, 0, 0, 0, 0], state.check(first, &[Kind::Space], Rights::CONTROL))
+        }
         START_THREAD if offset > BACKGROUND => {
             ([first, address, size, 0, second, offset], Err(Error::BAD_ARGUMENT))
         }
@@ -270,7 +276,7 @@ fn one_call(state: &mut State, number: u64, step: u32) -> bool {
             MAP | UNMAP => [Error::BAD_ARGUMENT, Error::BAD_ADDRESS].contains(&error),
             START_THREAD => error == Error::ENDED,
             // Too much, or too many programs with memory at the same time.
-            CREATE_MEMORY => error == Error::OUT_OF_MEMORY,
+            CREATE_MEMORY | CLONE => error == Error::OUT_OF_MEMORY,
             _ => false,
         },
     };
@@ -292,7 +298,7 @@ fn one_call(state: &mut State, number: u64, step: u32) -> bool {
             }
         }
         CREATE_MEMORY => state.add(value, Kind::Memory, first_rights::MEMORY),
-        CREATE_SPACE => state.add(value, Kind::Space, first_rights::SPACE),
+        CREATE_SPACE | CLONE => state.add(value, Kind::Space, first_rights::SPACE),
         CREATE_PROCESS => state.add(value, Kind::Process, first_rights::PROCESS),
         START_THREAD => {
             state.add(value, Kind::Thread, first_rights::THREAD);
@@ -669,7 +675,10 @@ extern "sysv64" fn call_without_end(seed: u64, _: u64) -> ! {
                 [word, 7, 4, random.below(2) | random.below(3) << 32, WORDS.address(random.below(2)), 0]
             }
             CREATE_MEMORY => [size, 0, 0, 0, 0, 0],
-            MAP => [first, address, second, 0, size.min(4 * PAGE), access],
+            MAP => {
+                let access = access | random.one_of([0, COPIED, COPIED, ZEROED]);
+                [first, address, second, 0, size.min(4 * PAGE), access]
+            }
             UNMAP => [first, address, size, 0, 0, 0],
             START_THREAD => [first, HERE, 0, 0, if size > 300 * PAGE { second } else { 0 }, random.below(2)],
             _ => [first, 0, 0, 0, 0, 0],
@@ -678,7 +687,7 @@ extern "sysv64" fn call_without_end(seed: u64, _: u64) -> ! {
         let answer = unsafe { call(number, arguments) };
         let Ok(value) = answer else { continue };
         match number {
-            COPY | CREATE_MEMORY | CREATE_SPACE | CREATE_PROCESS | START_THREAD | CREATE_EVENT => {
+            COPY | CREATE_MEMORY | CREATE_SPACE | CREATE_PROCESS | START_THREAD | CREATE_EVENT | CLONE => {
                 keep(&mut random, Handle(value as u32));
             }
             CREATE_CHANNEL => {

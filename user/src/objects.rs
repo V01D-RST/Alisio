@@ -55,6 +55,12 @@ pub fn create_space() -> Result<Handle, Error> {
     unsafe { call(CREATE_SPACE, []) }.map(to_handle)
 }
 
+/// See [`CLONE`].
+pub fn clone_space(space: Handle) -> Result<Handle, Error> {
+    // SAFETY: nobody sees it yet, and nothing changes in the first one.
+    unsafe { call(CLONE, [space.0.into()]) }.map(to_handle)
+}
+
 /// It never goes over something else.
 pub fn map(
     space: Handle,
@@ -64,7 +70,21 @@ pub fn map(
     size: u64,
     access: Rights,
 ) -> Result<(), Error> {
-    let arguments = [space.0.into(), address, memory.0.into(), offset, size, access.0.into()];
+    map_as(0, space, address, memory, offset, size, access)
+}
+
+/// The same, with [`COPIED`], [`OMITTED`] or [`ZEROED`].
+pub fn map_as(
+    kind: u64,
+    space: Handle,
+    address: u64,
+    memory: Handle,
+    offset: u64,
+    size: u64,
+    access: Rights,
+) -> Result<(), Error> {
+    let access = kind | u64::from(access.0);
+    let arguments = [space.0.into(), address, memory.0.into(), offset, size, access];
     // SAFETY: only what was not there changes.
     unsafe { call(MAP, arguments) }.map(drop)
 }

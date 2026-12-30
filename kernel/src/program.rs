@@ -17,7 +17,7 @@ use alisio_kcore::cpu::Feature;
 use crate::console::println;
 use crate::memory::Room;
 use crate::process::{Ending, Name, Process};
-use crate::space::{self, Memory, Space};
+use crate::space::{self, Memory, Space, WhenCloned};
 use crate::{cpus, interrupts, memory};
 
 /// What the CPU must have. All those of the last ten years do.
@@ -251,7 +251,7 @@ impl Program {
         for Part { addresses, contents, rights } in parts {
             let mut memory = Memory::new(addresses.end - addresses.start)?;
             memory.fill(contents);
-            space.map(addresses, &Arc::new(memory), 0, rights)?;
+            space.map(addresses, &Arc::new(memory), 0, rights, WhenCloned::Shared)?;
         }
         let registers = Registers { rip: elf.entry(), rsp: STACK_END, rdi: argument, ..Registers::default() };
         let space = Arc::new(space);

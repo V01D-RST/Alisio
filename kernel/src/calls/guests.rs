@@ -5,7 +5,7 @@ use core::slice;
 use alisio_abi::program::*;
 use alisio_arch::cpu::can_exist;
 use alisio_arch::gateway::{self, Stop};
-use alisio_kcore::exception::PAGE_FAULT;
+use alisio_kcore::exception::{PAGE_FAULT, is_write_to_protected};
 
 use super::{Answer, Caller};
 use crate::interrupts;
@@ -30,7 +30,7 @@ impl Caller<'_> {
 
         let Self { process, view, thread } = self;
         let mut bases = [guest.fs_base, guest.gs_base];
-        let reason = view.run_guest(&mut bases, |resume| {
+        let reason = view.run_guest(&mut bases, |space, resume| {
             loop {
                 if process.is_ending() || thread.waiter.take_interruption() {
                     return Reason::INTERRUPT;
@@ -39,6 +39,8 @@ impl Caller<'_> {
                 match vector {
                     gateway::CALL => return Reason::CALL,
                     vector if interrupts::is_interrupt(vector) => (),
+                    PAGE_FAULT
+                        if is_write_to_protected(error_code) && space.allow_write(fault_address).is_ok() => {}
                     vector => {
                         // Otherwise it is from before, perhaps of another program.
                         let fault_address = if vector == PAGE_FAULT { fault_address } else { 0 };

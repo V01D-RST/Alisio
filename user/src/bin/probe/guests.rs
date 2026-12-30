@@ -18,30 +18,32 @@ use crate::objects::{HERE, PAGE, RW, RX, code};
 use crate::team::{MS, sleep, soon};
 
 /// Where Linux puts what its programs have, more or less.
-const CODE: u64 = 0x40_0000;
-const DATA: u64 = 0x60_0000;
+pub const CODE: u64 = 0x40_0000;
+pub const DATA: u64 = 0x60_0000;
 /// Another entry in the root of the page tables.
 const FAR: u64 = 0x5555_0000_0000;
 /// Nothing of this program.
 const NOTHING: u64 = 0x3333_0000_0000;
 
 /// For what this program needs of its own.
-const WINDOW: u64 = UPPER_PART.start + 0x5000_0000;
+pub const WINDOW: u64 = UPPER_PART.start + 0x5000_0000;
 const DATA_WINDOW: u64 = UPPER_PART.start + 0x6000_0000;
 
-const PAGE_FAULT: u64 = 14;
+pub const PAGE_FAULT: u64 = 14;
 
 // What a program can do. All of it works wherever it is copied to.
 global_asm!(
     ".pushsection .text.guest, \"ax\", @progbits",
-    ".globl guest_code, guest_load, guest_store, guest_jump, guest_count, guest_flags, guest_segments",
-    ".globl guest_set_segments, guest_set_vectors, guest_vectors, guest_undefined, guest_code_end",
+    ".globl guest_code, guest_load, guest_store, guest_jump, guest_count, guest_add, guest_flags",
+    ".globl guest_segments, guest_set_segments, guest_set_vectors, guest_vectors, guest_undefined",
+    ".globl guest_code_end",
     "guest_code:",
     "2: syscall; jmp 2b",
     "guest_load: mov rax, [rdi]; jmp 2b",
     "guest_store: mov [rdi], rax; jmp 2b",
     "guest_jump: jmp rdi",
     "guest_count: lock inc qword ptr [rdi]; jmp guest_count",
+    "guest_add: lock inc qword ptr [rdi]; dec rax; jnz guest_add; jmp 2b",
     "guest_flags: pushfq; pop rax; jmp 2b",
     "guest_segments: rdfsbase rax; rdgsbase rdx; mov rsi, fs:[0]; mov rdi, gs:[0]; jmp 2b",
     "guest_set_segments: wrfsbase rax; wrgsbase rdx; jmp 2b",
@@ -58,6 +60,7 @@ unsafe extern "C" {
     static guest_store: u8;
     static guest_jump: u8;
     static guest_count: u8;
+    static guest_add: u8;
     static guest_flags: u8;
     static guest_segments: u8;
     static guest_set_segments: u8;
@@ -79,18 +82,18 @@ fn after_call() -> u64 {
     CODE + 2
 }
 
-fn read(address: u64) -> u64 {
+pub fn read(address: u64) -> u64 {
     // SAFETY: whoever calls this knows what is there, or wants to end.
     unsafe { (address as *const u64).read_volatile() }
 }
 
-fn write(address: u64, value: u64) {
+pub fn write(address: u64, value: u64) {
     // SAFETY: as above.
     unsafe { (address as *mut u64).write_volatile(value) }
 }
 
 /// A space for a program, with its code and a page of `data`.
-fn create_program(own_space: Handle, data: Handle) -> Handle {
+pub fn create_program(own_space: Handle, data: Handle) -> Handle {
     let [start, end] = [&raw const guest_code, &raw const guest_code_end];
     let memory = create_memory(PAGE).expect("there is memory");
     map(own_space, WINDOW, memory, 0, PAGE, RW).expect("nothing uses these addresses");
@@ -107,17 +110,17 @@ fn create_program(own_space: Handle, data: Handle) -> Handle {
 }
 
 /// One of the threads of a program.
-struct Machine {
-    space: Handle,
-    guest: Guest,
+pub struct Machine {
+    pub space: Handle,
+    pub guest: Guest,
 }
 
 impl Machine {
-    fn new(space: Handle) -> Self {
+    pub fn new(space: Handle) -> Self {
         Self { space, guest: Guest::default() }
     }
 
-    fn enter(&mut self) -> Reason {
+    pub fn enter(&mut self) -> Reason {
         // SAFETY: the threads here only have code, stacks and statics, which are above.
         unsafe { enter(self.space, &mut self.guest) }.expect("it is right")
     }
@@ -136,15 +139,28 @@ impl Machine {
         self.guest.registers.rax
     }
 
-    fn load(&mut self, address: u64) -> u64 {
+    pub fn load(&mut self, address: u64) -> u64 {
         self.ask(at!(guest_load), 0, address)
     }
 
-    fn store(&mut self, address: u64, value: u64) {
+    pub fn store(&mut self, address: u64, value: u64) {
         self.ask(at!(guest_store), value, address);
     }
 
+    /// Adds 1 in `address`, that many times.
+    pub fn add(&mut self, address: u64, times: u64) {
+        self.ask(at!(guest_add), times, address);
+    }
+
     /// Its vector, its error code and its address, for what ends in a mistake.
+    pub fn fail_to_load(&mut self, address: u64) -> (u64, u64, u64) {
+        self.fail(at!(guest_load), address)
+    }
+
+    pub fn fail_to_store(&mut self, address: u64) -> (u64, u64, u64) {
+        self.fail(at!(guest_store), address)
+    }
+
     fn fail(&mut self, place: u64, rdi: u64) -> (u64, u64, u64) {
         assert_eq!(self.go(place, 0, 0, rdi), Reason::FAULT, "{:x?}", self.guest);
         (self.guest.vector, self.guest.error_code, self.guest.fault_address)

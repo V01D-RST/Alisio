@@ -31,7 +31,7 @@ use shared::{Key, Shared};
 /// What the kernel does for this, with everything locked.
 pub trait World {
     /// What a word has now.
-    fn read(&self, place: u64, size: WordSize) -> u64;
+    fn read(&self, word: Word, place: u64, size: WordSize) -> u64;
     /// It must look at [`Waits::finish`].
     fn wake(&mut self, thread: ThreadId);
     fn set_importance(&mut self, thread: ThreadId, importance: Importance);
@@ -427,7 +427,7 @@ impl<O: Carried, W: World> Waits<O, W> {
             return Some(Outcome::Interrupted);
         }
         let is_different = |entry: &Entry<O>| match &entry.element {
-            Element::Same { place, size, value, .. } => self.world.read(*place, *size) != *value,
+            Element::Same { word, place, size, value, .. } => self.world.read(*word, *place, *size) != *value,
             element => self.is_ready(element),
         };
         let ready = match mode {
@@ -600,7 +600,7 @@ impl<O: Carried, W: World> Waits<O, W> {
         owner: Owner<O>,
     ) -> Result<(usize, usize), Changed> {
         let Element::Same { word: from, place, size, value, .. } = *from else { panic!("it is not a word") };
-        if self.world.read(place, size) != value {
+        if self.world.read(from, place, size) != value {
             return Err(Changed);
         }
         let (woken, first) = self.wake_first(from, wake);

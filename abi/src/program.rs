@@ -58,7 +58,8 @@ pub const CREATE_MEMORY: u64 = 5;
 pub const CREATE_SPACE: u64 = 6;
 /// Space [CONTROL], address, memory [READ and those of the access], offset in it, size, access.
 /// The access is some of READ, WRITE and EXECUTE. The first one must be there, and the other two
-/// cannot be together.
+/// cannot be together. It can also have one of [`COPIED`], [`OMITTED`] and [`ZEROED`]: without them,
+/// the copies of the space see the same memory.
 pub const MAP: u64 = 7;
 /// Space [CONTROL], address, size. Afterwards there is nothing there, even if there was not.
 pub const UNMAP: u64 = 8;
@@ -139,11 +140,25 @@ pub const INTERRUPT: u64 = 26;
 /// them last left them, so a translator must not use them, or keep them somewhere.
 pub const ENTER: u64 = 27;
 
+/// Space [CONTROL]. Gives another `Space`, which has the same: see [`COPIED`], [`OMITTED`] and
+/// [`ZEROED`]. If somebody changes something at the same time, the new one can have it or not.
+pub const CLONE: u64 = 28;
+
 /// The highest number.
-pub const LAST_CALL: u64 = ENTER;
+pub const LAST_CALL: u64 = CLONE;
 
 /// For [`START_THREAD`]: work that nobody is waiting for.
 pub const BACKGROUND: u64 = 1;
+/// For [`MAP`]: what is written there is only for this space, and from [`CLONE`] on, each copy also
+/// has its own. The memory does not change, so WRITE is not needed for it. While nobody writes in a
+/// page, there is only one of it, and that is when it can still show what others write in the memory.
+///
+/// Without memory for another page, whoever writes there fails.
+pub const COPIED: u64 = 1 << 8;
+/// For [`MAP`]: the copies of the space have nothing there.
+pub const OMITTED: u64 = 2 << 8;
+/// For [`MAP`]: the copies of the space have new memory there, full of zeros.
+pub const ZEROED: u64 = 3 << 8;
 /// For [`CREATE_EVENT`]: it is active until [`CLEAR`], so everybody can see it.
 pub const MANUAL: u64 = 1;
 /// For [`WAKE`]: the first thread that wakes up. It cannot be a handle.

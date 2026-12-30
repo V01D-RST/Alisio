@@ -30,7 +30,7 @@ impl Layout {
         let end = regions.iter().filter(|r| r.kind.is_ram()).map(MemoryRegion::end).max()?;
         let span = usize::try_from(end / PAGE_SIZE).ok().filter(|span| *span <= FreeSet::MAX_LIMIT)?;
         let mut layout = Self { address: 0, pages: 0, span };
-        layout.pages = (layout.words() as u64 * 8).div_ceil(PAGE_SIZE);
+        layout.pages = (layout.words() as u64 * 8 + span as u64 * 4).div_ceil(PAGE_SIZE);
         let size = layout.pages * PAGE_SIZE;
         // At the end of the last region with room, away from the scarce low memory.
         let region =
@@ -39,7 +39,12 @@ impl Layout {
         Some(layout)
     }
 
-    /// Size of the storage for [`PageAllocator::new`].
+    /// Address and length of the storage for [`PageUsers`](crate::page_users::PageUsers).
+    pub fn users(&self) -> (u64, usize) {
+        (self.address + self.words() as u64 * 8, self.span)
+    }
+
+    /// Size of the storage for [`PageAllocator::new`], which is at the beginning.
     pub fn words(&self) -> usize {
         let free: usize = (0..=MAX_ORDER).map(|order| FreeSet::words(self.span >> order)).sum();
         self.span.div_ceil(64) + free
@@ -399,7 +404,10 @@ mod tests {
         usable_bytes(regions).unwrap();
         let layout = Layout::new(regions).unwrap();
         let mut storage = vec![!0; layout.words()];
-        assert!(storage.len() * 8 <= (layout.pages * PAGE_SIZE) as usize);
+        let (users, count) = layout.users();
+        assert_eq!(users, layout.address + storage.len() as u64 * 8);
+        assert!(users + count as u64 * 4 <= layout.address + layout.pages * PAGE_SIZE);
+        assert!(regions.iter().filter(|r| r.kind.is_ram()).all(|r| r.end() <= count as u64 * PAGE_SIZE));
         let mut model = Model::new(regions, &layout);
         let total = model.count(Page::Free);
         PageAllocator::new(regions, &layout, &mut storage);
@@ -464,7 +472,8 @@ mod tests {
                 ));
                 at += pages;
             }
-            map.push(MemoryRegion::new(at.max(256) * PAGE_SIZE, 8, U)); // room for the bookkeeping
+            // Room for the bookkeeping, which takes less than 8 bytes for each page.
+            map.push(MemoryRegion::new(at.max(256) * PAGE_SIZE, 8 + at / 512, U));
             exercise(&map, &mut random, 500);
         }
     }

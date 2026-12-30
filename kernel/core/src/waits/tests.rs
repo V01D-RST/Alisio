@@ -27,7 +27,7 @@ struct Fake {
 }
 
 impl World for Fake {
-    fn read(&self, place: u64, _: WordSize) -> u64 {
+    fn read(&self, _: Word, place: u64, _: WordSize) -> u64 {
         self.memory.get(&place).copied().unwrap_or(0)
     }
     fn wake(&mut self, thread: ThreadId) {

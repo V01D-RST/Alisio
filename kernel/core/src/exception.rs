@@ -24,6 +24,11 @@ const INSTRUCTION_FETCH: u64 = 1 << 4;
 const DOUBLE_FAULT: u64 = 8;
 pub const PAGE_FAULT: u64 = 14;
 
+/// Whether a page fault with this error code was a write where there was a page that does not allow it.
+pub fn is_write_to_protected(error_code: u64) -> bool {
+    error_code & (PRESENT | WRITE | RESERVED_BIT) == PRESENT | WRITE
+}
+
 /// Shows the cause on one line.
 impl fmt::Display for Exception {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {

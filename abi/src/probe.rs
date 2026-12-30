@@ -56,6 +56,8 @@ pub const FAILURES: u64 = 16;
 
 /// Runs programs of another system, with code that only knows how to do a few things.
 pub const GUESTS: u64 = 17;
+/// Makes copies of a space, and checks what each one has.
+pub const CLONES: u64 = 18;
 
 /// From here on, what the program does when it is a child of itself.
 pub const CHILDREN: u64 = 100;

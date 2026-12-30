@@ -13,7 +13,7 @@ use alisio_abi::boot::PAGE_SIZE;
 use alisio_abi::program::*;
 use system::guests::enter;
 use system::messages::{answer, ask, receive, receive_own};
-use system::objects::{close, create_memory, create_space, map, unmap};
+use system::objects::{clone_space, close, create_memory, create_space, map, map_as, unmap};
 use system::threads::{self, Own, Team};
 use system::waits::{after, create_event, now, signal, wait_any, wait_for};
 use system::{call, log};
@@ -43,6 +43,8 @@ fn main(cpus: u64, channel: Handle) -> u32 {
     let nothing = || unsafe { call(LAST_CALL + 1, []) };
     let one_call = fastest(|| _ = nothing());
     log!("measured: call {one_call} ns, guest call {} ns", guest_call(own.space));
+    let (clone, first_write) = clone_of(own.space);
+    log!("measured: clone {clone} ns, first write {first_write} ns");
     let mut team = Team::new(own.process, own.space, 2 * cpus);
     let (one_switch, message) = with_partner(&mut team, peer);
     log!("measured: idle switch {one_switch} ns, idle message {message} ns");
@@ -107,6 +109,37 @@ fn guest_call(own_space: Handle) -> u64 {
     // SAFETY: this program has nothing below its part of the addresses.
     let result = fastest(|| assert_eq!(unsafe { enter(space, &mut guest) }, Ok(Reason::CALL)));
     [space, memory].into_iter().for_each(|handle| close(handle).expect("it is open"));
+    result
+}
+
+/// How long it takes to copy a space with [`COPIED_PAGES`] that each copy has for itself, and then to
+/// write for the first time in one of them, while the copy is there.
+fn clone_of(own_space: Handle) -> (u64, u64) {
+    const COPIED_PAGES: u64 = 256;
+    const SIZE: u64 = COPIED_PAGES * PAGE_SIZE;
+    // Below that, it only sees the program of `guest_call`.
+    const PLACE: u64 = UPPER_PART.start + 0x1000_0000;
+    const ATTEMPTS: u32 = 20;
+    let memory = create_memory(SIZE).expect("there is memory");
+    let access = Rights::READ.and(Rights::WRITE);
+    map_as(COPIED, own_space, PLACE, memory, 0, SIZE, access).expect("nothing is there");
+    close(memory).expect("it is open");
+    let attempt = |_| {
+        let start = now();
+        let copy = clone_space(own_space).expect("there is memory");
+        let copied = now();
+        for page in 0..COPIED_PAGES {
+            // SAFETY: it is there, and nothing else uses it.
+            unsafe { ((PLACE + page * PAGE_SIZE) as *mut u64).write_volatile(page) };
+        }
+        let written = now();
+        close(copy).expect("it is open");
+        (copied - start, (written - copied) / COPIED_PAGES)
+    };
+    let best = |best: (u64, u64), new: (u64, u64)| (best.0.min(new.0), best.1.min(new.1));
+    let result = (0..ATTEMPTS).map(attempt).reduce(best).expect("there are several");
+    // SAFETY: nobody uses it any more.
+    unsafe { unmap(own_space, PLACE, SIZE) }.expect("it is there");
     result
 }
 

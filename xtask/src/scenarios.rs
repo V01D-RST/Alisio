@@ -104,6 +104,8 @@ const BOOT: Scenario = Scenario {
         "init: it ended when nobody needed it",
         "measured: call ",
         " ns, guest call ",
+        "measured: clone ",
+        " ns, first write ",
         "measured: idle switch ",
         " ns, idle message ",
         "measured: switch ",
@@ -155,6 +157,13 @@ const GUESTS_DONE: &[&str] = &[
     "probe: self-test: this was written by another program",
     "probe: self-test: programs of another system only saw what is theirs, and only this one heard them",
     "self-test: programs of another system left nothing behind",
+    "boot complete",
+];
+
+const CLONES_DONE: &[&str] = &[
+    "self-test: only the pages where somebody writes are copied",
+    "probe: self-test: each copy only had what it should",
+    "self-test: copies left nothing behind",
     "boot complete",
 ];
 
@@ -858,6 +867,18 @@ const SCENARIOS: &[Scenario] = &[
         name: "a program can run those of another system, with the kernel in sight",
         cmdline: "test=program-guests protection=none",
         output: GUESTS_DONE,
+        ..PROGRAM
+    },
+    Scenario {
+        name: "each copy of a space only has what it should, with the kernel hidden",
+        cmdline: "test=program-clones protection=all",
+        output: CLONES_DONE,
+        ..PROGRAM
+    },
+    Scenario {
+        name: "each copy of a space only has what it should, with the kernel in sight",
+        cmdline: "test=program-clones protection=none",
+        output: CLONES_DONE,
         ..PROGRAM
     },
     Scenario {

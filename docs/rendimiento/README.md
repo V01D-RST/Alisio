@@ -31,6 +31,8 @@ medio milisegundo, y de 20 grupos, el más rápido: a los otros los ha molestado
 | `kernel` | Desde que empieza el kernel hasta que carga el primer programa. |
 | `call` | Entrar en el kernel y volver, sin hacer nada más. |
 | `guest call` | Lo mismo para un programa de otro sistema: llama, su traductor lo recibe y, sin hacer nada más, deja que siga. |
+| `clone` | Copiar un espacio con 1 MiB que la copia tendrá para sí: 256 páginas que se comparten hasta que alguien escriba. |
+| `first write` | Escribir por primera vez en una de esas páginas, que entonces se copia. |
 | `switch` | Pasar de un hilo a otro del mismo programa en la misma CPU. Incluye una llamada para despertar al otro y otra para esperar. Las demás CPU están ocupadas. |
 | `message` | Preguntar a otro programa y recibir la respuesta, con 8 bytes en cada mensaje: ida y vuelta. Las demás CPU están ocupadas. |
 | `idle switch`, `idle message` | Lo mismo con las demás CPU libres. Si el kernel usa otra, hay que despertarla. |

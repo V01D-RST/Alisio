@@ -304,7 +304,7 @@ impl Process {
                     }
                 }
                 vector if interrupts::is_interrupt(vector) => (),
-                PAGE_FAULT if view.complete(fault_address) => (),
+                PAGE_FAULT if view.solve(fault_address, stop.error_code) => (),
                 vector => {
                     let error_code = stop.error_code;
                     let cause = Exception { vector, error_code, fault_address, stack_guard: 0..0 };

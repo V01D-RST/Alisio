@@ -10,6 +10,7 @@ use alloc::sync::Arc;
 use alisio_abi::program::{ADDRESSES, Error, UPPER_PART};
 use alisio_arch::cpu;
 use alisio_arch::gateway::{Registers, Stop};
+use alisio_kcore::exception::is_write_to_protected;
 use alisio_kcore::waits::Word;
 
 use crate::memory::{HALF, direct_map, free_page};
@@ -68,26 +69,36 @@ impl View {
     }
 
     /// Runs the program that this looks at, with its own segments: `job` lets it run as many times as
-    /// it wants. Meanwhile, `bases` are the segments of this one.
+    /// it wants, and it gets its space. Meanwhile, `bases` are the segments of this one.
     pub fn run_guest<R>(
         &mut self,
         bases: &mut [u64; 2],
-        job: impl FnOnce(&mut dyn FnMut(&mut Registers) -> (Stop, u64)) -> R,
+        job: impl FnOnce(&Space, &mut dyn FnMut(&mut Registers) -> (Stop, u64)) -> R,
     ) -> R {
         let guest = self.guest.as_ref().expect("there is one after `look_at`");
         let spaces = [self.own.id(), guest.space.id()];
         // SAFETY: as in `look_at`, and the tables go on until this returns.
         unsafe { Presence::change(self.presence, guest.space.root(), spaces, Some(bases)) };
         // SAFETY: as in `resume`.
-        let result = job(&mut |registers| unsafe { Presence::resume(self.presence, registers) });
+        let result =
+            job(&guest.space, &mut |registers| unsafe { Presence::resume(self.presence, registers) });
         // SAFETY: as above.
         unsafe { Presence::change(self.presence, guest.root.0, spaces, Some(bases)) };
         result
     }
 
-    /// After a page fault of the program of this process. Whether it was only because the tables did
-    /// not know about something that one of the spaces has.
-    pub fn complete(&mut self, address: u64) -> bool {
+    /// After a page fault of the program of this process. Whether it can try again, because one of the
+    /// spaces does let it do that.
+    pub fn solve(&mut self, address: u64, error_code: u64) -> bool {
+        if is_write_to_protected(error_code) {
+            self.space_with(address, 1).is_ok_and(|space| space.allow_write(address).is_ok())
+        } else {
+            self.complete(address)
+        }
+    }
+
+    /// Whether the tables did not know about something that one of the spaces may have there.
+    fn complete(&mut self, address: u64) -> bool {
         let Some(guest) = &self.guest else { return false };
         if !ADDRESSES.contains(&address) {
             return false;
