@@ -132,6 +132,8 @@ manual le permite recordar.
 En la tarea 8: la pantalla y el teclado PS/2, con sus puertos y con su interrupción, que también pasa por la IOMMU. Lo explica la
 [0016](0016-consola-y-teclado.md). Son los primeros drivers de la imagen publicada.
 
+En la tarea 10: el controlador USB, y los dispositivos que van y vienen detrás de él. Lo explica la [0018](0018-usb.md).
+
 **Nada de esto se ha probado en hardware real.**
 
 | Qué falta | Cuándo |

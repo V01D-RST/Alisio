@@ -23,12 +23,16 @@ pub struct Entry {
     pub kind: Kind,
     /// The services that it can use. For any other, it does not even know that they exist.
     pub uses: &'static [Name],
-    /// Whether it gets what is needed to write in the log of the kernel, and to read it.
+    /// Whether it gets what is needed to write in the log of the kernel, to read it, and to know that `init` has
+    /// written there.
     pub writes_log: bool,
     /// Whether it can start others, with a part of what it has: see [`children`](crate::children).
     pub starts_programs: bool,
     /// Whether it can ask what is running, end it, and restart the computer: see [`super::requests`].
     pub asks_init: bool,
+    /// Whether it finds devices behind the one that it drives. It tells `init`, which looks for who drives them
+    /// in this table (docs/adr/0018).
+    pub finds_devices: bool,
     /// The devices that it drives: there is one program for each, and none if there are not any. If several
     /// know the same device, it is for the first one in the table. See [`super::drivers`].
     pub drives: Option<Which>,
@@ -48,6 +52,7 @@ impl Entry {
             writes_log: false,
             starts_programs: false,
             asks_init: false,
+            finds_devices: false,
             drives: None,
             limits: Limits { memory: 4 << 20, threads: 4 },
         }
@@ -55,8 +60,10 @@ impl Entry {
 
     /// How many things it gets, besides what every program has. A device or the archive may be missing.
     fn given(&self) -> usize {
-        let others = [self.writes_log, self.starts_programs, self.asks_init, self.drives.is_some()];
-        self.uses.len() + others.into_iter().filter(|is_given| *is_given).count()
+        let has_init = self.asks_init || self.finds_devices;
+        let others = [self.starts_programs, has_init, self.drives.is_some()];
+        let for_log = if self.writes_log { 2 } else { 0 };
+        self.uses.len() + for_log + others.into_iter().filter(|is_given| *is_given).count()
     }
 }
 
@@ -187,6 +194,9 @@ mod tests {
         ] {
             assert_eq!(with(entry), Err(TableError::TooManyUses(X)));
         }
+        let all_but_one = once(X, USED.split_at(Given::MAX - 1).0);
+        assert_eq!(with(Entry { starts_programs: true, ..all_but_one }), Ok(()));
+        assert_eq!(with(Entry { writes_log: true, ..all_but_one }), Err(TableError::TooManyUses(X)));
     }
 
     #[test]

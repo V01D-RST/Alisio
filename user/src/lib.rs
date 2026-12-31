@@ -27,6 +27,7 @@ pub mod services;
 pub mod shell;
 pub mod text;
 pub mod threads;
+pub mod usb;
 pub mod waits;
 
 /// Defines where the program starts: a function that takes the number and the handle that it was

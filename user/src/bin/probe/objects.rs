@@ -13,7 +13,10 @@ use system::{call, exit, log};
 
 use crate::failures::{self, FAILS};
 use crate::team::{close_all, soon};
-use crate::{built_in, console, devices, drivers, family, groups, load, messages, requests, services, waits};
+use crate::{
+    built_in, console, devices, drivers, family, finders, groups, load, messages, requests, services, usb,
+    waits,
+};
 
 /// Exits at once, with the detail as its code.
 pub const EXITS: u64 = CHILDREN;
@@ -69,7 +72,9 @@ pub fn be_a_child(what: u64, detail: u64, given: Handle) {
         groups::BUSY => groups::be_busy(detail, given),
         services::COUNTS..=services::WRITES_A_LITTLE
         | services::FOLLOWS_THE_LOG
-        | services::FOLLOWS_THE_LOG_TO_THE_END => services::be_one(what, given),
+        | services::FOLLOWS_THE_LOG_TO_THE_END
+        | services::ENDS_QUIETLY
+        | services::FOLLOWS_WHAT_ONE_SAYS => services::be_one(what, given),
         devices::DRIVES => devices::drive(detail, given),
         built_in::DRIVES_BUILT_IN => built_in::drive(detail, given),
         console::READS_LINES
@@ -81,6 +86,10 @@ pub fn be_a_child(what: u64, detail: u64, given: Handle) {
             family::be_one(what, given)
         }
         requests::ASKS_INIT => requests::ask_init(given),
+        finders::FINDS_DEVICES => finders::find_devices(given),
+        finders::DRIVES_A_TOY => finders::be_a_toy(given),
+        usb::ABUSES_USB => usb::abuse(given),
+        usb::WAITS_FOR_THE_DRIVER => usb::wait_for_the_driver(given),
         drivers::SERVES..=drivers::FAILS_AT_ONCE => drivers::be_one(what, detail, given),
         _ => panic!("nobody knows how to be the child {what}"),
     }

@@ -19,6 +19,7 @@
 | [0015](0015-archivos.md) | Archivos: carpetas que se dan, mayúsculas, caché y qué se garantiza | Aceptada |
 | [0016](0016-consola-y-teclado.md) | Consola y teclado: quién convierte teclas en texto y quién dibuja | Aceptada |
 | [0017](0017-interprete-de-ordenes.md) | Intérprete de órdenes: quién arranca, quién termina y quién reinicia | Aceptada |
+| [0018](0018-usb.md) | USB: quién maneja cada parte y qué puede pedir un driver | Aceptada |
 
 Cada una recoge opciones, elección, motivo y qué nos haría cambiar de idea. Una decisión no se borra: se marca
 como sustituida y se enlaza la nueva.

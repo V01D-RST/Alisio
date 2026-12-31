@@ -8,7 +8,7 @@
 
 use core::fmt;
 use core::ptr::null_mut;
-use core::sync::atomic::{AtomicPtr, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering};
 
 use alisio_abi::program::*;
 
@@ -45,6 +45,7 @@ static MACHINE: AtomicU32 = AtomicU32::new(0);
 static DOOR: AtomicU32 = AtomicU32::new(0);
 static CONNECTION: AtomicU32 = AtomicU32::new(0);
 static NAME: AtomicPtr<Name> = AtomicPtr::new(null_mut());
+static HAS_WRITTEN: AtomicBool = AtomicBool::new(false);
 
 /// Only the first thing in a program: nobody can be writing.
 pub fn write_to(destination: Destination) {
@@ -69,6 +70,12 @@ macro_rules! log {
 
 pub fn write_line(arguments: fmt::Arguments) {
     let line = Text::<LONGEST>::of(arguments);
+    if cfg!(test) {
+        // There is no kernel of ours there.
+        #[cfg(test)]
+        std::println!("{}", line.as_str());
+        return;
+    }
     // If it cannot be written, there is nobody else to tell.
     _ = match DOOR.load(Ordering::Acquire) {
         0 => write_in_kernel(line.as_str()),
@@ -76,13 +83,21 @@ pub fn write_line(arguments: fmt::Arguments) {
     };
 }
 
+/// Whether this program has written in the log of the kernel without the service since the last time that this
+/// was asked.
+pub fn has_written() -> bool {
+    HAS_WRITTEN.swap(false, Ordering::AcqRel)
+}
+
 fn write_in_kernel(text: &str) -> Result<(), Error> {
     let machine = Handle(MACHINE.load(Ordering::Acquire));
     // SAFETY: it is null, or it comes from a reference that is valid for ever.
-    match unsafe { NAME.load(Ordering::Relaxed).as_ref() } {
+    let result = match unsafe { NAME.load(Ordering::Relaxed).as_ref() } {
         Some(name) => write(machine, name, text),
         None => write_as_it_is(machine, text),
-    }
+    };
+    HAS_WRITTEN.store(true, Ordering::Release);
+    result
 }
 
 /// Writes a line of somebody. `machine` is what is needed for that.

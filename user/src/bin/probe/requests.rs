@@ -3,16 +3,16 @@
 use alisio_abi::probe::*;
 use alisio_abi::program::*;
 use system::birth::{LOG_SERVICE, receive_own};
-use system::devices::Identity;
+use system::devices::{Connection, Identity};
 use system::doors::Failure;
 use system::log;
 use system::manager::requests::*;
 use system::manager::table::{Entry, Kind};
-use system::messages::{ask, send};
+use system::messages::{ask, create_channel, send};
 use system::names::Name;
 use system::objects::Owned;
 use system::server::{Event, Server};
-use system::waits::{create_event, now};
+use system::waits::{create_event, now, wait_for};
 
 use crate::family::HAS_A_DOOR;
 use crate::objects::EXITS;
@@ -156,6 +156,12 @@ fn lie(channel: Handle, init: &Init) {
             assert_eq!(letter.bytes(), refused.bytes());
         }
     }
+    // It has nothing to do with this program what devices there are.
+    let [its, own] = create_channel().expect("it fits").map(Owned::new);
+    let identity = Identity { connection: Connection::Usb, vendor: 1, model: 2, class: 3 };
+    init.tell_of(identity, its).expect("it listens");
+    assert_eq!(wait_for(ConditionKind::CLOSED, own.get(), soon()), Ok(()));
+    assert!(init.devices().all(|device| device.identity != identity));
     log!("self-test: init refuses what is not right");
 }
 

@@ -32,6 +32,14 @@ name = "keyboard"
 test = false
 
 [[bin]]
+name = "usb"
+test = false
+
+[[bin]]
+name = "usb-keyboard"
+test = false
+
+[[bin]]
 name = "shell"
 test = false
 

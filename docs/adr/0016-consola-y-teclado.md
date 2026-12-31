@@ -74,6 +74,9 @@ programa ──texto──▶ consola ──▶ pantalla
   `init` y `log`.
 - La consola pide a `log` «lo que venga después de aquí», y `log` responde una vez, cuando hay algo. Así, una consola lenta nunca tiene más de
   un trozo por leer, y nadie la espera. Solo ella puede pedirlo: ahí está lo que dicen todos los programas.
+- `init` escribe en el registro del kernel sin pasar por `log`, porque nunca espera a otro programa. Después avisa a `log` con un evento,
+  `NEWS`, que no se acumula por muchas veces que avise. Hasta la tarea 10 no lo hacía, y lo que decía `init` no salía en la consola hasta
+  que hablaba otro programa: se notó al desconectar un teclado USB.
 
 ## Qué está hecho
 
@@ -81,6 +84,8 @@ Todo lo anterior. En QEMU, una prueba teclea con las teclas que usaría una pers
 mayúsculas con tilde, `@`, `€`, correcciones en medio de la línea) y comprueba lo que recibe el programa y lo que se ve en la pantalla. Otra
 hace fallar el teclado y la consola mientras alguien escribe. El controlador se prueba además con uno simulado que exige lo que QEMU
 perdona: el orden de las órdenes y esperar antes de cada una.
+
+Desde la tarea 10, la consola también recibe teclas de los teclados USB: [0018](0018-usb.md).
 
 **Nada de esto se ha probado en hardware real.**
 

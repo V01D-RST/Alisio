@@ -4,21 +4,24 @@
 //! a program uses there is a door, which is a channel. The program has one side, and the service, the
 //! other one. The manager keeps a copy of the latter, which it never uses, so when a service fails the next
 //! one gets the same doors and its clients can call again.
+//!
+//! Some programs find devices behind the one that they drive, which can come and go (docs/adr/0018). They make
+//! the door for each one, and close it when the device is not there any more: see [`Found`].
 
 use core::{array, fmt, mem};
 
 use alisio_abi::program::*;
 
-use crate::birth::{DEVICE, First, Given, MACHINE};
-use crate::devices::{self, Identity};
+use crate::birth::{DEVICE, First, Given, MACHINE, NEWS};
+use crate::devices::{self, Identity, Which};
 use crate::groups::{OWN, look_at_machine, used};
 use crate::log;
 use crate::messages::{answer, create_channel, receive};
 use crate::names::Name;
 use crate::objects::{Owned, copy, kill, status};
 use crate::programs::{Child, Ending, StartError, Starter};
-use crate::server::{Order, give_door};
-use crate::waits::{now, on, until_any};
+use crate::server::{Order, give_door, is_of_use};
+use crate::waits::{create_event, now, on, signal, until_any, wait_for};
 
 pub mod drivers;
 mod failures;
@@ -29,6 +32,9 @@ use drivers::Drivers;
 use failures::Failures;
 use requests::{Answer, INIT, Request};
 use table::{Entry, Kind, MAX_ENTRIES, check, is_needed};
+
+/// How many devices can be there at the same time that the kernel does not know.
+const MAX_FOUND: usize = 64;
 
 /// What a program has to end in order, in nanoseconds.
 const TIME_TO_FINISH: u64 = 5_000_000_000;
@@ -46,19 +52,36 @@ enum State {
 }
 
 /// A device that has a driver.
-struct Driven {
-    device: Owned,
-    /// Which one it is for the kernel.
-    position: u64,
+enum Driven {
+    /// The kernel gives it, and this is which one it is there.
+    Given(Owned, u64),
+    /// Its place in [`Manager::found`].
+    Found(usize),
+}
+
+/// A device that another program has found.
+struct Found {
+    identity: Identity,
+    /// That of its driver. The other side is closed when the device is not there any more, or when nobody can
+    /// use it because whoever found it has failed.
+    door: Owned,
+    is_gone: bool,
+    /// Places in the table: who found it, and who drives it. If nobody can, maybe later.
+    finder: usize,
+    driver: Option<usize>,
 }
 
 struct Manager<'a> {
-    table: &'a [Entry],
-    /// What each one has to drive.
-    drivers: &'a Drivers<Driven>,
+    /// The table, and what each one has to drive.
+    drivers: Drivers<Driven>,
+    /// How many devices the kernel knows.
+    known: u64,
+    found: [Option<Found>; MAX_FOUND],
     starter: Starter<'a>,
     /// See [`LOG`].
     machine: Handle,
+    /// See [`NEWS`].
+    news: Owned,
     archive: Option<(Handle, u64)>,
     states: [State; MAX_ENTRIES],
     failures: [Failures; MAX_ENTRIES],
@@ -87,16 +110,20 @@ pub enum Outcome {
 pub fn run(table: &[Entry], starter: Starter, first: &First) -> Outcome {
     check(table).expect("the table must be right");
     let machine = first.machine;
-    let drivers = find_devices(table, machine);
-    let table = drivers.table();
+    let (drivers, known) = find_devices(table, machine);
     let can_start = |index: usize| index < table.len() && drivers.can_start(index);
+    let states = array::from_fn(|index| if can_start(index) { State::Waiting(0) } else { State::Over });
+    let names = fmt::from_fn(|f| drivers.table().iter().try_for_each(|entry| write!(f, " {}", entry.name)));
+    log!("starting{names}");
     let mut manager = Manager {
-        table,
-        drivers: &drivers,
+        drivers,
+        known,
+        found: [const { None }; _],
         starter,
         machine,
+        news: Owned::new(create_event(0).expect("nothing else has any memory yet")),
         archive: first.own.archive,
-        states: array::from_fn(|index| if can_start(index) { State::Waiting(0) } else { State::Over }),
+        states,
         failures: [Failures::default(); MAX_ENTRIES],
         doors: array::from_fn(|_| [const { None }; _]),
         requests: [const { None }; _],
@@ -104,21 +131,20 @@ pub fn run(table: &[Entry], starter: Starter, first: &First) -> Outcome {
         is_finishing: false,
         must_restart: false,
     };
-    log!("starting{}", fmt::from_fn(|f| table.iter().try_for_each(|entry| write!(f, " {}", entry.name))));
     while manager.advance() {
+        manager.tell_the_log();
         manager.wait();
     }
     if manager.must_restart { Outcome::Restart } else { Outcome::Done }
 }
 
-/// Gives each device to whoever knows how to drive it. The others stay as the firmware left them.
-fn find_devices(table: &[Entry], machine: Handle) -> Drivers<Driven> {
+/// Gives each device that the kernel knows to whoever knows how to drive it. The others stay as the firmware
+/// left them. Gives how many there are too.
+fn find_devices(table: &[Entry], machine: Handle) -> (Drivers<Driven>, u64) {
     let mut drivers = Drivers::new(table);
-    if table.iter().all(|entry| entry.drives.is_none()) {
-        return drivers;
-    }
-    for position in 0.. {
-        let device = match devices::find(machine, position) {
+    let mut count = 0;
+    loop {
+        let device = match devices::find(machine, count) {
             Ok(Some(device)) => device,
             Ok(None) => break,
             Err(error) => {
@@ -126,39 +152,60 @@ fn find_devices(table: &[Entry], machine: Handle) -> Drivers<Driven> {
                 break;
             }
         };
-        let Ok(identity) = Identity::of(device.get()) else { continue };
-        if let Some(name) = drivers.add(identity, Driven { device, position }) {
-            log!("{name} drives {identity}");
+        if let Ok(identity) = Identity::of(device.get())
+            && let Some(index) = drivers.add(identity, Driven::Given(device, count))
+        {
+            log!("{} drives {identity}", drivers.table()[index].name);
+        }
+        count += 1;
+    }
+    for (index, entry) in drivers.table().iter().enumerate() {
+        // Those that others find come later.
+        if !drivers.can_start(index) && !matches!(entry.drives, Some(Which::Interface(_))) {
+            log!("{} has nothing to drive", entry.name);
         }
     }
-    let table = drivers.table().iter().enumerate();
-    let idle = table.filter(|(index, _)| !drivers.can_start(*index));
-    idle.for_each(|(_, entry)| log!("{} has nothing to drive", entry.name));
-    drivers
+    (drivers, count)
 }
 
 impl Manager<'_> {
     /// Does all that can be done now. Returns whether there is something left for later.
     fn advance(&mut self) -> bool {
-        for index in 0..self.table.len() {
+        for index in 0..self.drivers.table().len() {
             self.look_at(index);
             self.attend(index);
         }
+        // The place that one leaves can be for another.
+        while (0..MAX_FOUND).any(|place| self.look_at_found(place)) {}
         let is_over = |index: usize| matches!(self.states[index], State::Over);
         let has_work = |(index, entry): (usize, &Entry)| entry.kind != Kind::Service && !is_over(index);
-        self.is_finishing |= !self.table.iter().enumerate().any(has_work);
+        self.is_finishing |= !self.drivers.table().iter().enumerate().any(has_work);
         if self.is_finishing {
             self.finish_those_that_nobody_needs();
         }
         !self.states.iter().all(|state| matches!(state, State::Over))
     }
 
+    /// Whoever follows the log sees at once what this has said: it does not use the service for that, because it
+    /// never waits for the others.
+    fn tell_the_log(&self) {
+        if log::has_written() {
+            _ = signal(self.news.get());
+        }
+    }
+
     /// Until something changes, or it is time to do something.
     fn wait(&self) {
-        let mut list = [Condition::default(); 2 * MAX_ENTRIES];
+        const MOST: usize = 2 * MAX_ENTRIES + MAX_FOUND;
+        const { assert!(MOST <= MAX_CONDITIONS, "it could not wait for all") };
+        let mut list = [Condition::default(); MOST];
         let mut count = 0;
         for channel in self.requests.iter().flatten() {
             list[count] = on(ConditionKind::MESSAGE, channel.get());
+            count += 1;
+        }
+        for found in self.found.iter().flatten().filter(|found| !found.is_gone) {
+            list[count] = on(ConditionKind::CLOSED, found.door.get());
             count += 1;
         }
         let mut limit = NEVER;
@@ -184,7 +231,7 @@ impl Manager<'_> {
             State::Waiting(at) if now >= *at => self.start(index),
             State::Running(child, limit) => match status(child.process.get()) {
                 Ok(Status::NOT_ENDED) if limit.is_some_and(|limit| now >= limit) => {
-                    log!("{} did not end in time", self.table[index].name);
+                    log!("{} did not end in time", self.drivers.table()[index].name);
                     self.leave(index, None);
                 }
                 Ok(Status::NOT_ENDED) | Err(_) => (),
@@ -194,6 +241,49 @@ impl Manager<'_> {
                 self.states[index] = next.map_or(State::Over, State::Waiting);
             }
             _ => (),
+        }
+    }
+
+    /// Gives a found device to whoever knows how to drive it, and ends that one when the device is not there.
+    /// Returns whether something has changed for others.
+    fn look_at_found(&mut self, place: usize) -> bool {
+        let Some(found) = &mut self.found[place] else { return false };
+        let is_new = !found.is_gone && is_closed(&found.door);
+        found.is_gone |= is_new;
+        match found.driver {
+            None if found.is_gone => {
+                self.found[place] = None;
+                true
+            }
+            None if self.is_finishing => false,
+            None => {
+                let Some(index) = self.drivers.add(found.identity, Driven::Found(place)) else {
+                    return false;
+                };
+                log!("{} drives {}", self.drivers.table()[index].name, found.identity);
+                found.driver = Some(index);
+                self.states[index] = State::Waiting(0);
+                // What happened to the last one with that name has nothing to do with this device.
+                (self.failures[index], self.starts[index]) = (Failures::default(), 0);
+                true
+            }
+            Some(index) if found.is_gone => {
+                // When all ends, whoever found it does it after its driver.
+                if is_new && !matches!(self.states[index], State::Over) {
+                    log!(
+                        "{} is not there any more, for {}",
+                        found.identity,
+                        self.drivers.table()[index].name
+                    );
+                }
+                let is_over = self.tell_to_finish(index);
+                if is_over {
+                    self.drivers.remove(index);
+                    self.found[place] = None;
+                }
+                is_over
+            }
+            Some(_) => false,
         }
     }
 
@@ -209,27 +299,47 @@ impl Manager<'_> {
             }
             Err(_) => return,
         };
-        letter.handles().iter().for_each(|handle| drop(Owned::new(*handle)));
         let request = Request::read(&letter);
-        let answer_to_it = request.and_then(|request| self.obey(index, request)).unwrap_or(Answer::Refused);
+        // From here on, these are of whoever has them.
+        let handles = letter.handles().iter().map(|handle| Owned::new(*handle));
+        let given = handles.fold(None, |first, handle| first.or(Some(handle)));
+        let answer_to_it = request.and_then(|request| self.obey(index, request, given));
         // It can have ended itself. And if nobody waits for the answer, there is nothing else to do.
         let Some(reply) = reply else { return };
-        answer_to_it.write(&mut letter);
+        answer_to_it.unwrap_or(Answer::Refused).write(&mut letter);
         if answer(reply.get(), &letter).is_ok() {
             reply.release();
         }
     }
 
-    fn obey(&mut self, who: usize, request: Request) -> Option<Answer> {
+    /// `given` is what has come with that.
+    fn obey(&mut self, who: usize, request: Request, given: Option<Owned>) -> Option<Answer> {
+        let Entry { name, asks_init, finds_devices, .. } = self.drivers.table()[who];
+        if let Request::Found(identity, _) = request {
+            return self.find(who, identity, given.filter(|_| finds_devices)?).then_some(Answer::Done);
+        }
+        if !asks_init {
+            return None;
+        }
         match request {
             Request::Program(number) => {
-                let index = usize::try_from(number).ok().filter(|index| *index < self.table.len())?;
-                Some(Answer::Program(self.describe(index)))
+                let mut places =
+                    (0..self.drivers.table().len()).filter(|index| !self.drivers.is_nothing(*index));
+                Some(Answer::Program(self.describe(places.nth(number.try_into().ok()?)?)))
             }
             Request::Device(number) => {
-                let device = devices::find(self.machine, number).ok()??;
-                let identity = Identity::of(device.get()).ok()?;
-                let driver = self.drivers.driver_of(|driven| driven.position == number);
+                let (identity, driver) = match number.checked_sub(self.known) {
+                    None => {
+                        let identity = Identity::of(devices::find(self.machine, number).ok()??.get()).ok()?;
+                        let is_it = |driven: &Driven| matches!(driven, Driven::Given(_, at) if *at == number);
+                        (identity, self.drivers.driver_of(is_it))
+                    }
+                    Some(number) => {
+                        let mut there = self.found.iter().flatten().filter(|found| !found.is_gone);
+                        let found = there.nth(number.try_into().ok()?)?;
+                        (found.identity, found.driver.map(|index| self.drivers.table()[index].name))
+                    }
+                };
                 Some(Answer::Device(requests::Device { identity, driver }))
             }
             Request::Memory => {
@@ -237,20 +347,35 @@ impl Manager<'_> {
                 let programs = used(OWN, MEMORY).ok()?;
                 Some(Answer::Memory(requests::Memory { all: all.ok()?, free: free.ok()?, programs }))
             }
-            Request::End(name) => {
-                let index = self.table.iter().position(|entry| entry.name == name)?;
-                self.end(index, self.table[who].name).then_some(Answer::Done)
+            Request::End(other) => {
+                let index = self.drivers.table().iter().position(|entry| entry.name == other)?;
+                self.end(index, name).then_some(Answer::Done)
             }
             Request::Restart => {
-                log!("{} wants the computer to restart", self.table[who].name);
+                log!("{name} wants the computer to restart");
                 (self.is_finishing, self.must_restart) = (true, true);
                 Some(Answer::Done)
             }
+            Request::Found(..) => None,
         }
     }
 
+    /// Returns whether there is room for it. Otherwise, its door is closed.
+    fn find(&mut self, finder: usize, identity: Identity, door: Owned) -> bool {
+        // Anything could come here, and nothing that a program sends can stop this one.
+        if self.is_finishing || !is_of_use(door.get()) {
+            return false;
+        }
+        let Some(place) = self.found.iter_mut().find(|found| found.is_none()) else {
+            log!("there are too many devices, so nobody can use {identity}");
+            return false;
+        };
+        *place = Some(Found { identity, door, is_gone: false, finder, driver: None });
+        true
+    }
+
     fn describe(&self, index: usize) -> requests::Program {
-        let Entry { name, limits, .. } = self.table[index];
+        let Entry { name, limits, .. } = self.drivers.table()[index];
         let (state, group) = match &self.states[index] {
             State::Running(child, None) => (requests::State::Running, Some(&child.group)),
             State::Running(child, Some(_)) => (requests::State::Ending, Some(&child.group)),
@@ -265,7 +390,7 @@ impl Manager<'_> {
 
     /// Because another one wants it, so it is not a failure. Returns whether it was running.
     fn end(&mut self, index: usize, who: Name) -> bool {
-        let Entry { name, kind, .. } = self.table[index];
+        let Entry { name, kind, .. } = self.drivers.table()[index];
         if self.is_finishing || !matches!(self.states[index], State::Running(..)) {
             return false;
         }
@@ -280,36 +405,45 @@ impl Manager<'_> {
             Ok(child) => State::Running(child, None),
             Err(error) => {
                 let pause = if error.is_temporary() { self.failures[index].add(now()) } else { None };
-                log!("{} cannot start: {error}{}", self.table[index].name, Plan(pause));
+                log!("{} cannot start: {error}{}", self.drivers.table()[index].name, Plan(pause));
                 self.next_start(index, pause).map_or(State::Over, State::Waiting)
             }
         };
     }
 
     fn try_to_start(&mut self, index: usize) -> Result<Child, StartError> {
-        let entry = self.table[index];
+        let entry = self.drivers.table()[index];
         let mut given = Given::default();
         if entry.writes_log {
             let rights = Rights::WRITE.and(Rights::READ).and(Rights::SEND);
             given.add(MACHINE, Owned::new(copy(self.machine, rights)?));
+            given.add(NEWS, Owned::new(copy(self.news.get(), Rights::WAIT.and(Rights::SEND))?));
         }
         if let Some(archive) = self.archive.filter(|_| entry.starts_programs) {
             given.add_archive(archive)?;
         }
-        if let Some(driven) = &self.drivers.devices[index] {
-            let rights = Rights::READ.and(Rights::CONTROL).and(Rights::SEND);
-            given.add(DEVICE, Owned::new(copy(driven.device.get(), rights)?));
+        let device = match &self.drivers.devices[index] {
+            Some(Driven::Given(device, _)) => {
+                Some((device, Rights::READ.and(Rights::CONTROL).and(Rights::SEND)))
+            }
+            Some(Driven::Found(place)) => {
+                let found = self.found[*place].as_ref().expect("it is there until its driver is over");
+                Some((&found.door, OF_CLIENT))
+            }
+            None => None,
+        };
+        if let Some((device, rights)) = device {
+            given.add(DEVICE, Owned::new(copy(device.get(), rights)?));
         }
-        if entry.asks_init {
+        if entry.asks_init || entry.finds_devices {
             let [client, side] = create_channel()?.map(Owned::new);
             given.add(INIT, client);
             self.requests[index] = Some(side);
         }
         for (used, service) in entry.uses.iter().enumerate() {
             let [client, side] = create_channel()?.map(Owned::new);
-            let rights = Rights::WRITE.and(Rights::WAIT).and(Rights::SEND);
-            given.add(*service, Owned::new(copy(client.get(), rights)?));
-            let service = self.table.iter().position(|entry| entry.name == *service);
+            given.add(*service, Owned::new(copy(client.get(), OF_CLIENT)?));
+            let service = self.drivers.table().iter().position(|entry| entry.name == *service);
             match &self.states[service.expect("the table is right")] {
                 // Nobody will ever have the other side.
                 State::Over => continue,
@@ -327,7 +461,7 @@ impl Manager<'_> {
         }
         let child = self.starter.start(entry.program, entry.number, entry.limits, given)?;
         self.starts[index] += 1;
-        for (client, doors) in self.table.iter().zip(&mut self.doors) {
+        for (client, doors) in self.drivers.table().iter().zip(&mut self.doors) {
             for (door, _) in doors.iter_mut().zip(client.uses).filter(|(_, used)| **used == entry.name) {
                 let Some(side) = door else { continue };
                 match give_door(child.channel.get(), client.name, side.get()) {
@@ -343,8 +477,8 @@ impl Manager<'_> {
 
     /// Its program has ended, maybe because it had to.
     fn ended(&mut self, index: usize, status: Status) {
-        let Entry { name, kind, .. } = self.table[index];
-        let was_asked = matches!(self.states[index], State::Running(_, Some(_)));
+        let Entry { name, kind, .. } = self.drivers.table()[index];
+        let was_asked = matches!(self.states[index], State::Running(_, Some(_))) || self.has_lost_it(index);
         let has_failed = match kind {
             Kind::Service => !was_asked,
             Kind::Session => !was_asked && status != Status::exited(0),
@@ -358,6 +492,12 @@ impl Manager<'_> {
             log!("{name} {}", Ending(status));
         }
         self.leave(index, pause);
+    }
+
+    /// Whether it had to drive a device that is not there any more, although this may not know it yet.
+    fn has_lost_it(&self, index: usize) -> bool {
+        let Some(Driven::Found(place)) = self.drivers.devices[index] else { return false };
+        self.found[place].as_ref().is_some_and(|found| found.is_gone || is_closed(&found.door))
     }
 
     /// Ends all that it started. Until then, the next one could not have enough memory.
@@ -376,8 +516,8 @@ impl Manager<'_> {
         self.requests[index] = None;
         if pause.is_none() {
             // Its clients have to know that nobody will answer them.
-            let name = self.table[index].name;
-            for (client, doors) in self.table.iter().zip(&mut self.doors) {
+            let name = self.drivers.table()[index].name;
+            for (client, doors) in self.drivers.table().iter().zip(&mut self.doors) {
                 let doors = doors.iter_mut().zip(client.uses);
                 doors.filter(|(_, used)| **used == name).for_each(|(door, _)| *door = None);
             }
@@ -390,27 +530,55 @@ impl Manager<'_> {
         while self.finish_some() {}
     }
 
-    /// Those that nobody needs now. Returns whether any of them is already over.
+    /// Tells those that nobody needs to finish, until one of them is over. Returns whether there is one.
     fn finish_some(&mut self) -> bool {
-        let mut is_any_over = false;
         let is_over = array::from_fn(|index| matches!(self.states[index], State::Over));
-        for index in (0..self.table.len()).filter(|index| !is_needed(self.table, *index, &is_over)) {
-            match &mut self.states[index] {
-                State::Running(child, limit @ None) => {
+        let drives_for = |found: &Found, finder| {
+            found.finder == finder && found.driver.is_some_and(|driver| !is_over[driver])
+        };
+        let is_needed = |index| {
+            // The driver could still have something to tell its device.
+            is_needed(self.drivers.table(), index, &is_over)
+                || self.found.iter().flatten().any(|found| drives_for(found, index))
+        };
+        let free: [bool; MAX_ENTRIES] = array::from_fn(|index| {
+            index < self.drivers.table().len() && !is_over[index] && !is_needed(index)
+        });
+        // If one is over, others could be free now, so somebody will ask again.
+        (0..MAX_ENTRIES).any(|index| free[index] && self.tell_to_finish(index))
+    }
+
+    /// It will not start again. Returns whether it is over.
+    fn tell_to_finish(&mut self, index: usize) -> bool {
+        let was_coming_back = match &mut self.states[index] {
+            State::Running(child, limit) => {
+                if limit.is_none() {
                     // If it does not get it, it ends all the same when the time comes.
                     _ = Order::Finish.send(child.channel.get());
                     *limit = Some(now().saturating_add(TIME_TO_FINISH));
                 }
-                state @ State::Waiting(_) => {
-                    *state = State::Over;
-                    is_any_over = true;
-                }
-                State::Leaving(_, next) => *next = None,
-                _ => (),
+                false
             }
+            state @ State::Waiting(_) => {
+                *state = State::Over;
+                true
+            }
+            State::Leaving(_, next) => next.take().is_some(),
+            State::Over => false,
+        };
+        if was_coming_back {
+            self.next_start(index, None);
         }
-        is_any_over
+        matches!(self.states[index], State::Over)
     }
+}
+
+/// What a program can do with its side of a door.
+const OF_CLIENT: Rights = Rights::WRITE.and(Rights::WAIT).and(Rights::SEND);
+
+/// Whether the other side is.
+fn is_closed(door: &Owned) -> bool {
+    wait_for(ConditionKind::CLOSED, door.get(), NOW).is_ok()
 }
 
 /// What is going to happen with a service that is not there: it starts again after that pause, or never.

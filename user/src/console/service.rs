@@ -6,7 +6,7 @@ use alisio_text::terminal::Canvas;
 use super::desk::{Desk, Memory, Reply};
 use super::line::LONGEST;
 use super::screen::Screen;
-use super::{DONE, KEYBOARDS, REFUSED, Request};
+use super::{DONE, REFUSED, Request, is_keyboard};
 use crate::birth::{DEVICE, Own};
 use crate::log;
 use crate::messages::answer;
@@ -49,7 +49,7 @@ pub fn attend<C: Canvas>(
             }
             return;
         }
-        Some(Request::Keys(keys)) if KEYBOARDS.iter().any(|name| server.client(client).is(*name)) => {
+        Some(Request::Keys(keys)) if is_keyboard(server.client(client)) => {
             lights = [DONE, desk.press(client.number(), keys.changes()).to_byte()];
             &lights
         }

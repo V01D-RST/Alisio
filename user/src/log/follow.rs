@@ -30,8 +30,9 @@ impl Followed {
         can
     }
 
-    /// Sends what there is, if there is something. What the kernel writes by itself has to wait until a program
-    /// says something, because nothing tells this service.
+    /// Sends what there is, if there is something. [`NEWS`](crate::birth::NEWS) tells the service that the first
+    /// program has written something, but nothing tells what the kernel writes by itself: that has to wait until
+    /// a program says something.
     pub fn send(&mut self, server: &Server, machine: Handle) {
         let Some((who, from)) = self.0 else { return };
         let Some(channel) = server.channel(who) else {
