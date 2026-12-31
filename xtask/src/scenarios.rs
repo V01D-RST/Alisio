@@ -237,7 +237,9 @@ const TYPING: Scenario = Scenario {
     seen: &[
         "¿Qué es? ¿El pingüino añora a su cigüeña, según José?",
         "¿Qué es? ÑANDÚ 1.05",
-        "missing: and here a medias",
+        // In the same line, unless something of the log arrives between both.
+        "missing:",
+        "and here a medias",
         PICTURE_REQUEST,
     ],
     ..PROGRAM
@@ -1640,7 +1642,15 @@ fn run(scenario: &Scenario, artifacts: &Artifacts, release: &Artifacts) -> Resul
         };
         let take_picture = format!("screendump {}", picture.display());
         let look = || run(slice::from_ref(&take_picture));
-        let look_and_tell = || run(&[take_picture.clone(), press("esc")]);
+        let look_and_tell = || {
+            // What it asks for can take longer to be there. This is less than what the program waits.
+            const TIMES: usize = 8;
+            _ = (0..TIMES).find(|_| {
+                look();
+                check_picture(&picture, scenario.seen).is_ok()
+            });
+            run(&[press("esc")]);
+        };
         let command = scenario.monitor.map(String::from);
         let run_command = || run(command.as_slice());
         let typed = scenario
