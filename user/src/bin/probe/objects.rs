@@ -77,7 +77,7 @@ pub fn be_a_child(what: u64, detail: u64, given: Handle) {
         | console::FRAGILE_CONSOLE
         | console::FRAGILE_KEYBOARD
         | console::READS_AFTER_FAILURES => console::be_one(what, given),
-        family::IS_A_PARENT..=family::HAS_A_DOOR | family::IS_ANOTHER_PARENT..=family::ADDS_ONE => {
+        family::IS_A_PARENT..=family::HAS_A_DOOR | family::IS_ANOTHER_PARENT..=family::ADDS_ONE_AND_STAYS => {
             family::be_one(what, given)
         }
         requests::ASKS_INIT => requests::ask_init(given),

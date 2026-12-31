@@ -39,6 +39,8 @@ pub const HAS_A_DOOR: u64 = CHILDREN + 45;
 pub const IS_ANOTHER_PARENT: u64 = CHILDREN + 47;
 /// Uses that service once.
 pub const ADDS_ONE: u64 = CHILDREN + 48;
+/// Uses it once too, and keeps its door.
+pub const ADDS_ONE_AND_STAYS: u64 = CHILDREN + 49;
 
 const PARENT: Name = Name::new("parent");
 const VICTIM: Name = Name::new("victim");
@@ -76,7 +78,13 @@ pub fn be_one(what: u64, channel: Handle) {
         HAS_ANOTHER_NAME => pretend(&own),
         IS_AN_HEIR => be_an_heir(&own),
         IS_ANOTHER_PARENT => be_another_parent(&own, channel),
-        ADDS_ONE => assert!(request(&mut service_of(&own, SHARED), &[ADD]).is_ok()),
+        ADDS_ONE | ADDS_ONE_AND_STAYS => {
+            let mut shared = service_of(&own, SHARED);
+            assert!(request(&mut shared, &[ADD]).is_ok());
+            if what == ADDS_ONE_AND_STAYS {
+                _ = wait_any(&[], NEVER);
+            }
+        }
         IS_ONE_TOO_MANY => {
             wait_until_it_is_gone(&mut service_of(&own, COUNTER));
             log!("self-test: this one was one too many");
@@ -166,14 +174,15 @@ fn be_a_parent(own: &Own) {
     let mut children = Children::new(starter, own, &[SHARED]);
     // These end with their parent.
     for _ in 0..children::MOST {
-        children.start(&plan(IDLE, HAS_A_DOOR, &[SHARED])).expect("there is memory");
+        children.start(&plan(IDLE, ADDS_ONE_AND_STAYS, &[SHARED])).expect("there is memory");
     }
     see_others_use_it(own, &mut children);
 }
 
-/// This program cannot introduce anybody else, but that is not a problem for the others.
+/// This program cannot introduce anybody else, but that is not a problem for the others, nor for those that it
+/// has introduced.
 fn see_others_use_it(own: &Own, children: &mut Children) {
-    const ENOUGH: u64 = 10;
+    const ENOUGH: u64 = 10 + children::MOST as u64;
     let mut shared = service_of(own, SHARED);
     let mut add = || request(&mut shared, &[ADD]).expect("there is a service").0;
     let (start, limit) = (add(), soon());
@@ -181,6 +190,7 @@ fn see_others_use_it(own: &Own, children: &mut Children) {
     while add() - start - own_ones < ENOUGH {
         own_ones += 1;
         children.look_after_doors();
+        assert_eq!(children.next_ended(), None, "there was a place for this one");
         assert!(now() < limit, "the others cannot use it");
         _ = wait_any(&[], system::waits::after(MS));
     }

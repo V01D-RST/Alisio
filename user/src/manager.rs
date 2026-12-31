@@ -18,7 +18,7 @@ use crate::names::Name;
 use crate::objects::{Owned, copy, kill, status};
 use crate::programs::{Child, Ending, StartError, Starter};
 use crate::server::{Order, give_door};
-use crate::waits::{now, on, wait_any};
+use crate::waits::{now, on, until_any};
 
 pub mod drivers;
 mod failures;
@@ -175,8 +175,7 @@ impl Manager<'_> {
                 count += 1;
             }
         }
-        // However it ends, what matters is how everything is then.
-        _ = wait_any(&list[..count], limit);
+        until_any(&list[..count], limit);
     }
 
     fn look_at(&mut self, index: usize) {

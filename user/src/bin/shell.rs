@@ -21,7 +21,7 @@ use system::server::Order as FromInit;
 use system::shell::{Order, parse, spanish};
 use system::text::Pieces;
 use system::threads::{self, Team};
-use system::waits::{after, on, wait_any};
+use system::waits::{after, on, until_any};
 
 system::entry!(main);
 
@@ -88,7 +88,7 @@ fn read_lines(own: threads::Own) {
             Err(Failure::Gone) => letter.write(&[], &[]),
             Err(_) => {
                 // Maybe there is no memory now.
-                _ = wait_any(&[], after(1_000_000_000));
+                until_any(&[], after(1_000_000_000));
                 continue;
             }
         }
@@ -191,8 +191,7 @@ impl Shell {
         let messages = channels.iter().map(|channel| on(ConditionKind::MESSAGE, *channel));
         let all = messages.chain(self.children.conditions());
         let count = list.iter_mut().zip(all).map(|(place, condition)| *place = condition).count();
-        // However it ends, what matters is how everything is then.
-        _ = wait_any(&list[..count], self.children.limit());
+        until_any(&list[..count], self.children.limit());
     }
 }
 

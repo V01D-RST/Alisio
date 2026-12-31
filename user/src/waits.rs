@@ -62,6 +62,22 @@ pub fn wait_any(list: &[Condition], limit: u64) -> Result<usize, Error> {
     wait(ANY, list, limit)
 }
 
+/// Until something in the list is ready or it is that time, for those that then look at how everything is.
+pub fn until_any(list: &[Condition], limit: u64) {
+    match wait_any(list, limit) {
+        Ok(_) | Err(Error::TIMED_OUT | Error::INTERRUPTED) => (),
+        Err(Error::OUT_OF_MEMORY) => pause(),
+        // It would never wait, and use a CPU all the time without anybody noticing.
+        Err(error) => panic!("it cannot wait for that: {error:?}"),
+    }
+}
+
+/// Something is wrong at this moment, like a lack of memory, and maybe not in a while.
+pub fn pause() {
+    const PAUSE: u64 = 10_000_000;
+    _ = wait_any(&[], after(PAUSE));
+}
+
 /// Until everything in the list is ready at the same instant.
 pub fn wait_all(list: &[Condition], limit: u64) -> Result<(), Error> {
     wait(ALL, list, limit).map(drop)

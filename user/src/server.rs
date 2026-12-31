@@ -14,7 +14,7 @@ use alisio_abi::program::*;
 use crate::messages::{answer, receive, send};
 use crate::names::Name;
 use crate::objects::{Owned, close, copy};
-use crate::waits::{after, on, wait_any, wait_for};
+use crate::waits::{on, pause, wait_any, wait_for};
 
 /// The most that a service can have.
 pub const MAX_DOORS: usize = 31;
@@ -447,11 +447,6 @@ fn can_introduce(origin: u64, introduced: impl Iterator<Item = u64> + Clone) -> 
 /// Anything could come from a client. If it is not a channel, or it cannot be waited for, it is not wanted.
 fn is_of_use(channel: Handle) -> bool {
     matches!(wait_for(ConditionKind::MESSAGE, channel, NOW), Ok(()) | Err(Error::TIMED_OUT))
-}
-
-fn pause() {
-    const PAUSE: u64 = 10_000_000;
-    _ = wait_any(&[], after(PAUSE));
 }
 
 #[cfg(test)]
