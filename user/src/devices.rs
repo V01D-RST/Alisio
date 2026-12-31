@@ -58,6 +58,9 @@ pub enum Which {
     Class(u32),
     /// The same for the interfaces of what is on USB.
     Interface(u32),
+    /// It is not a device: it is the partition from which the computer started. It is the only one that can be
+    /// written, and only by this program: see [`crate::manager::boot`].
+    BootPartition,
 }
 
 impl Which {
@@ -68,6 +71,7 @@ impl Which {
             }
             Self::Class(class) => (Connection::Pci, class == identity.class),
             Self::Interface(class) => (Connection::Usb, class == identity.class),
+            Self::BootPartition => return false,
         };
         is_it && identity.connection == connection
     }

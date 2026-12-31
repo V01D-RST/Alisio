@@ -317,6 +317,41 @@ fn a_device_that_never_works_is_left_alone_until_there_is_another_one() {
 }
 
 #[test]
+fn it_is_known_when_all_that_was_there_has_been_found() {
+    let prepare = |world: &World| {
+        let hub = world.plug((0, 1), Gadget::hub(Speed::High, 7), false);
+        let second = world.plug((hub, 7), Gadget::hub(Speed::Full, 4), false);
+        world.plug((second, 4), Gadget::stick(Speed::Full), false);
+        world.plug((0, 6), Gadget::stick(Speed::Super), true);
+        let faults = vec![(6, Answer::Silence); 20];
+        world.plug((hub, 2), Gadget { faults, ..Gadget::keyboard(Speed::Full) }, false);
+    };
+    let settle = |stage: &mut Stage| {
+        let start = stage.world.now();
+        while !stage.bus.has_settled() {
+            assert!(stage.world.now() < start + 100 * SECOND, "it never knows");
+            stage.pass(5 * MS);
+        }
+        stage.world.now() - start
+    };
+    let scene = |stage: &mut Stage| {
+        assert!(settle(stage) > 5 * SECOND, "one of them does not say what it is");
+        assert_eq!(stage.models(), [2, 2]);
+        let limit = stage.bus.limit();
+        assert!(limit > stage.world.now(), "it does not have to come back for that: {limit}");
+        stage.pass(5 * SECOND);
+        assert!(stage.bus.has_settled());
+        stage.world.plug((0, 2), Gadget::stick(Speed::High), false);
+        stage.pass(50 * MS);
+        assert!(!stage.bus.has_settled());
+        assert!((2 * SECOND..3 * SECOND).contains(&settle(stage)));
+    };
+    play_often(10, prepare, scene);
+    // Even if there is nothing.
+    play_often(1, |_| (), |stage| assert!((2 * SECOND..3 * SECOND).contains(&settle(stage))));
+}
+
+#[test]
 fn a_port_that_is_stuck_can_be_used_after_a_warm_reset() {
     let scene = |stage: &mut Stage| {
         stage.world.plug((0, 5), Gadget::stick(Speed::Super), true);

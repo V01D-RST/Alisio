@@ -6,7 +6,9 @@
 
 pub mod bulk_only;
 pub mod disk;
+pub mod door;
 pub mod gpt;
+pub mod service;
 
 /// How big what a disk reads or writes at once is, in bytes. There are others, but this only knows these.
 pub const SECTOR: usize = 512;

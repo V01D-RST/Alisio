@@ -522,6 +522,7 @@ impl<M: Machine> Bus<'_, M> {
             }
             device.is_ready = true;
         });
+        self.know_device(slot);
         loop {
             match self.turns.until(|| self.next_work(slot)).await {
                 Work::Leave => return Err(Problem::Gone),
@@ -563,6 +564,11 @@ impl<M: Machine> Bus<'_, M> {
                 }
             }
         }
+    }
+
+    /// See [`Self::know`].
+    pub(super) fn know_device(&self, slot: Slot) {
+        self.device(slot, |device| device.link).into_iter().for_each(|link| self.know(link));
     }
 
     fn next_work(&self, slot: Slot) -> Option<Work> {

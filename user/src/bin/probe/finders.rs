@@ -157,7 +157,7 @@ impl Finder {
 
     /// Those that it knows of that model, and who drives each one.
     fn drivers_of(&self, model: u16) -> impl Iterator<Item = Option<Name>> {
-        let is_it = move |device: &Device| (device.identity.vendor, device.identity.model) == (VENDOR, model);
+        let is_it = move |device: &Device| matches!(device.what, Thing::Device(what) if (what.vendor, what.model) == (VENDOR, model));
         self.init.devices().filter(is_it).map(|device| device.driver)
     }
 }

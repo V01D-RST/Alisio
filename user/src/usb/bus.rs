@@ -25,6 +25,9 @@ pub(super) const PATIENCE: u64 = 5000 * MS;
 
 /// How many devices there can be, with hubs. Each one needs memory all the time.
 pub const SLOTS: usize = 32;
+/// What is behind a port that has just got power can take this long to appear, with a lot of margin: USB 2.0,
+/// section 7.1.7.3, says 100 ms after the power is right, and USB 3.2, section 7.5, less than a second.
+const TIME_TO_APPEAR: u64 = 2000 * MS;
 /// How many tasks have to run [`Bus::work`].
 pub const TASKS: usize = SLOTS;
 
@@ -119,6 +122,8 @@ pub struct Bus<'a, M> {
     /// Whoever asks each device for something.
     pub(super) controls: [Lock; SLOTS],
     failure: Cell<Option<Failure>>,
+    /// See [`Self::has_settled`].
+    settles_at: Cell<u64>,
     /// How many devices there have been.
     pub(super) count: Cell<u32>,
 }
@@ -133,6 +138,7 @@ impl<'a, M: Machine> Bus<'a, M> {
         memory: &'a mut MaybeUninit<Memory>,
     ) -> Result<Self, Failure> {
         let register = |offset| capabilities.operational + offset;
+        let settles_at = machine.now().saturating_add(TIME_TO_APPEAR);
         if capabilities.spares > MOST_SPARES {
             return Err(Failure::Strange);
         }
@@ -176,6 +182,7 @@ impl<'a, M: Machine> Bus<'a, M> {
             addressing: Lock::default(),
             controls: Default::default(),
             failure: Cell::new(None),
+            settles_at: Cell::new(settles_at),
             count: Cell::new(0),
         };
         new.start_ports();
@@ -187,10 +194,20 @@ impl<'a, M: Machine> Bus<'a, M> {
     pub fn turn<T: Future>(&self, tasks: Pin<&mut [T]>) {
         self.read_events();
         self.turns.run(tasks, || self.machine.now());
+        if self.is_finding_out() {
+            self.settles_at.set(self.turns.after(TIME_TO_APPEAR));
+        }
     }
 
     pub fn limit(&self) -> u64 {
-        self.turns.limit()
+        let settles_at = if self.has_settled() { u64::MAX } else { self.settles_at.get() };
+        self.turns.limit().min(settles_at)
+    }
+
+    /// Whether all that was connected when this started must be known by now: for some time, nothing has
+    /// appeared of which nobody knows yet what it is.
+    pub fn has_settled(&self) -> bool {
+        self.turns.now() >= self.settles_at.get()
     }
 
     /// If there is something here, nothing works any more.

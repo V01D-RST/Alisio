@@ -16,8 +16,8 @@ use core::convert::Infallible;
 use core::fmt::{self, Write};
 
 use alisio_abi::boot::{
-    BootInfo, DIRECT_MAP_BASE, FRAMEBUFFER_BASE, Framebuffer, KERNEL_BASE, MemoryRegion, PAGE_SIZE,
-    PhysSlice, ram_ranges,
+    BootInfo, BootPartition, DIRECT_MAP_BASE, FRAMEBUFFER_BASE, Framebuffer, KERNEL_BASE, MemoryRegion,
+    PAGE_SIZE, PhysSlice, ram_ranges,
 };
 use alisio_abi::crash_log::COPIES;
 use alisio_boot::memory_map::{kind_after_boot, normalize, overlaps_ram};
@@ -86,9 +86,10 @@ extern "efiapi" fn efi_main(image: Handle, system_table: *const SystemTable) -> 
 fn load(mut firmware: Firmware, loader_start: u64) -> Result<Infallible, LoadError> {
     // Before anything else takes the memory it is in.
     let mut notes = Notes::new();
-    let crash_logs = firmware
-        .usb_drive()
-        .map_or([PhysSlice::EMPTY; COPIES], |drive| crash_report::recover(firmware, drive, &mut notes));
+    let drive = firmware.usb_drive();
+    let boot_partition = drive.map_or(BootPartition::NONE, |drive| drive.partition);
+    let crash_logs =
+        drive.map_or([PhysSlice::EMPTY; COPIES], |drive| crash_report::recover(firmware, drive, &mut notes));
     cpu::check().map_err(LoadError::Unsupported)?;
 
     let read = |path, what| {
@@ -180,6 +181,7 @@ fn load(mut firmware: Firmware, loader_start: u64) -> Result<Infallible, LoadErr
         first_program,
         other_programs,
         loader_start,
+        boot_partition,
         ..BootInfo::EMPTY
     };
     // SAFETY: `info` is our own page, large and aligned enough. The tables map the kernel,

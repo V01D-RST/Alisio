@@ -31,6 +31,8 @@ pub(super) struct Port {
     changes: u32,
     /// Some task takes care of what there is.
     is_attended: bool,
+    /// It has found out what it is, and it works.
+    is_known: bool,
     /// Nothing worked with what there is.
     is_hopeless: bool,
     /// Since somebody asked for it.
@@ -42,6 +44,7 @@ impl Port {
         seen: Seen { is_connected: false, is_enabled: false, is_stuck: false, speed: 0 },
         changes: 0,
         is_attended: false,
+        is_known: false,
         is_hopeless: false,
         was_reset: false,
     };
@@ -51,6 +54,7 @@ impl Port {
         let is_same = seen.is_connected == self.seen.is_connected && seen.is_stuck == self.seen.is_stuck;
         if has_changed || !is_same {
             self.changes = self.changes.wrapping_add(1);
+            self.is_known = false;
             self.is_hopeless = false;
         }
         self.was_reset |= was_reset;
@@ -203,6 +207,20 @@ impl<M: Machine> Bus<'_, M> {
         })
     }
 
+    /// Now it is known what is there.
+    pub(super) fn know(&self, link: Link) {
+        self.at(link.place, |port| port.is_known = port.changes == link.changes);
+    }
+
+    /// Whether there is something of which nobody knows yet what it is, or whether it works.
+    pub(super) fn is_finding_out(&self) -> bool {
+        self.with(|memory| {
+            let of_hubs = memory.devices.iter().flatten().flat_map(|device| &device.ports);
+            let mut all = memory.ports.iter().chain(of_hubs);
+            all.any(|port| port.has_something() && !port.is_known && !port.is_hopeless)
+        })
+    }
+
     /// What is there does not answer to anything any more. If not, it could answer in the place of another one
     /// that gets the same address.
     pub(super) async fn silence(&self, link: Link) {
@@ -223,6 +241,7 @@ impl<M: Machine> Bus<'_, M> {
     pub(super) fn leave_port(&self, link: Link, is_hopeless: bool) {
         self.at(link.place, |port| {
             port.is_attended = false;
+            port.is_known = false;
             port.is_hopeless = is_hopeless && port.changes == link.changes;
         });
     }

@@ -13,7 +13,8 @@
 //! ends at [`STACK_END`]. It gets one handle, in `rsi`: a channel with a message that has its own process,
 //! its own space, the `Machine`, which allows what nobody else can do, and a memory with the
 //! [archive](crate::archive) of the other programs, that it can only read. They come in this order. Its bytes
-//! are two numbers: how many CPUs there are, and the length of the archive.
+//! are seven numbers: how many CPUs there are, the length of the archive, and the partition from which the
+//! computer started, as [`to_numbers`](crate::boot::BootPartition::to_numbers) gives it.
 //!
 //! A call is the instruction `SYSCALL`, with its number in `rax` and up to six arguments in
 //! `rdi`, `rsi`, `rdx`, `r10`, `r8` and `r9`. It leaves an [`Error`] in `rax`, which is 0 if

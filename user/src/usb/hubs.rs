@@ -143,6 +143,7 @@ impl<M: Machine> Bus<'_, M> {
         for port in ports.clone() {
             self.look_at_hub_port(slot, port, is_super).await?;
         }
+        self.know_device(slot);
         let mut failures = 0;
         loop {
             // A bit for each port, and the first one for the hub.

@@ -152,6 +152,7 @@ extern "sysv64" fn kernel_main(boot_info: *const BootInfo) -> ! {
         program::prepare_this_cpu();
     }
     program::start();
+    program::BOOT_PARTITION.set(info.boot_partition);
     #[cfg(feature = "qemu")]
     selftest::run(info, acpi_clock);
 

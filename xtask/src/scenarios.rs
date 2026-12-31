@@ -146,7 +146,7 @@ const BOOT: Scenario = Scenario {
         "protection: ",
         "measured: firmware ",
         "init: hello from outside the kernel",
-        "init: starting log console keyboard usb usb-keyboard shell",
+        "init: starting log console keyboard usb usb-keyboard usb-storage shell",
         "shell: ready",
         "shell/measure: measured: call ",
         " ns, guest call ",
@@ -350,7 +350,7 @@ const SAVED_REPORT: &[&str] = &[
 const SAVED_LOG: &[&str] = &[
     "Alisio kernel",
     "MiB usable",
-    "init: starting log console keyboard usb usb-keyboard shell",
+    "init: starting log console keyboard usb usb-keyboard usb-storage shell",
     "shell/measure: measured: full switch ",
     "measured: thread lock ",
     ENDED_WELL,

@@ -33,6 +33,7 @@ pub struct Artifacts {
     pub keyboard: Vec<u8>,
     pub usb: Vec<u8>,
     pub usb_keyboard: Vec<u8>,
+    pub usb_storage: Vec<u8>,
     pub shell: Vec<u8>,
     pub measure: Vec<u8>,
     /// What the tests of the kernel run instead, and something for it to start.
@@ -48,12 +49,13 @@ impl Artifacts {
 
     /// The same, with another program in the place of `measure`, or with none.
     pub fn others_with(&self, measure: Option<&[u8]>) -> Vec<u8> {
-        let services: [(&str, &[u8]); 6] = [
+        let services: [(&str, &[u8]); 7] = [
             ("log", &self.log),
             ("console", &self.console),
             ("keyboard", &self.keyboard),
             ("usb", &self.usb),
             ("usb-keyboard", &self.usb_keyboard),
+            ("usb-storage", &self.usb_storage),
             ("shell", &self.shell),
         ];
         pack(&services.into_iter().chain(measure.map(|measure| ("measure", measure))).collect::<Vec<_>>())
@@ -108,6 +110,7 @@ pub fn artifacts(for_qemu: bool) -> Result<Artifacts, String> {
         keyboard: read("target/x86_64-unknown-none/release/keyboard")?,
         usb: read("target/x86_64-unknown-none/release/usb")?,
         usb_keyboard: read("target/x86_64-unknown-none/release/usb-keyboard")?,
+        usb_storage: read("target/x86_64-unknown-none/release/usb-storage")?,
         shell: read("target/x86_64-unknown-none/release/shell")?,
         measure: read("target/x86_64-unknown-none/release/measure")?,
         adder: read("target/x86_64-unknown-none/release/adder")?,

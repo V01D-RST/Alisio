@@ -236,6 +236,7 @@ fn attend<M: Machine, T: Future>(
 ) -> Result<(), Failure> {
     // Each one has a door that no other one has.
     let mut places: [Option<Place>; MAX_DOORS] = [const { None }; _];
+    let mut has_told_all = false;
     loop {
         bus.turn(tasks.as_mut());
         if let Some(failure) = bus.failure() {
@@ -263,6 +264,10 @@ fn attend<M: Machine, T: Future>(
                 }
                 Err(error) => log!("nobody will know that {identity} is there: the kernel says {error:?}"),
             }
+        }
+        // If there is no room, something could be left that nobody knows about.
+        if !has_told_all && server.has_room() && bus.has_settled() {
+            has_told_all = init.say_that_all_is_found().is_ok();
         }
         places.iter_mut().flatten().for_each(|place| tell(bus, &mut server, place));
 

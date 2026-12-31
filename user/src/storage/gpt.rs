@@ -9,8 +9,8 @@ use core::ops::RangeInclusive;
 
 use super::SECTOR;
 
-/// How many a disk can have.
-pub const MOST_PARTITIONS: usize = 16;
+/// How many a disk can have. Each one needs two doors: see [`super::service`].
+pub const MOST_PARTITIONS: usize = 15;
 
 /// A number that nobody else should have, as it is on the disk.
 pub type Guid = [u8; 16];

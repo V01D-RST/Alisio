@@ -6,8 +6,10 @@ use alisio_abi::program::{Status, built_in};
 
 use super::{Mistake, Quoted, Size, Verb};
 use crate::devices::{Connection, Identity};
-use crate::manager::requests::{Device, Memory, Program, State};
+use crate::manager::requests::{Device, Memory, Program, State, Thing};
 use crate::names::Name;
+use crate::storage::SECTOR;
+use crate::storage::gpt::Guid;
 use crate::text::Text;
 
 /// What is before the line that somebody types.
@@ -148,18 +150,35 @@ pub fn memory(out: &mut impl Write, Memory { all, free, programs }: Memory) -> f
 
 pub fn devices(out: &mut impl Write, all: impl Iterator<Item = Device>) -> fmt::Result {
     writeln!(out, "{:<9}  {:<42}  LO MANEJA", "NÚMERO", "QUÉ ES")?;
-    for Device { identity, driver } in all {
-        let Identity { connection, vendor, model, class } = identity;
+    for Device { what, driver } in all {
+        let driver = driver.as_ref().map_or("nadie", Name::as_str);
+        let Identity { connection, vendor, model, class } = match what {
+            Thing::Device(identity) => identity,
+            Thing::Partition(partition) => {
+                let number = Text::<32>::of(format_args!("parte {}", partition.number));
+                let size = Size(partition.count.saturating_mul(SECTOR as u64));
+                let what = Text::<64>::of(format_args!("{} de {size}", kind_of_partition(partition.kind)));
+                writeln!(out, "{:<9}  {:<42}  {driver}", number.as_str(), what.as_str())?;
+                continue;
+            }
+        };
         let what = match (vendor, model) {
             _ if connection == Connection::Usb => kind_on_usb(class),
             (built_in::VENDOR, built_in::SCREEN) => "Pantalla, tal como la dejó el firmware",
             (built_in::VENDOR, built_in::KEYBOARD) => "Teclado que no es USB",
             _ => kind_of(class),
         };
-        let driver = driver.as_ref().map_or("nadie", Name::as_str);
         writeln!(out, "{vendor:04x}:{model:04x}  {what:<42}  {driver}")?;
     }
     Ok(())
+}
+
+/// What is in a partition, as its table says. As it is on the disk, the first three parts of a GUID have their
+/// bytes the other way round.
+fn kind_of_partition(kind: Guid) -> &'static str {
+    /// C12A7328-F81F-11D2-BA4B-00A0C93EC93B (UEFI 2.10, table 5.7).
+    const EFI: Guid = *b"\x28\x73\x2a\xc1\x1f\xf8\xd2\x11\xba\x4b\x00\xa0\xc9\x3e\xc9\x3b";
+    if kind == EFI { "Partición de arranque" } else { "Partición" }
 }
 
 /// The same for an interface of one on USB: "USB Class Codes", in usb.org.
@@ -225,6 +244,7 @@ fn kind_of(class: u32) -> &'static str {
 mod tests {
     use super::*;
     use crate::programs::Limits;
+    use crate::storage::gpt::Partition;
 
     const LIMITS: Limits = Limits { memory: 64 << 20, threads: 200 };
 
@@ -320,9 +340,19 @@ mod tests {
     #[test]
     fn each_device_says_what_it_is_and_who_drives_it() {
         let new = |connection, vendor, model, class, driver: Option<&'static str>| Device {
-            identity: Identity { connection, vendor, model, class },
+            what: Thing::Device(Identity { connection, vendor, model, class }),
             driver: driver.map(Name::new),
         };
+        let partition = |number, kind, count, driver: Option<&'static str>| Device {
+            what: Thing::Partition(Partition { number, kind, id: [1; 16], start: 2048, count }),
+            driver: driver.map(Name::new),
+        };
+        let mut efi = [0; 16];
+        let fields = ["C12A7328", "F81F", "11D2"].map(|field| u32::from_str_radix(field, 16).expect("it is"));
+        efi[..4].copy_from_slice(&fields[0].to_le_bytes());
+        efi[4..6].copy_from_slice(&(fields[1] as u16).to_le_bytes());
+        efi[6..8].copy_from_slice(&(fields[2] as u16).to_le_bytes());
+        efi[8..].copy_from_slice(&[0xba, 0x4b, 0x00, 0xa0, 0xc9, 0x3e, 0xc9, 0x3b]);
         let device = |vendor, model, class, driver| new(Connection::Pci, vendor, model, class, driver);
         let on_usb = |vendor, model, class, driver| new(Connection::Usb, vendor, model, class, driver);
         let all = [
@@ -334,6 +364,8 @@ mod tests {
             on_usb(0x046d, 0xc31c, 0x03_0101, Some("usb-keyboard")),
             on_usb(0x046d, 0xc31c, 0x03_0000, None),
             on_usb(3, 4, 0x77_0000, None),
+            partition(1, efi, 129_024, Some("writer")),
+            partition(128, [7; 16], u64::MAX, None),
         ];
         let text = written(|out| devices(out, all.into_iter()));
         let words = |line: &str| {
@@ -352,6 +384,8 @@ mod tests {
                 "046d:c31c|USB: teclado|usb-keyboard",
                 "046d:c31c|USB: teclas, luces o mandos|nadie",
                 "0003:0004|USB: no sé qué es|nadie",
+                "parte 1|Partición de arranque de 63 MiB|writer",
+                "parte 128|Partición de 17179869184 GiB|nadie",
             ]
         );
         // All the names have to fit in their column.

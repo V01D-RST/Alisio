@@ -97,7 +97,12 @@ fn look(init: &Init) {
     assert!(own.memory < programs && programs < all - free, "{programs} of {all}, and {free} are free");
     assert!(free > all / 2, "{free} of {all} are free, and nobody has asked for much");
 
-    let devices = || init.devices().map(|device| device.identity);
+    let devices = || {
+        init.devices().map(|device| match device.what {
+            Thing::Device(identity) => identity,
+            Thing::Partition(_) => panic!("nobody has found any"),
+        })
+    };
     assert!(devices().count() > 2, "there are some in each machine");
     assert!(devices().eq(devices()));
     for model in [built_in::SCREEN, built_in::KEYBOARD] {
@@ -161,7 +166,7 @@ fn lie(channel: Handle, init: &Init) {
     let identity = Identity { connection: Connection::Usb, vendor: 1, model: 2, class: 3 };
     init.tell_of(identity, its).expect("it listens");
     assert_eq!(wait_for(ConditionKind::CLOSED, own.get(), soon()), Ok(()));
-    assert!(init.devices().all(|device| device.identity != identity));
+    assert!(init.devices().all(|device| device.what != Thing::Device(identity)));
     log!("self-test: init refuses what is not right");
 }
 

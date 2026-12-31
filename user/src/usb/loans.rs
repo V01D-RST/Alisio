@@ -32,8 +32,7 @@ impl Loan {
 
     /// Whether that is a part of it that can move at once.
     pub fn has(&self, offset: usize, len: usize) -> bool {
-        let end = offset.checked_add(len).filter(|end| len > 0 && *end <= self.count * PAGE);
-        end.is_some_and(|end| end.div_ceil(PAGE) - offset / PAGE <= MOST_TOUCHED)
+        is_there(self.count, offset, len)
     }
 
     /// How to tell the controller to move that part, in packets of that size.
@@ -59,6 +58,12 @@ impl Loan {
         }
         blocks
     }
+}
+
+/// Whether that is a part of something with that many pages, and can move at once.
+pub fn is_there(pages: usize, offset: usize, len: usize) -> bool {
+    let end = offset.checked_add(len).filter(|end| len > 0 && *end <= pages * PAGE);
+    end.is_some_and(|end| end.div_ceil(PAGE) - offset / PAGE <= MOST_TOUCHED)
 }
 
 /// What a ring gets for that.

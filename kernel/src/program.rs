@@ -5,7 +5,7 @@ use alloc::sync::Arc;
 use core::fmt;
 use core::sync::atomic::Ordering;
 
-use alisio_abi::boot::PAGE_SIZE;
+use alisio_abi::boot::{BootPartition, PAGE_SIZE};
 use alisio_abi::program::{Error, STACK_END};
 use alisio_arch::cpu;
 use alisio_arch::extended::{self, ExtendedState};
@@ -18,12 +18,16 @@ use crate::accounts;
 use crate::console::println;
 use crate::groups::OpenGroup;
 use crate::memory::Room;
+use crate::once::Once;
 use crate::process::{Ending, Name, Process};
 use crate::space::{self, Memory, Space, WhenCloned};
 use crate::{cpus, interrupts, memory};
 
 /// What the CPU must have. All those of the last ten years do.
 const NEEDED: [(Feature, &str); 2] = [(Feature::Xsave, "xsave"), (Feature::Fsgsbase, "fsgsbase")];
+
+/// For the first program: it decides who can write there. This only passes it on.
+pub static BOOT_PARTITION: Once<BootPartition> = Once::new();
 
 /// Lets this CPU run programs, if it can.
 ///

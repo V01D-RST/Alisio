@@ -6,7 +6,8 @@
 //! one gets the same doors and its clients can call again.
 //!
 //! Some programs find devices behind the one that they drive, which can come and go (docs/adr/0018). They make
-//! the door for each one, and close it when the device is not there any more: see [`Found`].
+//! the door for each one, and close it when the device is not there any more: see [`Found`]. The partitions of a
+//! disk are the same, but only one of them can be written: see [`boot`].
 
 use core::{array, fmt, mem};
 
@@ -23,17 +24,19 @@ use crate::programs::{Child, Ending, StartError, Starter};
 use crate::server::{Order, give_door, is_of_use};
 use crate::waits::{create_event, now, on, signal, until_any, wait_for};
 
+pub mod boot;
 pub mod drivers;
 mod failures;
 pub mod requests;
 pub mod table;
 
+use boot::Boot;
 use drivers::Drivers;
 use failures::Failures;
-use requests::{Answer, INIT, Request};
+use requests::{Answer, INIT, Request, Thing};
 use table::{Entry, Kind, MAX_ENTRIES, check, is_needed};
 
-/// How many devices can be there at the same time that the kernel does not know.
+/// How many devices and partitions can be there at the same time that the kernel does not know.
 const MAX_FOUND: usize = 64;
 
 /// What a program has to end in order, in nanoseconds.
@@ -59,12 +62,14 @@ enum Driven {
     Found(usize),
 }
 
-/// A device that another program has found.
+/// A device that another program has found, or a partition.
 struct Found {
-    identity: Identity,
+    what: Thing,
     /// That of its driver. The other side is closed when the device is not there any more, or when nobody can
     /// use it because whoever found it has failed.
     door: Owned,
+    /// That of whoever can write in this partition too, which is only the driver of that of the start.
+    writes: Option<Owned>,
     is_gone: bool,
     /// Places in the table: who found it, and who drives it. If nobody can, maybe later.
     finder: usize,
@@ -77,6 +82,10 @@ struct Manager<'a> {
     /// How many devices the kernel knows.
     known: u64,
     found: [Option<Found>; MAX_FOUND],
+    /// Which partition is the one from which the computer started.
+    boot: Boot,
+    /// Whether each one has said that it has already told all that was there when it started.
+    has_told_all: [bool; MAX_ENTRIES],
     starter: Starter<'a>,
     /// See [`LOG`].
     machine: Handle,
@@ -119,6 +128,8 @@ pub fn run(table: &[Entry], starter: Starter, first: &First) -> Outcome {
         drivers,
         known,
         found: [const { None }; _],
+        boot: Boot::Unknown(first.boot),
+        has_told_all: [false; _],
         starter,
         machine,
         news: Owned::new(create_event(0).expect("nothing else has any memory yet")),
@@ -153,7 +164,7 @@ fn find_devices(table: &[Entry], machine: Handle) -> (Drivers<Driven>, u64) {
             }
         };
         if let Ok(identity) = Identity::of(device.get())
-            && let Some(index) = drivers.add(identity, Driven::Given(device, count))
+            && let Some(index) = drivers.add(|which| which.includes(identity), Driven::Given(device, count))
         {
             log!("{} drives {identity}", drivers.table()[index].name);
         }
@@ -161,7 +172,9 @@ fn find_devices(table: &[Entry], machine: Handle) -> (Drivers<Driven>, u64) {
     }
     for (index, entry) in drivers.table().iter().enumerate() {
         // Those that others find come later.
-        if !drivers.can_start(index) && !matches!(entry.drives, Some(Which::Interface(_))) {
+        if !drivers.can_start(index)
+            && !matches!(entry.drives, Some(Which::Interface(_) | Which::BootPartition))
+        {
             log!("{} has nothing to drive", entry.name);
         }
     }
@@ -177,6 +190,9 @@ impl Manager<'_> {
         }
         // The place that one leaves can be for another.
         while (0..MAX_FOUND).any(|place| self.look_at_found(place)) {}
+        if self.decide_who_can_write() {
+            while (0..MAX_FOUND).any(|place| self.look_at_found(place)) {}
+        }
         let is_over = |index: usize| matches!(self.states[index], State::Over);
         let has_work = |(index, entry): (usize, &Entry)| entry.kind != Kind::Service && !is_over(index);
         self.is_finishing |= !self.drivers.table().iter().enumerate().any(has_work);
@@ -257,10 +273,16 @@ impl Manager<'_> {
             }
             None if self.is_finishing => false,
             None => {
-                let Some(index) = self.drivers.add(found.identity, Driven::Found(place)) else {
+                let is_it = |which: Which| match found.what {
+                    Thing::Device(identity) => which.includes(identity),
+                    Thing::Partition(partition) => {
+                        which == Which::BootPartition && self.boot.is(partition, found.finder)
+                    }
+                };
+                let Some(index) = self.drivers.add(is_it, Driven::Found(place)) else {
                     return false;
                 };
-                log!("{} drives {}", self.drivers.table()[index].name, found.identity);
+                log!("{} drives {}", self.drivers.table()[index].name, found.what);
                 found.driver = Some(index);
                 self.states[index] = State::Waiting(0);
                 // What happened to the last one with that name has nothing to do with this device.
@@ -270,21 +292,51 @@ impl Manager<'_> {
             Some(index) if found.is_gone => {
                 // When all ends, whoever found it does it after its driver.
                 if is_new && !matches!(self.states[index], State::Over) {
-                    log!(
-                        "{} is not there any more, for {}",
-                        found.identity,
-                        self.drivers.table()[index].name
-                    );
+                    log!("{} is not there any more, for {}", found.what, self.drivers.table()[index].name);
                 }
                 let is_over = self.tell_to_finish(index);
                 if is_over {
                     self.drivers.remove(index);
                     self.found[place] = None;
+                    if self.boot.lose(index) && !self.is_finishing {
+                        log!("nobody can write any more: {}", boot::Reason::Gone);
+                    }
                 }
                 is_over
             }
             Some(_) => false,
         }
+    }
+
+    /// When all that was there at the start is known, if somebody wants to write. Returns whether it is now.
+    fn decide_who_can_write(&mut self) -> bool {
+        let mut entries = self.drivers.table().iter().enumerate();
+        let wants_to = |entry: &Entry| entry.drives == Some(Which::BootPartition);
+        let is_looking = |(index, entry): (usize, &Entry)| {
+            let is_there = self.drivers.can_start(index) && !matches!(self.states[index], State::Over);
+            entry.finds_devices && is_there && !self.has_told_all[index]
+        };
+        if !matches!(self.boot, Boot::Unknown(_))
+            || self.is_finishing
+            || !self.drivers.table().iter().any(wants_to)
+            || entries.any(is_looking)
+        {
+            return false;
+        }
+        let there = self.found.iter().flatten().filter(|found| !found.is_gone);
+        self.boot.decide(there.filter_map(|found| match found.what {
+            Thing::Partition(partition) => Some((partition, found.finder)),
+            Thing::Device(_) => None,
+        }));
+        match self.boot {
+            Boot::Known(partition, finder) => {
+                let name = self.drivers.table()[finder].name;
+                log!("this started from {} of {name}", Thing::Partition(partition));
+            }
+            Boot::Nobody(reason) => log!("nobody can write in any partition: {reason}"),
+            Boot::Unknown(_) => (),
+        }
+        true
     }
 
     /// Does one of the things that it asks for, so that it cannot leave the others without attention.
@@ -301,8 +353,13 @@ impl Manager<'_> {
         };
         let request = Request::read(&letter);
         // From here on, these are of whoever has them.
-        let handles = letter.handles().iter().map(|handle| Owned::new(*handle));
-        let given = handles.fold(None, |first, handle| first.or(Some(handle)));
+        let mut given = [None, None];
+        for (index, handle) in letter.handles().iter().enumerate() {
+            let handle = Owned::new(*handle);
+            if let Some(place) = given.get_mut(index) {
+                *place = Some(handle);
+            }
+        }
         let answer_to_it = request.and_then(|request| self.obey(index, request, given));
         // It can have ended itself. And if nobody waits for the answer, there is nothing else to do.
         let Some(reply) = reply else { return };
@@ -313,10 +370,20 @@ impl Manager<'_> {
     }
 
     /// `given` is what has come with that.
-    fn obey(&mut self, who: usize, request: Request, given: Option<Owned>) -> Option<Answer> {
+    fn obey(&mut self, who: usize, request: Request, given: [Option<Owned>; 2]) -> Option<Answer> {
         let Entry { name, asks_init, finds_devices, .. } = self.drivers.table()[who];
-        if let Request::Found(identity, _) = request {
-            return self.find(who, identity, given.filter(|_| finds_devices)?).then_some(Answer::Done);
+        let is_found = match request {
+            _ if !finds_devices => None,
+            Request::Found(identity, _) => Some(self.find(who, Thing::Device(identity), given)),
+            Request::FoundPartition(partition, _) => Some(self.find(who, Thing::Partition(partition), given)),
+            Request::AllIsFound => {
+                self.has_told_all[who] = true;
+                Some(true)
+            }
+            _ => None,
+        };
+        if let Some(is_found) = is_found {
+            return is_found.then_some(Answer::Done);
         }
         if !asks_init {
             return None;
@@ -328,19 +395,19 @@ impl Manager<'_> {
                 Some(Answer::Program(self.describe(places.nth(number.try_into().ok()?)?)))
             }
             Request::Device(number) => {
-                let (identity, driver) = match number.checked_sub(self.known) {
+                let (what, driver) = match number.checked_sub(self.known) {
                     None => {
                         let identity = Identity::of(devices::find(self.machine, number).ok()??.get()).ok()?;
                         let is_it = |driven: &Driven| matches!(driven, Driven::Given(_, at) if *at == number);
-                        (identity, self.drivers.driver_of(is_it))
+                        (Thing::Device(identity), self.drivers.driver_of(is_it))
                     }
                     Some(number) => {
                         let mut there = self.found.iter().flatten().filter(|found| !found.is_gone);
                         let found = there.nth(number.try_into().ok()?)?;
-                        (found.identity, found.driver.map(|index| self.drivers.table()[index].name))
+                        (found.what, found.driver.map(|index| self.drivers.table()[index].name))
                     }
                 };
-                Some(Answer::Device(requests::Device { identity, driver }))
+                Some(Answer::Device(requests::Device { what, driver }))
             }
             Request::Memory => {
                 let [all, free] = [ALL_MEMORY, FREE_MEMORY].map(|what| look_at_machine(self.machine, what));
@@ -356,21 +423,24 @@ impl Manager<'_> {
                 (self.is_finishing, self.must_restart) = (true, true);
                 Some(Answer::Done)
             }
-            Request::Found(..) => None,
+            Request::Found(..) | Request::FoundPartition(..) | Request::AllIsFound => None,
         }
     }
 
-    /// Returns whether there is room for it. Otherwise, its door is closed.
-    fn find(&mut self, finder: usize, identity: Identity, door: Owned) -> bool {
+    /// `doors` are those for reading, or for all if it is not a partition, and for writing. Returns whether there
+    /// is room for it. Otherwise, its doors are closed.
+    fn find(&mut self, finder: usize, what: Thing, doors: [Option<Owned>; 2]) -> bool {
+        let [Some(door), writes] = doors else { return false };
         // Anything could come here, and nothing that a program sends can stop this one.
-        if self.is_finishing || !is_of_use(door.get()) {
+        let is_of_use = is_of_use(door.get()) && writes.as_ref().is_none_or(|door| is_of_use(door.get()));
+        if self.is_finishing || !is_of_use {
             return false;
         }
         let Some(place) = self.found.iter_mut().find(|found| found.is_none()) else {
-            log!("there are too many devices, so nobody can use {identity}");
+            log!("there are too many devices, so nobody can use {what}");
             return false;
         };
-        *place = Some(Found { identity, door, is_gone: false, finder, driver: None });
+        *place = Some(Found { what, door, writes, is_gone: false, finder, driver: None });
         true
     }
 
@@ -428,7 +498,8 @@ impl Manager<'_> {
             }
             Some(Driven::Found(place)) => {
                 let found = self.found[*place].as_ref().expect("it is there until its driver is over");
-                Some((&found.door, OF_CLIENT))
+                // Only the partition of the start has a driver, so this is what can write.
+                Some((found.writes.as_ref().unwrap_or(&found.door), OF_CLIENT))
             }
             None => None,
         };
@@ -514,6 +585,7 @@ impl Manager<'_> {
         // The next one will have others. The services that it used see that this one is not there.
         self.doors[index] = [const { None }; _];
         self.requests[index] = None;
+        self.has_told_all[index] = false;
         if pause.is_none() {
             // Its clients have to know that nobody will answer them.
             let name = self.drivers.table()[index].name;

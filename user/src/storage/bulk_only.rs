@@ -28,6 +28,32 @@ pub trait Wire {
     fn rest(&self, nanoseconds: u64);
 }
 
+impl<W: Wire> Wire for &W {
+    fn transfer(&self, way: Way, place: Place) -> Result<usize, Failure> {
+        (**self).transfer(way, place)
+    }
+
+    fn reset(&self) -> Result<(), Failure> {
+        (**self).reset()
+    }
+
+    fn own(&self) -> Shared<'_> {
+        (**self).own()
+    }
+
+    fn own_loan(&self) -> u8 {
+        (**self).own_loan()
+    }
+
+    fn now(&self) -> u64 {
+        (**self).now()
+    }
+
+    fn rest(&self, nanoseconds: u64) {
+        (**self).rest(nanoseconds);
+    }
+}
+
 pub const OWN_PAGES: usize = 1;
 // What is in that memory, by where it starts.
 const COMMAND: usize = 0;

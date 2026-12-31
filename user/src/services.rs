@@ -13,10 +13,14 @@ use crate::programs::Limits;
 pub const SHELL: Name = Name::new("shell");
 /// Who takes care of a USB controller. Nobody uses this name: who drives what it finds gets a door of its own.
 const USB: Name = Name::new("usb");
+/// Who takes care of a disk on USB. As with the last one, its partitions have doors of their own.
+const USB_STORAGE: Name = Name::new("usb-storage");
 /// The code of those that are as this program expects (xHCI, section 5.2.2).
 const USB_CONTROLLER: Which = Which::Class(0x0c_0330);
 /// The keyboards that any firmware understands (HID 1.11, sections 4.1 to 4.3).
 const SIMPLE_KEYBOARD: Which = Which::Interface(0x03_0101);
+/// The disks that are as this program expects: see [`crate::storage`].
+const USB_DISK: Which = Which::Interface(0x08_0650);
 
 pub const TABLE: &[Entry] = &[
     Entry { writes_log: true, ..Entry::service(LOG_SERVICE, "log", &[]) },
@@ -32,6 +36,11 @@ pub const TABLE: &[Entry] = &[
     Entry {
         drives: Some(SIMPLE_KEYBOARD),
         ..Entry::service(USB_KEYBOARD, "usb-keyboard", &[LOG_SERVICE, CONSOLE])
+    },
+    Entry {
+        finds_devices: true,
+        drives: Some(USB_DISK),
+        ..Entry::service(USB_STORAGE, "usb-storage", &[LOG_SERVICE])
     },
     Entry {
         kind: Kind::Session,
