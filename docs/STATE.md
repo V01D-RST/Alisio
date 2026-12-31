@@ -233,8 +233,10 @@ HP y el MSI no se ha probado nada.
 - **Servicios:**
   - Un servicio atascado, que no termina, no se detecta solo. Quien le pregunta puede poner un límite de tiempo.
   - Uno que falla varias veces seguidas tarda hasta 10 s en volver.
-  - Reiniciar el equipo, los anillos y dar permisos distintos a cada cliente llegan con lo primero que los use: tareas 9, 11 y 16.
+  - Los anillos y dar permisos distintos a cada cliente llegan con lo primero que los use: tareas 11 y 16.
   - `log` solo escribe en el registro del kernel, que está en la RAM. Una línea se pierde si `log` tarda más de 1 s en volver.
+  - Ninguna prueba nota que un programa gaste CPU sin hacer nada útil: nadie mide lo que gasta cada uno. Se podrá cuando `programas` lo
+    enseñe.
 - Los archivos del USB no llevan suma de comprobación: uno cortado se detecta, pero un byte cambiado, no siempre.
 - **Objetos:**
   - La memoria se reserva entera al crearla, no al usarla, y cada objeto tiene como mucho 1 GiB.
