@@ -143,26 +143,43 @@ struct Driver {
     connection: Connection,
     /// It has asked the device for something, and waits for the answer.
     reply: Option<Owned>,
-    /// From which endpoints it waits for something: a bit for the number of each one.
-    reads: u16,
+    /// From which endpoints it waits for something.
+    reads: Endpoints,
 }
 
 impl Driver {
     fn new(connection: Connection) -> Self {
-        Self { connection, reply: None, reads: 0 }
+        Self { connection, reply: None, reads: Endpoints::default() }
     }
 
     fn waits_for(&self, ended: Ended) -> bool {
         match ended {
             Ended::Request => true,
-            Ended::Data(address) => self.reads & bit(address) != 0,
+            Ended::Data(address) => self.reads.has(address),
         }
     }
 }
 
-/// All those that give something have another number.
-fn bit(address: u8) -> u16 {
-    1 << (address & 0xf)
+/// Some of those that give something, by their address: a bit for the number of each one.
+#[derive(Clone, Copy, Debug, Default)]
+struct Endpoints(u16);
+
+impl Endpoints {
+    fn bit(address: u8) -> u16 {
+        1 << (address & 0xf)
+    }
+
+    fn has(self, address: u8) -> bool {
+        self.0 & Self::bit(address) != 0
+    }
+
+    fn add(&mut self, address: u8) {
+        self.0 |= Self::bit(address);
+    }
+
+    fn remove(&mut self, address: u8) {
+        self.0 &= !Self::bit(address);
+    }
 }
 
 fn attend<M: Machine, T: Future>(
@@ -258,7 +275,7 @@ fn tell<M: Machine>(bus: &Bus<M>, server: &mut Server, place: &mut Place) {
         match ended {
             Some(Ended::Request) => _ = driver.reply.take().map(|reply| answer_with(reply, &letter)),
             Some(Ended::Data(address)) => {
-                driver.reads &= !bit(address);
+                driver.reads.remove(address);
                 let channel = server.channel(driver.connection);
                 if !channel.is_some_and(|channel| send(channel, &letter).is_ok()) {
                     // It is not there, or it asks for a lot and reads nothing.
@@ -300,7 +317,7 @@ fn obey<M: Machine>(
             }
             Some(Request::Read(address)) => {
                 if bus.read(*interface, address) {
-                    driver.reads |= bit(address);
+                    driver.reads.add(address);
                 } else if let Some(channel) = server.channel(connection) {
                     Data { address, answer: Answer::Refused }.write(&mut letter);
                     // If it does not read what there is, it would not see this either.
@@ -313,5 +330,21 @@ fn obey<M: Machine>(
     }
     if let Some(reply) = reply {
         answer_with(reply, &letter);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_driver_can_wait_for_several_endpoints() {
+        let mut reads = Endpoints::default();
+        let all = |reads: Endpoints| [0x81, 0x82, 0x8f].map(|address| reads.has(address));
+        assert_eq!(all(reads), [false; 3]);
+        [0x81, 0x81, 0x8f].into_iter().for_each(|address| reads.add(address));
+        assert_eq!(all(reads), [true, false, true]);
+        reads.remove(0x81);
+        assert_eq!(all(reads), [false, false, true]);
     }
 }
