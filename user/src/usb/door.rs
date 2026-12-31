@@ -9,11 +9,12 @@ use super::blocks::Setup;
 use super::contexts::Kind;
 use super::descriptors::{self, MOST_ENDPOINTS};
 use super::devices::{MOST_SENT, Problem};
+use super::loans::{MOST_LOANS, MOST_PAGES};
 use crate::birth::DEVICE;
 use crate::devices::{Connection, Identity};
 use crate::doors::connect;
 use crate::messages::{ask, receive, send};
-use crate::objects::Owned;
+use crate::objects::{Owned, copy};
 use crate::waits::after;
 
 /// The longest data that a device can give to a request.
@@ -29,6 +30,25 @@ pub enum Request<'a> {
     /// Something from the endpoint with that address, when there is anything. Nobody waits for the answer: it
     /// comes as another message, and before it there can be other answers. See [`Data`].
     Read(u8),
+    /// The device can read and write the first pages of that memory, as many as this, until the driver goes or
+    /// gives this back. The answer is a number for it, in a byte.
+    Lend(Handle, u8),
+    /// That one is not needed any more. If something moves there now, it goes on until it ends.
+    GiveBack(u8),
+    /// The answer comes when it ends, and is how much has moved: four bytes.
+    Move(Part),
+    /// Both sides have to forget all that the endpoints of bulk were doing.
+    StartAgain,
+}
+
+/// What moves at once: through the endpoint with that address, which says whether it comes or goes, and that part
+/// of something that the driver has lent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Part {
+    pub address: u8,
+    pub loan: u8,
+    pub offset: u32,
+    pub len: u32,
 }
 
 /// What comes after that.
@@ -66,24 +86,44 @@ impl<'a> Request<'a> {
     const DESCRIBE: u8 = 1;
     const CONTROL: u8 = 2;
     const READ: u8 = 3;
+    const LEND: u8 = 4;
+    const GIVE_BACK: u8 = 5;
+    const MOVE: u8 = 6;
+    const START_AGAIN: u8 = 7;
 
     pub fn write(self, letter: &mut Letter) {
         match self {
             Self::Describe => write(letter, &[&[Self::DESCRIBE]]),
             Self::Control(setup, sent) => write(letter, &[&[Self::CONTROL], &setup.0, sent]),
             Self::Read(address) => write(letter, &[&[Self::READ, address]]),
+            Self::Lend(memory, count) => letter.write(&[Self::LEND, count], &[memory]),
+            Self::GiveBack(loan) => write(letter, &[&[Self::GIVE_BACK, loan]]),
+            Self::Move(Part { address, loan, offset, len }) => {
+                write(letter, &[&[Self::MOVE, address, loan], &offset.to_le_bytes(), &len.to_le_bytes()]);
+            }
+            Self::StartAgain => write(letter, &[&[Self::START_AGAIN]]),
         }
     }
 
     pub fn read(letter: &'a Letter) -> Option<Self> {
-        let (kind, rest) = letter.bytes().split_first().filter(|_| letter.handles().is_empty())?;
+        let (kind, rest) = letter.bytes().split_first()?;
+        if let ([memory], Self::LEND, &[count]) = (letter.handles(), *kind, rest) {
+            return Some(Self::Lend(*memory, count));
+        }
         match (*kind, rest) {
+            _ if !letter.handles().is_empty() => None,
             (Self::DESCRIBE, []) => Some(Self::Describe),
             (Self::CONTROL, _) => {
                 let (setup, sent) = rest.split_first_chunk()?;
                 (sent.len() <= MOST_SENT).then_some(Self::Control(Setup(*setup), sent))
             }
             (Self::READ, &[address]) => Some(Self::Read(address)),
+            (Self::GIVE_BACK, &[loan]) => Some(Self::GiveBack(loan)),
+            (Self::MOVE, &[address, loan, a, b, c, d, e, f, g, h]) => {
+                let [offset, len] = [[a, b, c, d], [e, f, g, h]].map(u32::from_le_bytes);
+                Some(Self::Move(Part { address, loan, offset, len }))
+            }
+            (Self::START_AGAIN, []) => Some(Self::StartAgain),
             _ => None,
         }
     }
@@ -244,13 +284,16 @@ impl From<Error> for Failure {
     }
 }
 
+const _: () = assert!(MOST_LOANS <= 1 << u8::BITS && MOST_PAGES < 1 << u8::BITS, "it does not fit in a byte");
+
 /// The interface that a program drives.
 #[derive(Debug)]
 pub struct Interface(Owned);
 
 impl Interface {
-    /// What takes the longest is a device that does not answer: 5 seconds, and what it was doing for others.
-    const LONGEST_WAIT: u64 = 60_000_000_000;
+    /// What takes the longest is to move data to a device that does not answer: 30 seconds, and what it was
+    /// doing for others.
+    const LONGEST_WAIT: u64 = 120_000_000_000;
 
     /// The program has got a door with the name [`DEVICE`]. If another one was using it, that one cannot any
     /// more.
@@ -280,9 +323,49 @@ impl Interface {
         self.ask(Request::Control(setup, sent), letter)
     }
 
+    /// Lets the device use the first pages of a memory of this program, which nobody else should be changing.
+    /// Gives a number for it.
+    pub fn lend(&self, memory: Handle, pages: usize) -> Result<u8, Failure> {
+        let count = pages.try_into().map_err(|_| Failure::Refused)?;
+        let copy = Owned::new(copy(memory, Rights::READ.and(Rights::WRITE).and(Rights::SEND))?);
+        let mut letter = Letter::EMPTY;
+        Request::Lend(copy.get(), count).write(&mut letter);
+        let result = ask(self.0.get(), &mut letter, after(Self::LONGEST_WAIT));
+        // If nobody has got it, it still is there (see `CALL`).
+        if result.is_ok() || letter.count == 0 {
+            copy.release();
+        }
+        result?;
+        match Self::read(&letter)? {
+            &[loan] => Ok(loan),
+            _ => Err(Failure::Refused),
+        }
+    }
+
+    /// The device cannot use that one any more, when it finishes what it is doing there.
+    pub fn give_back(&self, loan: u8) -> Result<(), Failure> {
+        self.ask(Request::GiveBack(loan), &mut { Letter::EMPTY }).map(drop)
+    }
+
+    /// Moves that, and waits until it ends. Gives how much has moved: a device can always give less.
+    pub fn transfer(&self, part: Part) -> Result<usize, Failure> {
+        let mut letter = Letter::EMPTY;
+        let moved = self.ask(Request::Move(part), &mut letter)?.try_into().map_err(|_| Failure::Refused)?;
+        Ok(u32::from_le_bytes(moved) as usize)
+    }
+
+    /// Makes the endpoints of bulk start from nothing, at both sides.
+    pub fn start_again(&self) -> Result<(), Failure> {
+        self.ask(Request::StartAgain, &mut { Letter::EMPTY }).map(drop)
+    }
+
     fn ask<'a>(&self, request: Request, letter: &'a mut Letter) -> Result<&'a [u8], Failure> {
         request.write(letter);
         ask(self.0.get(), letter, after(Self::LONGEST_WAIT))?;
+        Self::read(letter)
+    }
+
+    fn read(letter: &Letter) -> Result<&[u8], Failure> {
         match Answer::read(letter.bytes()) {
             Some(Answer::Done(data)) => Ok(data),
             Some(Answer::Failed(fault)) => Err(Failure::Device(fault)),
@@ -319,14 +402,33 @@ mod tests {
             Request::Control(setup, &[]),
             Request::Control(setup, &sent),
             Request::Read(0x81),
+            Request::Lend(Handle(3), 32),
+            Request::GiveBack(63),
+            Request::Move(Part { address: 0x82, loan: 7, offset: 0x1234_5678, len: 0x9abc_def0 }),
+            Request::StartAgain,
         ] {
             let mut letter = Letter::EMPTY;
             request.write(&mut letter);
             assert_eq!(Request::read(&letter), Some(request));
-            letter.count = 1;
+            letter.count += 1;
             assert_eq!(Request::read(&letter), None, "nobody wants that object");
         }
-        for wrong in [&[][..], &[0], &[1, 1], &[2, 1, 2, 3, 4, 5, 6, 7], &[2; 74], &[3], &[3, 1, 1], &[4]] {
+        for wrong in [
+            &[][..],
+            &[0],
+            &[1, 1],
+            &[2, 1, 2, 3, 4, 5, 6, 7],
+            &[2; 74],
+            &[3],
+            &[3, 1, 1],
+            &[4, 1],
+            &[5],
+            &[5, 1, 1],
+            &[6; 10],
+            &[6; 12],
+            &[7, 1],
+            &[8],
+        ] {
             let mut letter = Letter::EMPTY;
             letter.write(wrong, &[]);
             assert_eq!(Request::read(&letter), None, "{wrong:?}");

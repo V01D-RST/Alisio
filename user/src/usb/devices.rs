@@ -906,10 +906,14 @@ impl<M: Machine> Bus<'_, M> {
     }
 
     /// Lets the driver of that interface move data to and from its own memory, which is in those pages for the
-    /// controller. Gives a number for it, or nothing if there is no room. It can be used until
-    /// [`Self::next_unused`] gives the same number.
+    /// controller. Gives a number for it, or nothing if there is no room or it cannot reach them. It can be used
+    /// until [`Self::next_unused`] gives the same number.
     pub fn lend(&self, interface: Interface, pages: &[u64]) -> Option<usize> {
-        let new = Loan::new(interface, pages).filter(|_| self.has_interface(interface))?;
+        let is_near = |page: &u64| self.capabilities.reaches_all || page >> 32 == 0;
+        if !pages.iter().all(is_near) || !self.has_interface(interface) {
+            return None;
+        }
+        let new = Loan::new(interface, pages)?;
         self.with(|memory| {
             let is_its = |loan: &&Loan| loan.owner == interface;
             if memory.loans.iter().flatten().filter(is_its).count() >= MOST_OF_ONE {

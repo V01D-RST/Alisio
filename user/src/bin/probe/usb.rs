@@ -10,11 +10,12 @@ use system::manager::requests::{self, INIT, Init, Program};
 use system::manager::table::Entry;
 use system::messages::{ask, send};
 use system::names::Name;
-use system::objects::Owned;
+use system::objects::{Owned, copy, create_memory};
 use system::server::{Event, Server};
 use system::usb::blocks::Setup;
 use system::usb::contexts::Kind;
-use system::usb::door::{Answer, Data, Endpoint, Failure, Fault, Interface, Request};
+use system::usb::door::{Answer, Data, Endpoint, Failure, Fault, Interface, Part, Request};
+use system::usb::loans::MOST_OF_ONE;
 use system::waits::*;
 
 use crate::services::{self, ADD, BY_MISTAKE, COUNTER, COUNTS, fail, once, request, service, service_of};
@@ -77,6 +78,7 @@ pub fn abuse(channel: Handle) {
     }
     if starts == 1 {
         ask_for_everything(&keyboard);
+        // It has all the loans that it can, and the next ones have the same.
         read_keys(&own, keyboard);
     }
     log!("self-test: a driver that failed did not leave anything half done");
@@ -134,8 +136,42 @@ fn ask_for_everything(keyboard: &Interface) {
             assert_eq!(Answer::read(letter.bytes()), Some(Answer::Refused), "round {round}");
         }
     }
+    lend_everything(keyboard);
     look(keyboard);
     log!("self-test: a driver cannot ask for what is not of its interface");
+}
+
+fn lend_everything(keyboard: &Interface) {
+    const PAGE: u64 = 4096;
+    let refused: Result<u8, _> = Err(Failure::Refused);
+    let memory = create_memory(4 * PAGE).map(Owned::new).expect("there is room");
+    for count in [0, 5, 33, 255] {
+        assert_eq!(keyboard.lend(memory.get(), count), refused, "{count} pages");
+    }
+    // Something that is not a memory, and one that this program can only read.
+    let event = create_event(0).map(Owned::new).expect("there is room");
+    let read = copy(memory.get(), Rights::READ.and(Rights::SEND)).map(Owned::new).expect("there is room");
+    let mut letter = Letter::EMPTY;
+    for wrong in [event, read] {
+        Request::Lend(wrong.release(), 1).write(&mut letter);
+        assert_eq!(ask(keyboard.channel(), &mut letter, soon()), Ok(()));
+        assert_eq!(Answer::read(letter.bytes()), Some(Answer::Refused));
+    }
+    // As many as one can have, and many times, so none can be left behind.
+    for _ in 0..20 {
+        let loans = [(); MOST_OF_ONE].map(|()| keyboard.lend(memory.get(), 4).expect("there is room"));
+        assert_eq!(keyboard.lend(memory.get(), 4), refused, "it has too many");
+        for loan in loans {
+            // A keyboard has nowhere to use it.
+            let part = Part { address: KEYS, loan, offset: 0, len: 8 };
+            assert_eq!(keyboard.transfer(part), Err(Failure::Refused));
+            assert_eq!(keyboard.give_back(loan), Ok(()));
+            assert_eq!(keyboard.give_back(loan), Err(Failure::Refused));
+        }
+    }
+    assert_eq!(keyboard.start_again(), Ok(()), "there is nothing to do");
+    // These are for whoever comes after it.
+    (0..MOST_OF_ONE).for_each(|_| _ = keyboard.lend(memory.get(), 1).expect("there is room"));
 }
 
 /// What comes, and there is nothing else to wait for.
@@ -167,6 +203,7 @@ fn read_keys(own: &Own, keyboard: Interface) -> ! {
     keyboard.start_reading(KEYS, &mut letter).expect("it listens");
     let other = Interface::open(own).expect("it is there");
     look(&other);
+    lend_everything(&other);
     assert_eq!(wait_for(ConditionKind::CLOSED, keyboard.channel(), soon()), Ok(()));
     assert_eq!(keyboard.take(&mut letter), Err(Failure::Gone));
     wait_for_key(&other, 2, 5);

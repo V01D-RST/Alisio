@@ -362,3 +362,13 @@ fn a_driver_can_only_use_what_is_its_own() {
     };
     play_often(3, |_| (), scene);
 }
+
+#[test]
+fn a_controller_is_not_given_what_it_cannot_reach() {
+    let scene = |stage: &mut Stage| {
+        let (_, stick) = plug_stick(stage, Speed::High);
+        assert!(stage.bus.lend(stick, &[0x5000, 1 << 32]).is_none());
+        assert!(stage.bus.lend(stick, &[0x5000, 0xffff_f000]).is_some());
+    };
+    play(Traits { reaches_all: false, ..Traits::default() }, 7, |_| (), scene);
+}
