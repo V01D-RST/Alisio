@@ -6,7 +6,7 @@
 use core::fmt::{self, Write};
 
 use crate::qr::{self, Code, MAX_VERSION, MIN_VERSION, QUIET_ZONE, capacity};
-use crate::terminal::{Canvas, Color};
+use alisio_text::terminal::{Canvas, Color};
 
 const DARK: Color = Color(0);
 const LIGHT: Color = Color(0xff_ffff);

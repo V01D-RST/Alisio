@@ -11,7 +11,7 @@ use alisio_arch::port::CpuPorts;
 use alisio_arch::serial::{COM1, Uart};
 use alisio_kcore::log_codes;
 use alisio_kcore::qr::Code;
-use alisio_kcore::terminal::{Canvas, Cell, Color, Style, Terminal};
+use alisio_text::terminal::{Canvas, Cell, Color, Style, Terminal};
 
 use crate::lock::Lock;
 
@@ -95,7 +95,7 @@ pub fn show_codes(rows: usize) -> bool {
 /// Must be called only once, with the framebuffer that the loader mapped.
 pub unsafe fn attach_screen(framebuffer: Framebuffer) {
     /// Room for 106 columns of 27-pixel letters on a 4K screen turned sideways.
-    static mut CELLS: [Cell; 16 * 1024] = [Cell::UNUSED; 16 * 1024];
+    static mut CELLS: [Cell; 2 * 16 * 1024] = [Cell::UNUSED; 2 * 16 * 1024];
     if framebuffer.is_usable() {
         let cells = &raw mut CELLS;
         // SAFETY: this runs once, so there is no other reference.

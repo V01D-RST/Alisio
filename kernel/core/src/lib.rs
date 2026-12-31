@@ -10,7 +10,6 @@ pub mod clock;
 pub mod cmdline;
 pub mod cpu;
 pub mod exception;
-pub mod font;
 mod growing;
 pub mod handles;
 #[cfg(test)]
@@ -28,5 +27,4 @@ pub mod qr;
 mod random;
 pub mod regions;
 pub mod scheduler;
-pub mod terminal;
 pub mod waits;

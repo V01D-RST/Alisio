@@ -9,7 +9,7 @@ const LOADER: [&str; 4] = ["--package=alisio-boot", "--target=x86_64-unknown-uef
 const KERNEL: [&str; 3] = ["--package=alisio-kernel", "--target=x86_64-unknown-none", "--release"];
 const PROGRAMS: [&str; 4] = ["--package=alisio-user", "--target=x86_64-unknown-none", "--release", "--bins"];
 /// Crates whose logic is tested on the development machine.
-const TESTABLE: [&str; 8] = [
+const TESTABLE: [&str; 9] = [
     "alisio-abi",
     "alisio-arch",
     "alisio-boot",
@@ -17,6 +17,7 @@ const TESTABLE: [&str; 8] = [
     "alisio-heap",
     "alisio-kcore",
     "alisio-paging",
+    "alisio-text",
     "alisio-user",
 ];
 

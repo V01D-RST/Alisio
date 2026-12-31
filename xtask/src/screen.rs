@@ -1,7 +1,7 @@
 //! Reads the kernel's text from a picture of the virtual machine's screen, by comparing
-//! it with the kernel's own font.
+//! it with the font of the system.
 
-use alisio_kcore::terminal::{Color, Layout};
+use alisio_text::terminal::{Color, Layout};
 
 /// A binary PPM picture.
 pub struct Picture<'a> {
@@ -51,7 +51,7 @@ pub fn read(picture: &Picture) -> String {
 #[cfg(test)]
 pub mod tests {
     use super::*;
-    use alisio_kcore::terminal::{Canvas, Cell, Terminal};
+    use alisio_text::terminal::{Canvas, Cell, Terminal};
     use std::fmt::Write;
 
     /// A screen, as a picture that has just been taken.
@@ -86,7 +86,7 @@ pub mod tests {
     #[test]
     fn reads_what_the_kernel_writes() {
         let mut screen = Screen::new(320, 200);
-        let mut cells = [Cell::UNUSED; 53 * 20];
+        let mut cells = [Cell::UNUSED; 2 * 53 * 20];
         Terminal::new(&mut screen, &mut cells).unwrap().write_str("Alisio kernel\n\n{0x1f} ok\n").unwrap();
         assert_eq!(read(&Picture::parse(&screen.file).unwrap()), "Alisio kernel\n\n{0x1f} ok");
         assert!(Picture::parse(&screen.file[..screen.file.len() - 1]).is_none());

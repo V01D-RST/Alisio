@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["abi", "boot", "kernel", "kernel/arch/x86_64", "kernel/core", "kernel/heap", "libs/elf", "libs/paging", "user", "xtask"]
+members = ["abi", "boot", "kernel", "kernel/arch/x86_64", "kernel/core", "kernel/heap", "libs/elf", "libs/paging", "libs/text", "user", "xtask"]
 # The kernel and the loader only build for their own targets; use `cargo xtask`.
 default-members = ["xtask"]
 
@@ -17,6 +17,7 @@ alisio-elf = { path = "libs/elf" }
 alisio-heap = { path = "kernel/heap" }
 alisio-kcore = { path = "kernel/core" }
 alisio-paging = { path = "libs/paging" }
+alisio-text = { path = "libs/text" }
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

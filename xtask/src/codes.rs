@@ -4,7 +4,7 @@
 //! something that the tests of the encoder make sure of, by comparing it with another one.
 
 use alisio_kcore::qr::{self, Code, MAX_VERSION, MIN_VERSION, QUIET_ZONE};
-use alisio_kcore::terminal::Color;
+use alisio_text::terminal::Color;
 
 use crate::screen::Picture;
 
@@ -85,7 +85,7 @@ mod tests {
     use super::*;
     use crate::screen::tests::Screen;
     use alisio_kcore::log_codes;
-    use alisio_kcore::terminal::{Cell, Style, Terminal};
+    use alisio_text::terminal::{Cell, Style, Terminal};
     use std::fmt::Write;
 
     #[test]
@@ -95,7 +95,7 @@ mod tests {
         for (width, height) in [(640, 480), (1920, 1080), (1080, 1920)] {
             for len in [0, 1700, 4000] {
                 let mut screen = Screen::new(width, height);
-                let mut cells = vec![Cell::UNUSED; 16 * 1024];
+                let mut cells = vec![Cell::UNUSED; 2 * 16 * 1024];
                 let mut terminal = Terminal::new(&mut screen, &mut cells).unwrap();
                 terminal.write_str("earlier\n").unwrap();
                 // White letters, as the codes are.
