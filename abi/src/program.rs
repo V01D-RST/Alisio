@@ -179,7 +179,12 @@ pub const LOOK_AT_DEVICE: u64 = 33;
 ///
 /// Otherwise, it still has whatever its last driver left there, even half done. The first [`LISTEN`] or
 /// [`LEND`] lets it use the RAM again, so before that this program has to be sure that it is doing nothing.
-/// If not, and without an IOMMU, it could write in a memory that now is of somebody else.
+/// If not, it could write in a memory that now is of somebody else or, with an IOMMU, this program would end
+/// for what the last one did.
+///
+/// With an IOMMU, a device only reaches what it was lent. If it tries anything else, it cannot, and this
+/// process ends with [`Status::DEVICE_FAILED`]. If it cannot tell the device from others, there is
+/// [`Error::NO_PERMISSION`].
 pub const DRIVE: u64 = 34;
 /// Device [CONTROL], and which of its zones of registers, below 6. In the lower half of the value, gives a
 /// `Memory` that only can be in the space of this process, and as [`OMITTED`]. In the upper half, how many
@@ -193,11 +198,15 @@ pub const GET_REGISTERS: u64 = 35;
 /// cannot be another for the same one. To wait for it is as to wait for an event. It can end once without
 /// any reason, and it says nothing of how many times the device has interrupted: those that come before the
 /// program waits again are only one. When nobody has it, the device cannot send it.
+///
+/// The table of its interrupts is of the kernel. This program only can reach it if it shares a page with
+/// other registers and an IOMMU looks at who sends each interrupt, and it must not change it.
 pub const LISTEN: u64 = 36;
 /// Device [CONTROL], memory [those of the access], offset in it, size, access, and address of a list with
 /// 8 bytes for each page. Lets the device use that memory. The access is READ, WRITE or both. In the list,
-/// leaves the address of each page for the device, which has nothing to do with any other. Gives a `Loan`:
-/// until it is closed, the memory exists even if nobody has it.
+/// leaves the address of each page for the device, which has nothing to do with any other, and can be another
+/// in the next loan of the same page. Gives a `Loan`: until it is closed, the memory exists even if nobody has
+/// it. Afterwards, those addresses are of nobody.
 pub const LEND: u64 = 37;
 
 /// The highest number.
@@ -451,6 +460,9 @@ impl Status {
     pub const KILLED: Self = Self(3 << 32);
     /// It wrote in a page that it shared with a copy, and there was no memory for another one.
     pub const OUT_OF_MEMORY: Self = Self(4 << 32);
+    /// One of the devices that it drives tried something that it cannot do, as using a memory that it was
+    /// not lent. See [`DRIVE`].
+    pub const DEVICE_FAILED: Self = Self(5 << 32);
 
     pub const fn exited(code: u32) -> Self {
         Self(1 << 32 | code as u64)

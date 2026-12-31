@@ -85,7 +85,7 @@ extern "sysv64" fn start(number: u64, given: u64) -> ! {
         CLONES => clones::make_them(process, space),
         GROUPS => groups::use_them(process, space),
         SERVICES => services::manage_them(detail, first),
-        DEVICES if detail == 2 => drivers::manage_them(first),
+        DEVICES if detail == 2 || detail == 5 => drivers::manage_them(detail == 5, first),
         DEVICES => devices::drive_them(detail, first),
         WAIT_FOR_EVER if detail == 0 => objects::be_a_child(objects::WAITS_FOR_NOTHING, 0, given),
         WAIT_FOR_EVER => messages::wait_for_answer(to_handle(0)),

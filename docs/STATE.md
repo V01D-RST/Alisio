@@ -1,6 +1,6 @@
 # Estado del proyecto
 
-Las fases 0 y **1, kernel**, están cerradas. La **2, sistema base**, va por la tarea 7 de [23](fase-2-tareas.md). Las de la fase 1:
+Las fases 0 y **1, kernel**, están cerradas. La **2, sistema base**, va por la tarea 8 de [23](fase-2-tareas.md). Las de la fase 1:
 
 | Tarea | Estado |
 |---|---|
@@ -29,7 +29,7 @@ hilos de CPU con los P y los E distinguidos, las protecciones de esa CPU, los pr
 demás, el modo restringido y la copia de espacios en las medidas, y el reinicio.
 
 Solo en QEMU, y **sin probar en hardware real**: el panel rojo de fallo, los códigos QR, escribir en el USB, los errores de hardware, los
-servicios, los dispositivos PCIe con sus drivers y las pruebas de carga. En el HP y el MSI no se ha probado nada.
+servicios, los dispositivos PCIe con sus drivers, la IOMMU y las pruebas de carga. En el HP y el MSI no se ha probado nada.
 
 - `cargo xtask test` compila, crea la imagen y la arranca desde un USB emulado. Sale con error si algo falla.
 - **Cargador UEFI:** lee el kernel, comprueba que es válido, lo mapea con los permisos de cada sección, mapea la RAM y
@@ -69,7 +69,7 @@ servicios, los dispositivos PCIe con sus drivers y las pruebas de carga. En el H
   arrancar o en el siguiente informe de fallo. Probado con errores inyectados desde QEMU.
 - **Interrupciones:** el kernel silencia lo que el firmware deje en marcha y después las activa. Una interrupción que nadie
   ha pedido se apunta en el registro y no detiene nada. Los problemas graves que avisa el chipset (NMI) terminan en un
-  informe. Usa el modo moderno del controlador (x2APIC) si la CPU lo tiene.
+  informe. Usa el modo moderno del controlador (x2APIC) si la IOMMU comprueba las interrupciones o si el firmware ya lo había activado.
 - **Reloj y temporizador:** el reloj es el contador de la CPU, con la frecuencia que ella declara o, si no la declara,
   medida con el reloj ACPI. El temporizador usa TSC-deadline si existe y, si no, la cuenta atrás del APIC. En cada arranque se
   comprueba que funciona, sin confundir uno que llega tarde con uno parado. Un temporizador de 1 ms cuenta bien durante medio
@@ -113,7 +113,13 @@ servicios, los dispositivos PCIe con sus drivers y las pruebas de carga. En el H
   dispositivo, cambiar su configuración, ver la tabla de interrupciones ni pasar lo suyo a otro programa.
 - **Si un driver falla, el dispositivo se para antes de soltar nada**, y después `init` arranca otro con el mismo. Probado con drivers que
   fallan de cuatro formas mientras su dispositivo escribe en la memoria: nada se escribe después. Mientras, otro servicio sigue
-  respondiendo. Un dispositivo que no para detiene el sistema con su informe.
+  respondiendo.
+- **Cada dispositivo solo ve la memoria que le prestan** (IOMMU de Intel, VT-d). Si intenta usar otra, o enviar una interrupción que no es
+  suya, no puede: el registro dice qué dispositivo y qué dirección, y su driver se cierra e `init` arranca otro. Los que no tienen driver no
+  ven nada, salvo la gráfica y la memoria que el firmware dice que necesitan. Probado con nueve errores distintos, con una y varias CPU, y con
+  servicios que se equivocan mientras otros trabajan.
+- **Sin IOMMU, los drivers funcionan igual** y el registro lo dice en cada arranque, con el motivo. Un dispositivo que no para detiene entonces
+  el sistema con su informe; con ella, solo se queda sin usar. `iommu=off` en `CMDLINE.TXT` la desactiva.
 - **Un dispositivo que interrumpe sin parar** no quita CPU a nadie: de 80 000 avisos, el kernel atiende menos de 1000. También probado con
   seis hilos que usan un dispositivo a la vez, sin orden, mientras interrumpe.
 - **Si `init` falla**, el sistema se detiene como con un fallo del kernel: pantalla, códigos QR, registro guardado y reinicio.
@@ -170,15 +176,15 @@ servicios, los dispositivos PCIe con sus drivers y las pruebas de carga. En el H
 
 - Toda excepción del kernel detiene el sistema, y también una NMI o un error de hardware mientras corre un programa.
 - **Drivers:**
-  - Aún no se usa la IOMMU, así que un driver con un fallo puede hacer que su dispositivo estropee cualquier memoria. El registro lo dice en
-    cada arranque con drivers. Llega con la tarea 7.
+  - No sabemos si el Lenovo tiene la IOMMU activa. Sin ella, un driver con un fallo puede hacer que su dispositivo estropee cualquier
+    memoria. Lo dirá la prueba 2.
+  - La IOMMU está escrita según el manual de Intel y probada con la que imita QEMU, que perdona cosas que una de verdad no. La
+    [0014](adr/0014-drivers.md) dice cuáles, y qué dispositivos no pueden tener driver con ella. **Sin probar en hardware real.**
   - Un dispositivo que no se puede reiniciar guarda lo que su driver dejó a medias. El siguiente driver debe esperar a que acabe antes de
-    dejarle usar la memoria; si no, y sin IOMMU, escribe donde ya hay otra cosa. La [0014](adr/0014-drivers.md) lo explica.
-  - La imagen publicada no lleva ninguno todavía: solo muestra la lista de dispositivos.
+    dejarle usar la memoria; si no, y sin IOMMU, escribe donde ya hay otra cosa.
+  - La imagen publicada no lleva ninguno todavía: activa la IOMMU y muestra la lista de dispositivos.
   - No se usan las líneas de interrupción antiguas ni se detecta lo que se conecta en marcha.
 - x2APIC y TSC-deadline solo se pueden probar en GitHub Actions, que tiene KVM. Los escenarios exigen allí que se usen.
-- Según Intel, para recibir interrupciones de dispositivos en modo x2APIC hay que activar antes su traducción en el IOMMU (VT-d). Hay que
-  hacerlo, o elegir el modo anterior, antes del primer driver en un equipo real: tarea 7.
 - QEMU no imita la caché, así que no se nota si los registros de un dispositivo se mapean mal. Solo se comprueba que las
   tablas de páginas son correctas.
 - La frecuencia medida del reloj puede desviarse unas pocas partes por cien mil, varios segundos al día. Se corregirá con la
@@ -257,15 +263,16 @@ servicios, los dispositivos PCIe con sus drivers y las pruebas de carga. En el H
 - No hay bloques contiguos de más de 2 MiB, así que una lista del kernel no puede pasar de ese tamaño.
 - **Sustitutos temporales (`STUB`):** el programa `measure`, con el servicio `partner` que le responde, se ejecuta en cada arranque, y lo
   retrasa menos de un segundo. En cuanto termina, los servicios se cierran, porque nadie puede pedir otra cosa. Con la consola (tareas 8 y
-  9), `measure` será una orden y los servicios seguirán en marcha. El aviso de que no hay IOMMU sale con el primer driver, la tenga el equipo o
-  no, hasta la tarea 7.
+  9), `measure` será una orden y los servicios seguirán en marcha.
 
 ## Siguiente paso
 
-La séptima de las [tareas de la fase 2](fase-2-tareas.md), [#45](https://github.com/V01D-RST/Alisio/issues/45): la IOMMU, como dice la
-decisión [0014](adr/0014-drivers.md), y con ella el modo de las interrupciones en los equipos reales. Las seis primeras están hechas, a
-falta de lo que diga el Lenovo en la prueba 2 (tarea 13) sobre los candados y el registro
-([#38](https://github.com/V01D-RST/Alisio/issues/38)).
+La octava de las [tareas de la fase 2](fase-2-tareas.md), [#46](https://github.com/V01D-RST/Alisio/issues/46): el teclado PS/2 y la consola
+fuera del kernel, como dice la decisión [0014](adr/0014-drivers.md). Las siete primeras están hechas, a falta de lo que diga el Lenovo en la
+prueba 2 (tarea 13) sobre los candados, el registro ([#38](https://github.com/V01D-RST/Alisio/issues/38)) y la IOMMU.
+
+El teclado avisa a través del I/O APIC, no con un mensaje. Si la IOMMU comprueba las interrupciones, ese aviso también tiene que pasar por
+ella: necesita su entrada en la tabla, con el identificador que la tabla ACPI DMAR da al I/O APIC (ámbito de tipo 3), que hoy se ignora.
 
 Las siguientes versiones las publica el usuario con un [flujo de GitHub Actions](pruebas/README.md). Su último paso, crear la versión,
 está sin probar hasta que lo lance por primera vez.

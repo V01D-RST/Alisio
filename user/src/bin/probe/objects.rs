@@ -69,7 +69,7 @@ pub fn be_a_child(what: u64, detail: u64, given: Handle) {
         groups::BUSY => groups::be_busy(detail, given),
         services::COUNTS..=services::WRITES_A_LITTLE => services::be_one(what, given),
         devices::DRIVES => devices::drive(detail, given),
-        drivers::SERVES..=drivers::FAILS_AT_ONCE => drivers::be_one(what, given),
+        drivers::SERVES..=drivers::FAILS_AT_ONCE => drivers::be_one(what, detail, given),
         _ => panic!("nobody knows how to be the child {what}"),
     }
 }

@@ -282,6 +282,8 @@ pub struct Hardware<'a> {
     pub memory_mib: u32,
     pub display: Display,
     pub drive: Drive,
+    /// The one that checks what the others do, in QEMU's words.
+    pub iommu: Option<&'a str>,
     /// Others, in QEMU's words.
     pub devices: &'a [&'a str],
     /// An NVMe disk to leave alone.
@@ -296,13 +298,20 @@ pub fn machine(image: &Path, variables: &Path, hardware: &Hardware) -> Result<Co
     let (code, blank_variables) = firmware()?;
     std::fs::copy(blank_variables, variables).map_err(|e| format!("{}: {e}", variables.display()))?;
     let mut qemu = Command::new("qemu-system-x86_64");
-    qemu.args(["-machine", "q35,memory-backend=ram", "-cpu", hardware.cpu, "-smp", hardware.cpus])
+    // An IOMMU can only check the interrupts of the devices that KVM leaves to QEMU.
+    let is_split = hardware.iommu.is_some() && accelerator() == "kvm";
+    let kind = ["q35,memory-backend=ram", if is_split { ",kernel-irqchip=split" } else { "" }].concat();
+    qemu.args(["-machine", &kind, "-cpu", hardware.cpu, "-smp", hardware.cpus])
         .args(["-accel", accelerator(), "-m", &hardware.memory_mib.to_string()])
         .arg("-object")
         // It can be more than this computer has: only what is used takes any.
         .arg(format!("memory-backend-ram,id=ram,size={}M,reserve=off", hardware.memory_mib))
-        .args(["-display", "none", "-nic", "none", "-vga", "none"])
-        .arg("-drive")
+        .args(["-display", "none", "-nic", "none", "-vga", "none"]);
+    // Before all the others, or it would not look after them.
+    if let Some(iommu) = hardware.iommu {
+        qemu.args(["-device", iommu]);
+    }
+    qemu.arg("-drive")
         .arg(format!("if=pflash,format=raw,readonly=on,file={}", code.display()))
         .arg("-drive")
         .arg(format!("if=pflash,format=raw,file={}", variables.display()))

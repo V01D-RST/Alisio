@@ -120,6 +120,29 @@ pub fn timestamp() -> u64 {
     u64::from(high) << 32 | u64::from(low)
 }
 
+/// How many bytes the caches keep together (Intel SDM vol. 2A, "CLFLUSH").
+pub fn cache_line_size() -> usize {
+    (cpuid(1, 0)[1] >> 8 & 0xff) as usize * 8
+}
+
+/// Takes part of the memory from the caches of all the CPUs to the RAM, for a device that does not look at
+/// them. When it tells the device anything after this, it is already there (Intel SDM vol. 3A, 11.2.2).
+///
+/// # Safety
+/// It must be mapped. `line` is what [`cache_line_size`] says.
+pub unsafe fn flush(start: *const u8, len: usize, line: usize) {
+    let before = start.addr() % line;
+    for offset in (0..before + len).step_by(line) {
+        // SAFETY: promised by the caller, and this changes no memory contents. Not `nomem`, as below.
+        unsafe {
+            let address = start.wrapping_byte_sub(before).wrapping_byte_add(offset);
+            asm!("clflush [{}]", in(reg) address, options(nostack, preserves_flags));
+        }
+    }
+    // SAFETY: this only waits.
+    unsafe { asm!("mfence", options(nostack, preserves_flags)) };
+}
+
 /// Writes everything the caches hold to RAM, where it survives a restart: caches do not
 /// (Intel SDM vol. 3A, 12.1 and 14.5.5).
 pub fn write_back_caches() {

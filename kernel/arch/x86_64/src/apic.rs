@@ -64,14 +64,20 @@ impl LocalApic {
         Self { memory: 0 }
     }
 
-    /// Physical address of the page with the registers, for CPUs without x2APIC mode.
+    /// Whether the firmware left this CPU in that mode.
+    pub fn is_in_x2apic() -> bool {
+        // SAFETY: as below.
+        unsafe { msr::read(BASE) & BASE_X2APIC != 0 }
+    }
+
+    /// Physical address of the page with the registers, for the other mode.
     pub fn physical_address() -> u64 {
         // SAFETY: every 64-bit CPU has this register, and reading it has no effects.
         unsafe { msr::read(BASE) & BASE_ADDRESS }
     }
 
     /// # Safety
-    /// The CPUs must not have x2APIC mode, and the page at [`Self::physical_address`], the
+    /// The CPUs must not be in x2APIC mode, and the page at [`Self::physical_address`], the
     /// same one in all of them, must be mapped at `registers`, uncached, for good.
     pub unsafe fn in_memory(registers: *mut u32) -> Self {
         Self { memory: registers.expose_provenance() }

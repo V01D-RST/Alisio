@@ -25,7 +25,7 @@ impl Caller<'_> {
     pub(super) fn drive(&self, device: u64) -> Answer {
         let device = self.object::<Device>(device, Rights::CONTROL)?;
         let _room = find_room()?;
-        device.start(self.process.id)?;
+        device.start(self.process.id, Arc::downgrade(self.process))?;
         // There are few, and there is room. The process cannot end before this thread does.
         self.process.devices.lock().push(device);
         Ok(0)
@@ -61,9 +61,9 @@ impl Caller<'_> {
             return Err(Error::BAD_ARGUMENT);
         }
         let _room = find_room()?;
-        let loan = device.lend(self.process.id, memory.clone())?;
+        let loan = device.lend(self.process.id, memory, [offset, size], access)?;
         const AT_ONCE: usize = 64;
-        let (mut addresses, mut place) = (memory.addresses(offset, size), list);
+        let (mut addresses, mut place) = (loan.addresses(), list);
         loop {
             let mut part = [0; AT_ONCE * 8];
             let mut len = 0;

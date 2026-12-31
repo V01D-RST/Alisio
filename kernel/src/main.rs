@@ -15,6 +15,7 @@ mod devices;
 mod groups;
 mod heap;
 mod interrupts;
+mod iommu;
 mod lock;
 mod memory;
 mod once;
@@ -136,9 +137,13 @@ extern "sysv64" fn kernel_main(boot_info: *const BootInfo) -> ! {
     // SAFETY: this only happens once, exceptions have a handler and the kernel has its memory,
     // without the first megabyte: the allocator leaves it alone.
     unsafe {
-        let apic = interrupts::start(&controllers, processor);
+        let remapping = acpi::remapping(info.acpi_root, tables);
+        iommu::find(remapping.as_ref(), regions, cmdline::value(cmdline, "iommu") != Some("off"));
+        let remapping = iommu::in_use(remapping.as_ref());
+        devices::find(acpi::configuration_spaces(info.acpi_root, tables), remapping);
+        let mode = iommu::start(remapping, processor);
+        let apic = interrupts::start(&controllers, mode.is_x2apic);
         time::start(processor, acpi_clock, apic);
-        devices::find(acpi::configuration_spaces(info.acpi_root, tables));
         startup::start_all(&controllers, regions, apic);
         program::prepare_this_cpu();
     }
@@ -146,6 +151,7 @@ extern "sysv64" fn kernel_main(boot_info: *const BootInfo) -> ! {
     #[cfg(feature = "qemu")]
     selftest::run(info, acpi_clock);
 
+    iommu::watch(cpus::current().apic_id());
     // SAFETY: as above.
     let programs = unsafe { [info.first_program, info.other_programs].map(|file| from_loader::<u8>(file)) };
     let times = [info.loader_start, kernel_start];

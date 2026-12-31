@@ -17,7 +17,7 @@ use crate::console::println;
 use crate::lock::Lock;
 use crate::memory::{self, PAGES};
 use crate::threads::{self, Handle, park, sleep, wake};
-use crate::{accounts, cpus, interrupts, stack, time};
+use crate::{accounts, cpus, interrupts, iommu, stack, time};
 
 pub fn run(test: &str) {
     match test {
@@ -122,13 +122,14 @@ fn free_pages() -> u64 {
 
 /// How many pages are free, or would be if the kernel did not keep some stacks for other threads.
 ///
-/// It waits until this is the only thread. The others wake up whoever waits for them, and only then do
+/// It waits until this is the only thread, apart from the one that never ends. The others wake up whoever waits for them, and only then do
 /// they give back many stacks at once, if there are too many.
 pub fn pages_left() -> u64 {
     let limit = cpu::timestamp() + time::ticks_in(10_000_000);
+    let kept = 1 + u64::from(iommu::has_watcher());
     loop {
         let [in_use, all, places] = threads::stacks().map(|count| count as u64);
-        if in_use == 1 {
+        if in_use == kept {
             // One table is enough for many stacks, but it stays there when they go. And so do the lists
             // that are as long as they have ever been.
             let lists = (accounts::size_of_table() + threads::size_of_tables()) as u64 / PAGE_SIZE;

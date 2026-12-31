@@ -12,9 +12,10 @@ use alisio_kcore::pci::{Attention, Function, Message, Messages, Reaction, Single
 
 use super::Device;
 use super::registers::{Configuration, Entry};
+use crate::cpus::{self, PerCpu};
 use crate::lock::Lock;
+use crate::threads;
 use crate::waits::{self, Event};
-use crate::{cpus, threads};
 
 /// The vectors for devices. Those before are exceptions, and the interrupts of the first PCs; those after
 /// are of the kernel (`crate::interrupts`).
@@ -86,7 +87,9 @@ impl Interrupt {
             is_free
         });
         let vector = vector.ok_or(Error::FULL)?;
-        line.signals.start(Message::to(next_cpu(), FIRST + vector as u8));
+        let (cpu, sent) = (next_cpu(device.is_checked()), FIRST + vector as u8);
+        let message = device.guard.as_ref().and_then(|guard| guard.let_interrupt(sent, cpu));
+        line.signals.start(message.unwrap_or_else(|| Message::to(cpu as u8, sent)));
         Ok(Self { device, number, vector, event, line })
     }
 
@@ -107,6 +110,9 @@ impl Interrupt {
 impl Drop for Interrupt {
     fn drop(&mut self) {
         self.line.signals.silence(true);
+        if let Some(guard) = &self.device.guard {
+            guard.forget_interrupt(FIRST + self.vector as u8);
+        }
         // From here on, no CPU is using the line.
         let slot = core::mem::replace(&mut *VECTORS[self.vector].lock(), Slot::Left);
         drop(slot);
@@ -114,13 +120,12 @@ impl Drop for Interrupt {
     }
 }
 
-/// Each one goes to another CPU, so that they all do a part.
-fn next_cpu() -> u8 {
+/// Each one goes to another CPU, so that they all do a part. An IOMMU can send them to any of them.
+fn next_cpu(is_checked: bool) -> u32 {
     static NEXT: AtomicUsize = AtomicUsize::new(0);
-    // A message only has room for 8 bits, and the largest number is all of the CPUs. There always is one:
-    // the first has the number 0 in most computers, and a small one in the rest.
-    let reachable =
-        || cpus::working().filter_map(|cpu| u8::try_from(cpu.apic_id()).ok()).filter(|id| *id < 0xff);
+    // By itself, a message only has room for 8 bits, and the largest number is all of the CPUs. There always
+    // is one: the first has the number 0 in most computers, and a small one in the rest.
+    let reachable = || cpus::working().map(PerCpu::apic_id).filter(|id| is_checked || *id < 0xff);
     let position = NEXT.fetch_add(1, Ordering::Relaxed) % reachable().count().max(1);
     reachable().nth(position).expect("there must be a CPU that devices can reach")
 }

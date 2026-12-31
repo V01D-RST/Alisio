@@ -7,6 +7,7 @@ use crate::random::Random;
 use alloc::collections::BTreeMap;
 use alloc::{vec, vec::Vec};
 use core::cell::{Cell, RefCell};
+use core::ops::Range;
 
 /// The configuration of a device, with what happens when it is written.
 struct Model {
@@ -26,6 +27,8 @@ struct Model {
     disobeys: bool,
     /// It never comes back from a reset.
     dies: bool,
+    /// Whether nothing was written since the last time that somebody read something.
+    has_answered: Cell<bool>,
 }
 
 const POWER: u16 = 0x40;
@@ -86,6 +89,7 @@ impl Model {
             resets: 0.into(),
             disobeys: false,
             dies: false,
+            has_answered: true.into(),
         }
     }
 
@@ -112,6 +116,11 @@ impl Model {
 
     fn with(self, at: u16, value: u32) -> Self {
         self.words.borrow_mut().insert(at, value);
+        self
+    }
+
+    fn can_write(mut self, at: u16, bits: u32) -> Self {
+        self.writable.insert(at, bits);
         self
     }
 
@@ -145,6 +154,7 @@ impl Model {
 impl Config for &Model {
     fn read(&self, offset: u16) -> u32 {
         self.check(offset);
+        self.has_answered.set(true);
         if self.is_gone.get() || self.now.get() < self.away_until.get() {
             return u32::MAX;
         }
@@ -154,6 +164,7 @@ impl Config for &Model {
 
     fn write(&self, offset: u16, value: u32) {
         self.check(offset);
+        self.has_answered.set(false);
         if self.is_gone.get() || self.now.get() < self.away_until.get() {
             return;
         }
@@ -207,6 +218,10 @@ fn each_place_has_its_own_configuration() {
     assert_eq!(place(0, 1, 0).offset(), 0x8000);
     assert_eq!(place(1, 0, 0).offset(), 0x10_0000);
     assert_eq!(place(0xff, 0x1f, 7).offset(), 0xfff_f000);
+    assert_eq!(place(0x3b, 0x1f, 3).signature(), 0x3bfb);
+    assert_eq!(place(0, 2, 0).signature(), 0x10);
+    assert_eq!(Place::signed(0, 0x3bfb), place(0x3b, 0x1f, 3));
+    assert_eq!(Place::signed(7, 0x10), Place { segment: 7, ..place(0, 2, 0) });
 }
 
 #[test]
@@ -226,31 +241,33 @@ fn a_device_says_what_it_is() {
 }
 
 /// A computer: what each place says, as its first words.
-struct Computer(BTreeMap<Place, BTreeMap<u16, u32>>);
+#[derive(Default)]
+pub struct Computer(BTreeMap<Place, BTreeMap<u16, u32>>);
 
 impl Computer {
-    const DEVICE: u32 = 0;
+    pub const DEVICE: u32 = 0;
     const SEVERAL: u32 = 0x80_0000;
 
-    fn add(&mut self, bus: u8, device: u8, function: u8, header: u32) -> &mut BTreeMap<u16, u32> {
+    pub fn add(&mut self, bus: u8, device: u8, function: u8, header: u32) -> &mut BTreeMap<u16, u32> {
         let id = u32::from(bus) << 24 | u32::from(device) << 16 | 0x8086;
         let words = BTreeMap::from([(0x00, id), (0x0c, header)]);
         self.0.entry(Place { segment: 0, bus, device, function }).insert_entry(words).into_mut()
     }
 
-    fn bridge(&mut self, bus: u8, device: u8, behind: u8) -> &mut BTreeMap<u16, u32> {
+    /// As those of the first ones, that say nothing of PCI Express.
+    pub fn bridge(&mut self, bus: u8, device: u8, behind: u8) -> &mut BTreeMap<u16, u32> {
         let words = self.add(bus, device, 0, 0x1_0000);
         words.insert(0x18, 0xff << 16 | u32::from(behind) << 8 | u32::from(bus));
         words
     }
 
-    /// As those of PCI Express, which only have one device behind.
-    fn port(&mut self, bus: u8, device: u8, behind: u8, kind: u32) {
+    /// One of PCI Express, of that kind.
+    pub fn port(&mut self, bus: u8, device: u8, behind: u8, kind: u32) {
         let words = self.bridge(bus, device, behind);
         words.extend([(0x04, 0x10_0000), (0x34, 0x40), (0x40, kind << 20 | 0x10)]);
     }
 
-    fn find_all(&self, buses: RangeInclusive<u8>) -> Vec<(u8, u8, u8, Option<usize>)> {
+    pub fn all(&self, buses: RangeInclusive<u8>) -> Vec<Found<Words<'_>>> {
         let mut asked = BTreeMap::new();
         let config = |place| {
             let times: &mut u32 = asked.entry(place).or_default();
@@ -258,12 +275,16 @@ impl Computer {
             assert_eq!(*times, 1, "{place} again");
             Some(Words(self.0.get(&place)))
         };
-        let found = find_all(0, buses, config);
+        find_all(0, buses, config)
+    }
+
+    fn find_all(&self, buses: RangeInclusive<u8>) -> Vec<(u8, u8, u8, Option<usize>)> {
+        let found = self.all(buses);
         found.iter().map(|f| (f.place.bus, f.place.device, f.place.function, f.behind)).collect()
     }
 }
 
-struct Words<'a>(Option<&'a BTreeMap<u16, u32>>);
+pub struct Words<'a>(Option<&'a BTreeMap<u16, u32>>);
 
 impl Config for Words<'_> {
     fn read(&self, offset: u16) -> u32 {
@@ -277,7 +298,7 @@ impl Config for Words<'_> {
 
 #[test]
 fn all_the_functions_of_a_bus_are_found() {
-    let mut computer = Computer(BTreeMap::new());
+    let mut computer = Computer::default();
     computer.add(0, 0, 0, Computer::DEVICE);
     computer.add(0, 0, 1, Computer::DEVICE); // it does not say that it has more than one
     computer.add(0, 2, 1, Computer::SEVERAL); // without the first there are no others
@@ -293,7 +314,7 @@ fn all_the_functions_of_a_bus_are_found() {
 
 #[test]
 fn bridges_lead_to_other_buses() {
-    let mut computer = Computer(BTreeMap::new());
+    let mut computer = Computer::default();
     computer.bridge(0, 1, 5);
     computer.add(0, 2, 0, Computer::DEVICE);
     computer.bridge(5, 3, 6);
@@ -310,7 +331,7 @@ fn bridges_lead_to_other_buses() {
 #[test]
 fn a_cable_only_has_one_device() {
     for (kind, count) in [(4, 1), (6, 1), (5, 2), (7, 2)] {
-        let mut computer = Computer(BTreeMap::new());
+        let mut computer = Computer::default();
         computer.port(0, 0, 1, kind);
         computer.add(1, 0, 0, Computer::DEVICE);
         computer.add(1, 1, 0, Computer::DEVICE);
@@ -319,8 +340,33 @@ fn a_cable_only_has_one_device() {
 }
 
 #[test]
+fn says_where_each_bridge_leads_and_whether_it_hides_who_is_there() {
+    let mut computer = Computer::default();
+    computer.add(0, 0, 0, Computer::DEVICE);
+    computer.bridge(0, 1, 9);
+    for kind in 4..=8 {
+        computer.port(0, kind, kind, kind.into());
+    }
+    let found: Vec<_> = computer.all(0..=0).iter().map(|found| found.leads_to).collect();
+    let way = |bus, has_one, hides_who| Some(Way { bus, has_one, hides_who });
+    // Ports of the computer, and both ends of a switch. What is behind the others can be of the old buses.
+    assert_eq!(
+        found,
+        [
+            None,
+            way(9, false, true),
+            way(4, true, false),
+            way(5, false, false),
+            way(6, true, false),
+            way(7, false, true),
+            way(8, false, true)
+        ]
+    );
+}
+
+#[test]
 fn bridges_that_lead_back_do_not_matter() {
-    let mut computer = Computer(BTreeMap::new());
+    let mut computer = Computer::default();
     computer.bridge(0, 1, 0); // also what one says that the firmware did not prepare
     computer.bridge(0, 2, 1);
     computer.bridge(0, 3, 1);
@@ -618,6 +664,7 @@ fn a_single_message_is_told_where_to_go() {
         }
         for is_silent in [true, false, true, false] {
             single.silence(&function, is_silent);
+            assert!(model.has_answered.get(), "something can be on its way");
             assert_eq!(is_on(), silent.is_some() || !is_silent);
             if let Some(at) = silent {
                 assert_eq!(model.at(SINGLE + at) & 1, is_silent.into());
@@ -653,7 +700,7 @@ fn nonsense_does_not_matter() {
             }
         }
         let function = Function(&model);
-        function.bus_behind();
+        function.leads_to();
         function.zone_addresses();
         let _ = function
             .messages(&function.zone_addresses().map(|a| a.map(|address| Zone { address, size: 64 })));
@@ -667,5 +714,63 @@ fn nonsense_does_not_matter() {
     for next in [0x40, 0x41, 0x50] {
         let model = Model::new().with(0x34, 0x40).with(0x40, next << 8 | 0xff).with(0x50, 0x40ff);
         assert_eq!(Function(&model).messages(&ALL_ZONES), None);
+    }
+}
+
+#[test]
+fn a_page_with_messages_and_registers_can_be_given_if_messages_are_checked() {
+    let table = |offset, count: u32| {
+        let model = Model::new().with(TABLE, (count - 1) << 16 | 0x11).with(TABLE + 4, offset);
+        Function(&model).find_table().unwrap()
+    };
+    let zone = Zone { address: 0x10_0000, size: 0x4000 };
+    let hidden = |table: Table| (table.hidden(&zone, false), table.hidden(&zone, true));
+    let count = |hidden: Range<u64>| zone.pages(&hidden, &[]).unwrap().flatten().count();
+    // With other registers in the only page, before and after.
+    let one = table(0x2040, 4);
+    let (all, shared) = hidden(one);
+    assert_eq!(all, 0x10_2040..0x10_2080);
+    assert_eq!((count(all), count(shared.clone())), (3, 4));
+    assert!(shared.start <= shared.end, "{shared:x?}");
+    assert_eq!(one.pages(&zone), 0x10_2000..0x10_3000);
+    // One and a half pages: from the middle of one, and until the middle of another.
+    assert_eq!(hidden(table(0x2800, 0x180)), (0x10_2800..0x10_4000, 0x10_3000..0x10_4000));
+    assert_eq!(hidden(table(0x2000, 0x180)), (0x10_2000..0x10_3800, 0x10_2000..0x10_3000));
+    assert_eq!(table(0x2800, 0x100).pages(&zone), 0x10_2000..0x10_4000);
+    assert_eq!(count(hidden(table(0x2800, 0x100)).1), 4);
+    // In a zone that is smaller than a page.
+    let (small, one) = (Zone { address: 0x10_0400, size: 0x400 }, table(0, 4));
+    let count = |are_checked| small.pages(&one.hidden(&small, are_checked), &[]).unwrap().flatten().count();
+    assert_eq!((count(false), count(true)), (0, 1));
+    assert_eq!(one.pages(&small), 0x10_0000..0x10_1000);
+}
+
+#[test]
+fn what_devices_say_to_each_other_goes_through_the_unit() {
+    const ACCESS_CONTROL: u16 = 0x148;
+    let bridge = |can: u32| {
+        Model::new()
+            .with(0x100, 0x1481_0001) // something else goes first
+            .with(ACCESS_CONTROL, 0x0001_000d)
+            .with(ACCESS_CONTROL + 4, can)
+            .can_write(ACCESS_CONTROL + 4, 0x7f << 16)
+    };
+    // All, and only a part of it. Nothing else can change.
+    for (can, expected) in [(0x7f, 0x1d), (0x0f, 0x0d), (0x20, 0)] {
+        let model = bridge(can);
+        Function(&model).keep_apart();
+        assert_eq!(model.at(ACCESS_CONTROL + 4), can | expected << 16);
+    }
+    let model = bridge(0x7f).with(ACCESS_CONTROL + 4, 0x0040_007f);
+    Function(&model).keep_apart();
+    assert_eq!(model.at(ACCESS_CONTROL + 4), 0x005d_007f, "what the firmware chose stays");
+    // Those without it, those that lead back to the beginning, and one whose maker has the same number.
+    let empty = Model::new().with(0, 0x1234_000d).with(4, 0x7f).can_write(4, 0x7f << 16);
+    for model in
+        [Model::new(), Model::new().with(0x100, 0x1001_0001), Model::new().with(0x100, u32::MAX), empty]
+    {
+        let before = model.words.borrow().clone();
+        Function(&model).keep_apart();
+        assert_eq!(*model.words.borrow(), before);
     }
 }

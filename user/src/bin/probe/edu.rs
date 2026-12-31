@@ -110,7 +110,7 @@ impl Edu {
     /// Starts a copy between its buffer and the page that it knows with that address, all of it.
     ///
     /// # Safety
-    /// The page must be lent to it.
+    /// The page must be lent to it, or something must stop the device.
     pub unsafe fn start_copy(&self, address: u64, to_ram: bool) {
         let (from, to, direction) = if to_ram { (BUFFER, address, TO_RAM) } else { (address, BUFFER, 0) };
         // SAFETY: promised by the caller.

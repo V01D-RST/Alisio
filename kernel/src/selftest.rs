@@ -15,13 +15,16 @@ use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use alisio_abi::boot::{BootInfo, DIRECT_MAP_BASE, PAGE_SIZE};
 use alisio_abi::crash_log::{CrashLog, Reason, SIZE};
+use alisio_abi::probe::NEEDED_BY_DEVICE;
 use alisio_arch::apic::LocalApic;
 use alisio_arch::port::{CpuPorts, PortIo};
 use alisio_arch::{cpu, machine_check};
 use alisio_kcore::acpi::{Processor, TIMER_HZ};
 use alisio_kcore::cmdline;
 use alisio_kcore::cpu::{Cpu, Feature};
+use alisio_kcore::iommu::Care;
 use alisio_kcore::page_allocator::PageAllocator;
+use alisio_kcore::pci::Identity;
 use alisio_kcore::protection::{Protection, speculation};
 
 use crate::console::{CONSOLE, println};
@@ -74,11 +77,26 @@ fn is_running(test: &str) -> bool {
 /// How many times devices have interrupted.
 pub static FROM_DEVICES: AtomicUsize = AtomicUsize::new(0);
 
+/// How many times the IOMMU has told something.
+pub static FAULTS: AtomicUsize = AtomicUsize::new(0);
+
 /// What a device does with what is written in its configuration. One that is broken goes on using the RAM.
 pub fn disobeyed(offset: u16, value: u32) -> u32 {
     const COMMAND: u16 = 4;
-    let is_broken = offset == COMMAND && is_running("program-device-that-does-not-stop");
+    let tests = ["that-does-not-stop", "that-is-contained", "with-needs"];
+    let is_broken =
+        |test: &str| test.strip_prefix("program-device-").is_some_and(|rest| tests.contains(&rest));
+    let is_broken = offset == COMMAND && TEST.get().copied().flatten().is_some_and(is_broken);
     if is_broken { value | alisio_kcore::pci::COMMAND_MASTER } else { value }
+}
+
+/// What the firmware says that a device always needs. It is right once, and the other time that is the memory
+/// of the kernel.
+pub fn add_needs(mut care: Care, identity: Identity) -> Care {
+    if identity.vendor == 0x1234 && is_running("program-device-with-needs") {
+        care.reserved.extend([NEEDED_BY_DEVICE, 32 << 20..33 << 20]);
+    }
+    care
 }
 
 /// Mistakes of the firmware: a processor that does not exist, and another one repeated.
