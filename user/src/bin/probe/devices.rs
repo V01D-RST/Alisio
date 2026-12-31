@@ -120,7 +120,7 @@ struct Test<'a> {
 }
 
 pub fn drive_them(detail: u64, first: First) {
-    let starter = Starter::new(&first, ARCHIVE, PLACE).expect("the kernel gives it");
+    let starter = Starter::new(&first.own, ARCHIVE, PLACE).expect("the kernel gives it");
     let test = Test { starter, space: first.own.space };
     let edu = find(first.machine, edu::MODEL);
     if detail == 1 {

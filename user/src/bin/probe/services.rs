@@ -8,6 +8,7 @@ use system::birth::{First, LOG_SERVICE, MACHINE, Own, receive_own};
 use system::doors::{Failure, Service, connect};
 use system::log::Request;
 use system::log::follow::{FOLLOWER, Followed, Follower};
+use system::manager::Outcome;
 use system::manager::table::{Entry, Kind};
 use system::messages::{ask, create_channel, send};
 use system::names::Name;
@@ -21,6 +22,7 @@ use crate::console::{FRAGILE, TYPING};
 use crate::failures::{ARCHIVE, PLACE, open_handles};
 use crate::objects::PAGE;
 use crate::team::{MS, SECOND, soon};
+use crate::{family, requests};
 
 /// A service that counts, and fails if it is asked to.
 pub const COUNTS: u64 = CHILDREN + 15;
@@ -57,8 +59,7 @@ const MISSING: Name = Name::new("missing");
 const VICTIM: Name = Name::new("victim");
 
 pub const fn service(name: Name, number: u64, uses: &'static [Name]) -> Entry {
-    let (program, kind) = ("probe", Kind::Service);
-    Entry { name, program, number, kind, uses, writes_log: false, drives: None, limits: LIMITS }
+    Entry { number, limits: LIMITS, ..Entry::service(name, "probe", uses) }
 }
 
 pub const fn once(name: Name, number: u64, uses: &'static [Name]) -> Entry {
@@ -134,11 +135,14 @@ const NOBODY_THERE: &[Entry] = &[
 ];
 
 pub fn manage_them(detail: u64, first: First) {
-    let starter = Starter::new(&first, ARCHIVE, PLACE).expect("the kernel gives it");
+    let starter = Starter::new(&first.own, ARCHIVE, PLACE).expect("the kernel gives it");
     let before = open_handles();
     let start = now();
-    let table = [ALL_KINDS, TOO_MANY_DOORS, NOBODY_THERE, TYPING, FRAGILE][detail as usize];
-    manager::run(table, starter, first.machine);
+    let tables = [ALL_KINDS, TOO_MANY_DOORS, NOBODY_THERE, TYPING, FRAGILE, family::TABLE, requests::TABLE];
+    let table = tables[detail as usize];
+    let outcome = manager::run(table, starter, &first);
+    let wants_to_restart = table.iter().any(|entry| entry.number == requests::ASKS_INIT);
+    assert_eq!(outcome, if wants_to_restart { Outcome::Restart } else { Outcome::Done });
     let time = now() - start;
     assert!(detail != 2 || time < 10 * SECOND, "it waited for those that were not there: {} ms", time / MS);
     assert_eq!(open_handles(), before);
@@ -192,7 +196,7 @@ pub const ADD: u8 = 1;
 /// How many handles it has.
 const HANDLES: u8 = 2;
 /// It needs another byte, for how.
-const FAIL: u8 = 3;
+pub const FAIL: u8 = 3;
 /// Its answer to anything else.
 const REFUSED: &[u8] = b"what?";
 
@@ -223,7 +227,7 @@ fn count(channel: Handle, before_the_end: impl FnOnce(&mut Server)) {
                     _ => None,
                 };
                 let mut answer = [0; 8 + Name::SIZE];
-                answer[8..].copy_from_slice(server.client(client).bytes());
+                answer[8..].copy_from_slice(server.client(client).name.bytes());
                 match number {
                     Some(number) => {
                         answer[..8].copy_from_slice(&u64::to_le_bytes(number));
@@ -370,35 +374,61 @@ fn share_the_turns(busy: Handle, other: Handle) {
     assert!(2 * other > busy, "{busy} of a connection were attended to, and only {other} of another one");
 }
 
-/// All of it, from what the kernel said at the start to what others are saying now.
-fn follow_the_log(own: Own, expected: [&str; 4]) {
+/// Looks for some lines in a text that comes in pieces.
+struct Search {
+    expected: [&'static str; 4],
+    is_there: [bool; 4],
+    last: [u8; Self::KEPT + LOG_PIECE as usize],
+    len: usize,
+}
+
+impl Search {
     /// Enough for what is cut between two pieces.
     const KEPT: usize = 80;
-    let mut follower = Follower::new(own.find(LOG_SERVICE).expect("it is in the table"));
+
+    fn new(expected: [&'static str; 4]) -> Self {
+        Self { expected, is_there: [false; 4], last: [0; _], len: 0 }
+    }
+
+    fn look_at(&mut self, text: &str) {
+        if self.len + text.len() > self.last.len() {
+            self.last.copy_within(self.len - Self::KEPT..self.len, 0);
+            self.len = Self::KEPT;
+        }
+        self.last[self.len..self.len + text.len()].copy_from_slice(text.as_bytes());
+        self.len += text.len();
+        let last = &self.last[..self.len];
+        for (is_there, line) in self.is_there.iter_mut().zip(self.expected) {
+            *is_there |= last.windows(line.len()).any(|part| part == line.as_bytes());
+        }
+    }
+}
+
+/// All of it, from what the kernel said at the start to what others are saying now.
+fn follow_the_log(own: Own, expected: [&'static str; 4]) {
+    let door = own.find(LOG_SERVICE).expect("it is in the table");
+    let mut follower = Follower::new(door);
     let mut pieces = 0;
-    let mut is_there = [false; 4];
-    let (mut last, mut len) = ([0; KEPT + LOG_PIECE as usize], 0);
+    let mut search = Search::new(expected);
     let limit = after(30 * SECOND);
-    while is_there.contains(&false) {
+    while search.is_there.contains(&false) {
         let channel = follower.channel().expect("there is a service");
         wait_for(ConditionKind::MESSAGE, channel, limit).expect("there is more to read");
-        follower.read(|text| {
-            if len + text.len() > last.len() {
-                last.copy_within(len - KEPT..len, 0);
-                len = KEPT;
-            }
-            last[len..len + text.len()].copy_from_slice(text.as_bytes());
-            len += text.len();
-            for (is_there, line) in is_there.iter_mut().zip(expected) {
-                *is_there |= last[..len].windows(line.len()).any(|part| part == line.as_bytes());
-            }
-        });
+        follower.read(|text| search.look_at(text));
         pieces += 1;
         if pieces == 3 {
             log!("self-test: this is following itself, with ñ and €");
         }
     }
     log!("self-test: the console could follow the log, in {pieces} pieces");
+
+    // Whoever comes later gets at once all that there is, and does not wait for more.
+    let mut search = Search::new(expected);
+    let limit = after(20 * SECOND);
+    Follower::new(door).catch_up(limit, |text| search.look_at(text));
+    assert!(now() < limit, "it waited for what nobody had written yet");
+    assert!(search.is_there[3], "it did not get all that there was");
+    log!("self-test: who comes late to the log gets all of it at once");
 }
 
 fn lie(own: Own) {

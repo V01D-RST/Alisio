@@ -44,8 +44,9 @@ impl End {
 /// What to do with the output of a machine while it runs.
 #[derive(Default)]
 pub struct Watch<'a> {
-    /// Stop the machine when this text appears.
-    pub stop_at: Option<&'a str>,
+    /// Stop the machine when all these texts have appeared, each one after the one before. If there are none, it
+    /// ends by itself.
+    pub stop_after: &'a [&'a str],
     /// Press a key every time this text appears.
     pub press_key_at: Option<&'a str>,
     /// Call each of these every time its text appears.
@@ -96,10 +97,10 @@ pub fn supervise(mut command: Command, watch: Watch, limit: Duration) -> (End, S
         }
     });
     let mut output = Vec::new();
-    let mut stop_at = watch.stop_at.map(Search::new);
+    let (mut stop_after, mut done) = (watch.stop_after, 0);
     let mut press_key_at = watch.press_key_at.map(Search::new);
     let mut calls: Vec<_> = watch.calls.iter().map(|(text, call)| (Search::new(text), call)).collect();
-    let stopped = loop {
+    let stopped = 'watching: loop {
         if Instant::now() >= deadline {
             break Some(End::TimedOut);
         }
@@ -109,8 +110,17 @@ pub fn supervise(mut command: Command, watch: Watch, limit: Duration) -> (End, S
                     print!("{}", String::from_utf8_lossy(&bytes));
                 }
                 output.extend(bytes);
-                if stop_at.as_mut().is_some_and(|text| text.finds_in(&output)) {
-                    break Some(End::TextSeen);
+                while let [text, rest @ ..] = stop_after {
+                    let mut search = Search { text, done };
+                    let is_there = search.finds_in(&output);
+                    done = search.done;
+                    if !is_there {
+                        break;
+                    }
+                    if rest.is_empty() {
+                        break 'watching Some(End::TextSeen);
+                    }
+                    stop_after = rest;
                 }
                 while press_key_at.as_mut().is_some_and(|text| text.finds_in(&output)) {
                     let _ = keyboard.write_all(b"\r"); // fails only if the machine has just ended
@@ -141,11 +151,14 @@ pub fn supervise(mut command: Command, watch: Watch, limit: Duration) -> (End, S
 }
 
 /// Runs a [`machine`] that only has its screen to talk to us, until every text in
-/// `expected` is visible at once. Leaves the last picture in `picture`.
+/// `expected` is visible at once, or one of `never` is. Leaves the last picture in `picture`. Gives each of
+/// those lists of commands to QEMU the first time that its text can be seen.
 pub fn watch_screen(
     mut machine: Command,
     picture: &Path,
     expected: &[&str],
+    never: &[&str],
+    commands: &[(&str, Vec<String>)],
     limit: Duration,
 ) -> (End, String) {
     let deadline = Instant::now() + limit;
@@ -157,6 +170,7 @@ pub fn watch_screen(
     };
     let mut monitor = None;
     let mut text = String::new();
+    let mut waiting: Vec<_> = commands.iter().collect();
     let end = loop {
         if let Ok(Some(status)) = child.try_wait() {
             break End::from_status(status.code());
@@ -173,8 +187,15 @@ pub fn watch_screen(
         let file = std::fs::read(picture).ok().filter(|_| taken);
         if let Some(seen) = file.as_deref().and_then(Picture::parse) {
             text = screen::read(&seen);
+            if let Some(wrong) = never.iter().find(|wrong| text.contains(**wrong)) {
+                break End::Broken(format!("{wrong:?} was on the screen"));
+            }
             if expected.iter().all(|e| text.contains(e)) {
                 break End::TextSeen;
+            }
+            // If it does not get them, nothing of what is expected will happen.
+            for (_, commands) in waiting.extract_if(.., |(when, _)| text.contains(when)) {
+                _ = monitor.as_mut().map(|m| commands.iter().try_for_each(|command| m.run(command)));
             }
         }
     };
@@ -367,42 +388,53 @@ pub fn with_verdict(mut machine: Command) -> Command {
 mod tests {
     use super::*;
 
-    fn shell(script: &str, stop_at: Option<&str>, limit_ms: u64) -> (End, String) {
+    fn shell(script: &str, stop_after: &[&str], limit_ms: u64) -> (End, String) {
         let mut command = Command::new("sh");
         command.args(["-c", script]);
-        supervise(command, Watch { stop_at, ..Watch::default() }, Duration::from_millis(limit_ms))
+        supervise(command, Watch { stop_after, ..Watch::default() }, Duration::from_millis(limit_ms))
     }
 
     #[test]
     fn only_the_kernel_verdict_counts_as_success() {
-        assert_eq!(shell("echo hi; exit 33", None, 5000), (End::Success, "hi\n".into()));
-        assert_eq!(shell("exit 35", None, 5000).0, End::Failure);
-        assert_eq!(shell("exit 0", None, 5000).0, End::Reset);
-        assert!(matches!(shell("exit 1", None, 5000).0, End::Broken(_)));
+        assert_eq!(shell("echo hi; exit 33", &[], 5000), (End::Success, "hi\n".into()));
+        assert_eq!(shell("exit 35", &[], 5000).0, End::Failure);
+        assert_eq!(shell("exit 0", &[], 5000).0, End::Reset);
+        assert!(matches!(shell("exit 1", &[], 5000).0, End::Broken(_)));
     }
 
     #[test]
     fn a_hung_machine_is_stopped_and_its_output_kept() {
         let start = Instant::now();
-        assert_eq!(shell("echo stuck; exec sleep 60", None, 300), (End::TimedOut, "stuck\n".into()));
+        assert_eq!(shell("echo stuck; exec sleep 60", &[], 300), (End::TimedOut, "stuck\n".into()));
         // Closing the output must not make us wait forever either.
-        assert_eq!(shell("exec sleep 60 >&-", None, 300).0, End::TimedOut);
+        assert_eq!(shell("exec sleep 60 >&-", &[], 300).0, End::TimedOut);
         assert!(start.elapsed() < Duration::from_secs(10));
     }
 
     #[test]
     fn a_machine_that_never_stops_writing_is_stopped_too() {
         let start = Instant::now();
-        assert_eq!(shell("exec yes", None, 500).0, End::TimedOut);
+        assert_eq!(shell("exec yes", &[], 500).0, End::TimedOut);
         assert!(start.elapsed() < Duration::from_secs(10));
     }
 
     #[test]
     fn waiting_for_a_text_ends_as_soon_as_it_appears() {
         let start = Instant::now();
-        let (end, _) = shell("printf 'abc'; sleep 0.1; printf 'def'; exec sleep 60", Some("cde"), 30_000);
+        let (end, _) = shell("printf 'abc'; sleep 0.1; printf 'def'; exec sleep 60", &["cde"], 30_000);
         assert_eq!(end, End::TextSeen);
         assert!(start.elapsed() < Duration::from_secs(10));
+    }
+
+    #[test]
+    fn several_texts_have_to_appear_in_order() {
+        let ends_at = |texts: &[&str]| shell("echo a b; sleep 0.1; echo a c b; exit 33", texts, 10_000);
+        assert_eq!(ends_at(&["a", "a"]).0, End::TextSeen);
+        assert_eq!(ends_at(&["c", "b"]).0, End::TextSeen);
+        assert_eq!(ends_at(&["a", "b", "a", "b"]).0, End::TextSeen);
+        assert_eq!(ends_at(&["a", "a", "a"]).0, End::Success);
+        assert_eq!(ends_at(&["c", "a"]).0, End::Success);
+        assert_eq!(ends_at(&["b", "a", "b"]), (End::TextSeen, "a b\na c b\n".into()));
     }
 
     #[test]

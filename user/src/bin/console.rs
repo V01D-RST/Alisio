@@ -9,9 +9,12 @@ use system::console::desk::Memory;
 use system::console::service::{self, Waiting};
 use system::log::follow::Follower;
 use system::server::{Event, Server};
-use system::waits::on;
+use system::waits::{after, on};
 
 system::entry!(main);
+
+/// If the log is not there by then, the console has to work all the same.
+const LONGEST_WAIT: u64 = 1_000_000_000;
 
 fn main(_: u64, channel: Handle) -> u32 {
     static mut MEMORY: Memory<Waiting> = Memory::EMPTY;
@@ -21,11 +24,13 @@ fn main(_: u64, channel: Handle) -> u32 {
     let Some(mut desk) = service::open(&own, unsafe { &mut *memory }) else { return 1 };
     let mut log = Follower::new(own.find(LOG_SERVICE).expect("it is in the table"));
     let mut server = Server::new(channel);
+    // What there is from before goes first. After it, nobody could see what programs say at the start.
+    log.catch_up(after(LONGEST_WAIT), |text| desk.write_log(text));
     loop {
         desk.show();
         let more = log.channel().map(|channel| on(ConditionKind::MESSAGE, channel));
         match server.wait_or(more) {
-            Event::Own => log.read(|text| desk.write_log(text)),
+            Event::Own => _ = log.read(|text| desk.write_log(text)),
             Event::Request(client, reply) => service::attend(&mut desk, &mut server, client, reply),
             Event::Closed(client) => desk.close(client.number()),
             Event::Opened(_) => (),

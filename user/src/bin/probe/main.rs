@@ -9,12 +9,13 @@ use core::mem::offset_of;
 use alisio_abi::boot::{DIRECT_MAP_BASE, KERNEL_BASE};
 use alisio_abi::probe::*;
 use alisio_abi::program::{
-    ADDRESSES, EXIT, Error, Handle, LAST_CALL, LOG, LOG_LIMIT, LOG_PIECE, READ_LOG, Rights, STACK_END,
+    ADDRESSES, ALL_MEMORY, EXIT, Error, FREE_MEMORY, Handle, LAST_CALL, LOG, LOG_LIMIT, LOG_PIECE,
+    LOOK_AT_MACHINE, READ_LOG, Rights, STACK_END,
 };
 use system::birth::{First, Own, receive_first};
 use system::log::Destination;
 use system::names::Name;
-use system::objects::{close, copy, to_handle};
+use system::objects::{close, copy, create_memory, to_handle};
 use system::waits::create_event;
 use system::{call, exit, log};
 
@@ -25,12 +26,14 @@ mod devices;
 mod drivers;
 mod edu;
 mod failures;
+mod family;
 mod groups;
 mod guests;
 mod load;
 mod messages;
 mod objects;
 mod random;
+mod requests;
 mod services;
 mod team;
 mod waits;
@@ -147,6 +150,29 @@ fn make_calls(machine: Handle) {
     pages[first..][..text.len()].copy_from_slice(text.as_bytes());
     assert_eq!(call(LOG, [machine, pages[first..].as_ptr() as u64, text.len() as u64]), Ok(0));
     read_the_log(Handle(machine as u32));
+    look_at_the_machine(Handle(machine as u32));
+}
+
+fn look_at_the_machine(machine: Handle) {
+    // SAFETY: nothing changes.
+    let look = |machine: Handle, what| unsafe { call(LOOK_AT_MACHINE, [machine.0.into(), what]) };
+    let weak = copy(machine, Rights::WRITE.and(Rights::CONTROL)).expect("it can be copied");
+    assert_eq!(look(weak, ALL_MEMORY), Err(Error::NO_PERMISSION));
+    close(weak).expect("it is open");
+    assert_eq!(look(Handle(0), ALL_MEMORY), Err(Error::BAD_HANDLE));
+    assert_eq!(look(machine, FREE_MEMORY + 1), Err(Error::BAD_ARGUMENT));
+    let all = look(machine, ALL_MEMORY).expect("it is right");
+    let free = || look(machine, FREE_MEMORY).expect("it is right");
+    assert!(all.is_multiple_of(4096) && (400 << 20..=512 << 20).contains(&all), "{all:#x}");
+    // Nobody else uses that much here at the same time.
+    const MUCH: u64 = 64 << 20;
+    let before = free();
+    assert!(before < all && before > all / 2, "{before:#x} of {all:#x}");
+    let memory = create_memory(MUCH).expect("there is memory");
+    let after = free();
+    assert!((MUCH..MUCH + (8 << 20)).contains(&(before - after)), "{before:#x} and then {after:#x}");
+    close(memory).expect("it is open");
+    assert!(before - free() < 8 << 20);
 }
 
 fn read_the_log(machine: Handle) {

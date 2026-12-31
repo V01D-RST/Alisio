@@ -8,7 +8,7 @@ use alisio_abi::program::*;
 use alisio_elf::image::{self, ImageError, Part};
 use alisio_elf::{Elf, ElfError};
 
-use crate::birth::{First, Given};
+use crate::birth::{Given, Own};
 use crate::groups::{OWN, create_group, set_limit};
 use crate::messages::{create_channel, send};
 use crate::objects::*;
@@ -65,7 +65,7 @@ impl fmt::Display for Ending {
 }
 
 /// The most that a program can have, with everything that it starts.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Limits {
     /// In bytes. It includes what the kernel needs for it.
     pub memory: u64,
@@ -82,6 +82,10 @@ pub struct Child {
     pub channel: Owned,
 }
 
+/// Addresses that programs do not use for anything else, for [`Starter::new`].
+pub const ARCHIVE_ADDRESS: u64 = 0x1_0000_0000;
+pub const PLACE: u64 = 0x2_0000_0000;
+
 /// Starts programs, from an archive.
 #[derive(Clone, Copy, Debug)]
 pub struct Starter<'a> {
@@ -94,12 +98,12 @@ pub struct Starter<'a> {
 }
 
 impl Starter<'static> {
-    /// With what the first program gets. The archive will be at `archive` for ever. If a part of it is
-    /// missing, there is nothing to start.
-    pub fn new(first: &First, archive: u64, place: u64) -> Result<Self, StartError> {
-        let (space, cpus) = (first.own.space, first.own.cpus);
+    /// With what this program has got. The archive will be at `archive` for ever. If a part of it is missing,
+    /// there is nothing to start.
+    pub fn new(own: &Own, archive: u64, place: u64) -> Result<Self, StartError> {
+        let (space, cpus) = (own.space, own.cpus);
         let damaged = StartError::Archive(ArchiveError::Damaged);
-        let (memory, len) = first.archive.filter(|(_, len)| *len > 0).ok_or(damaged)?;
+        let (memory, len) = own.archive.filter(|(_, len)| *len > 0).ok_or(damaged)?;
         map(space, archive, memory, 0, len.next_multiple_of(PAGE_SIZE), Rights::READ)?;
         // SAFETY: that much has just been put there, and nobody can write in it, nor take it away
         // without a promise that nothing uses it.
@@ -110,6 +114,22 @@ impl Starter<'static> {
             _ => Ok(Self { space, place, archive, cpus }),
         }
     }
+}
+
+/// Starts only one, for a program that will not start others. Its addresses are as before.
+pub fn start_one(
+    own: &Own,
+    name: &str,
+    number: u64,
+    limits: Limits,
+    given: Given,
+) -> Result<Child, StartError> {
+    let starter = Starter::new(own, ARCHIVE_ADDRESS, PLACE)?;
+    let result = starter.start(name, number, limits, given);
+    let size = (starter.archive.len() as u64).next_multiple_of(PAGE_SIZE);
+    // SAFETY: only the starter used it, and it goes no further than this.
+    unsafe { unmap(own.space, ARCHIVE_ADDRESS, size) }?;
+    result
 }
 
 impl Starter<'_> {

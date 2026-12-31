@@ -309,6 +309,12 @@ fn one_call(state: &mut State, number: u64, step: u32) -> bool {
             ([first, offset, 0, 0, 0, 0], state.check(first, &[], Rights::CONTROL))
         }
         READ_LOG => ([first, offset, address, 0, 0, 0], state.check(first, &[], Rights::READ)),
+        LOOK_AT_MACHINE => {
+            let is_right = offset <= FREE_MEMORY;
+            let expected =
+                if is_right { state.check(first, &[], Rights::READ) } else { Err(Error::BAD_ARGUMENT) };
+            ([first, offset, 0, 0, 0, 0], expected)
+        }
         _ => unreachable!("call {number}"),
     };
     // SAFETY: this program does not have its own space nor its own process.

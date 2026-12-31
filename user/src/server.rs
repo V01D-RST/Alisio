@@ -3,18 +3,25 @@
 //! Whoever starts the service sends it, in the channel that it starts with, a side of the door of each
 //! client, and with it who that client is. Through a door come connections, and through a connection,
 //! requests. Nothing that a client sends is trusted, and none can leave the others without attention.
+//!
+//! A client can also introduce others, through a connection: those programs that it has started. They can use
+//! the service as it does, but they never are taken for somebody else: see [`Client::is`].
 
-use core::array;
+use core::{array, fmt};
 
 use alisio_abi::program::*;
 
 use crate::messages::{answer, receive, send};
 use crate::names::Name;
 use crate::objects::{Owned, close, copy};
-use crate::waits::{after, on, wait_any, wait_for};
+use crate::waits::{on, pause, wait_any, wait_for};
 
 /// The most that a service can have.
 pub const MAX_DOORS: usize = 31;
+/// Of those, how many can be for programs that a client introduces, and for all those that are introduced. The
+/// rest are for those in the table of the manager, which always fit.
+pub const MAX_INTRODUCED: usize = 6;
+pub const MAX_INTRODUCED_BY_ALL: usize = 12;
 /// Of each client. If it wants more, they wait until it closes others.
 const CONNECTIONS_EACH: usize = 3;
 pub const MAX_CONNECTIONS: usize = MAX_DOORS * CONNECTIONS_EACH;
@@ -47,6 +54,20 @@ impl Order {
         }
     }
 
+    /// For a program that is not a service: whether it must end, because it has been told to or because
+    /// whoever started it is not there. `channel` is the one that it started with.
+    pub fn is_to_finish(channel: Handle) -> bool {
+        let mut letter = Letter::EMPTY;
+        match receive(channel, &mut letter, NOW) {
+            Ok(reply) => {
+                let handles = letter.handles().iter().copied().chain(reply);
+                handles.for_each(|handle| drop(Owned::new(handle)));
+                Self::read(&letter) == Some(Self::Finish)
+            }
+            Err(error) => error == Error::CLOSED,
+        }
+    }
+
     /// `channel` is the one that the other program started with.
     pub fn send(self, channel: Handle) -> Result<(), Error> {
         let mut letter = Letter::EMPTY;
@@ -63,6 +84,59 @@ pub fn give_door(channel: Handle, client: Name, side: Handle) -> Result<(), Erro
     Order::Serve(client, door.get()).send(channel)?;
     door.release();
     Ok(())
+}
+
+/// Who uses a service.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Client {
+    pub name: Name,
+    /// The one that has introduced it, or the first one of them if there are several. That one answers for it.
+    pub introduced_by: Option<Name>,
+}
+
+impl Client {
+    /// Whether it is the one that whoever started the service calls like that. Those that others introduce are
+    /// not: they can have any name.
+    pub fn is(&self, name: Name) -> bool {
+        self.introduced_by.is_none() && self.name == name
+    }
+}
+
+/// In a name there cannot be a `/`, so nobody can seem to be another one.
+impl fmt::Display for Client {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        self.introduced_by.map_or(Ok(()), |other| write!(f, "{other}/"))?;
+        write!(f, "{}", self.name)
+    }
+}
+
+/// Somebody with that name can use the service too, through a door of which this is the side of the service.
+/// Nobody waits for an answer, but if the service does not want it, it sends the same back without the door.
+///
+/// This works in any connection, so what the service itself understands cannot be like this: a 0, a name and a
+/// handle.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Introduction(pub Name);
+
+impl Introduction {
+    const START: u8 = 0;
+
+    pub fn write(self, letter: &mut Letter, door: Option<Handle>) {
+        letter.write(&[Self::START], door.as_slice());
+        letter.bytes[1..=Name::SIZE].copy_from_slice(self.0.bytes());
+        letter.len += Name::SIZE as u32;
+    }
+
+    /// With the door, or without it if it comes back.
+    pub fn read(letter: &Letter) -> Option<(Self, Option<Handle>)> {
+        let name = letter.bytes().strip_prefix(&[Self::START]).and_then(Name::read)?;
+        let door = match letter.handles() {
+            [] => None,
+            [door] => Some(*door),
+            _ => return None,
+        };
+        Some((Self(name), door))
+    }
 }
 
 /// Something that a service has to know.
@@ -93,15 +167,25 @@ impl Connection {
 }
 
 struct Door {
-    client: Name,
+    client: Client,
+    /// Which of those that came from whoever started the service it is, or comes from.
+    origin: u64,
     /// The client may have closed it, and still have connections.
     side: Option<Owned>,
     connections: [Option<Owned>; CONNECTIONS_EACH],
 }
 
+impl Door {
+    fn new(client: Client, origin: u64, side: Handle) -> Self {
+        Self { client, origin, side: Some(Owned::new(side)), connections: array::from_fn(|_| None) }
+    }
+}
+
 pub struct Server {
     starter: Handle,
     doors: [Option<Door>; MAX_DOORS],
+    /// How many have come from whoever started the service.
+    origins: u64,
     turns: Turns,
     /// The last request. What it has is closed unless somebody takes it from there.
     pub letter: Letter,
@@ -156,12 +240,13 @@ enum Place {
 impl Server {
     /// `starter` is the channel that the program starts with, without its first message.
     pub fn new(starter: Handle) -> Self {
-        Self { starter, doors: array::from_fn(|_| None), turns: Turns::START, letter: Letter::EMPTY }
+        let doors = array::from_fn(|_| None);
+        Self { starter, doors, origins: 0, turns: Turns::START, letter: Letter::EMPTY }
     }
 
     /// Who is there.
-    pub fn client(&self, connection: Connection) -> Name {
-        self.doors[connection.door].as_ref().map_or(Name::default(), |door| door.client)
+    pub fn client(&self, connection: Connection) -> Client {
+        self.doors[connection.door].as_ref().map_or(Client::default(), |door| door.client)
     }
 
     /// The channel of a connection, for those that attend to it in some other way.
@@ -236,12 +321,12 @@ impl Server {
         }
         match Order::read(&self.letter) {
             Some(Order::Finish) => return Ok(Some(Event::Finish)),
-            Some(Order::Serve(client, side)) => {
+            Some(Order::Serve(name, side)) => {
                 if let Some(place) = self.doors.iter_mut().find(|door| door.is_none()) {
                     // It is not in the letter any more.
                     self.letter.count = 0;
-                    let side = Some(Owned::new(side));
-                    *place = Some(Door { client, side, connections: array::from_fn(|_| None) });
+                    self.origins += 1;
+                    *place = Some(Door::new(Client { name, introduced_by: None }, self.origins, side));
                 }
             }
             None => (),
@@ -265,10 +350,8 @@ impl Server {
             Err(error) => return Err(error),
         }
         let (&[channel], []) = (self.letter.handles(), self.letter.bytes()) else { return Ok(None) };
-        // Anything could come here. If it is not a channel, or it cannot be waited for, it is not wanted.
-        let is_channel = wait_for(ConditionKind::MESSAGE, channel, NOW);
         let Some(index) = door.connections.iter().position(Option::is_none) else { return Ok(None) };
-        if !matches!(is_channel, Ok(()) | Err(Error::TIMED_OUT)) {
+        if !is_of_use(channel) {
             return Ok(None);
         }
         self.letter.count = 0;
@@ -279,7 +362,17 @@ impl Server {
     fn read(&mut self, connection: Connection) -> Result<Option<Event>, Error> {
         let Some(channel) = self.channel(connection) else { return Ok(None) };
         match receive(channel, &mut self.letter, NOW) {
-            Ok(reply) => Ok(Some(Event::Request(connection, reply.map(Owned::new)))),
+            Ok(reply) => {
+                // Whoever waits for an answer to an introduction has made a mistake, and gets an error.
+                let reply = reply.map(Owned::new);
+                match Introduction::read(&self.letter) {
+                    Some((introduction, Some(side))) => {
+                        self.meet(connection, channel, introduction, side);
+                        Ok(None)
+                    }
+                    _ => Ok(Some(Event::Request(connection, reply))),
+                }
+            }
             Err(error @ (Error::OUT_OF_MEMORY | Error::INTERRUPTED)) => Err(error),
             // The client may have kept this side too, and be faster.
             Err(Error::TIMED_OUT) => Ok(None),
@@ -289,6 +382,30 @@ impl Server {
                 Ok(Some(Event::Closed(connection)))
             }
         }
+    }
+
+    fn meet(&mut self, connection: Connection, channel: Handle, introduction: Introduction, side: Handle) {
+        if self.add_introduced(connection, introduction.0, side) {
+            // It is not in the letter any more.
+            self.letter.count = 0;
+        } else {
+            // The rest of the letter is as it came.
+            self.close_what_is_left();
+            // If there is no room for it, whoever sent all that does not want to know.
+            _ = send(channel, &self.letter);
+        }
+    }
+
+    fn add_introduced(&mut self, by: Connection, name: Name, side: Handle) -> bool {
+        let Some(&Door { client, origin, .. }) = self.doors[by.door].as_ref() else { return false };
+        let introduced = self.doors.iter().flatten().filter(|door| door.client.introduced_by.is_some());
+        if !can_introduce(origin, introduced.map(|door| door.origin)) || !is_of_use(side) {
+            return false;
+        }
+        let Some(place) = self.doors.iter_mut().find(|door| door.is_none()) else { return false };
+        let introduced_by = client.introduced_by.or(Some(client.name));
+        *place = Some(Door::new(Client { name, introduced_by }, origin, side));
+        true
     }
 
     /// Ends a connection, without an event for it.
@@ -321,9 +438,15 @@ impl Server {
     }
 }
 
-fn pause() {
-    const PAUSE: u64 = 10_000_000;
-    _ = wait_any(&[], after(PAUSE));
+/// Whether another one can come from there, if those that have been introduced come from these places.
+fn can_introduce(origin: u64, introduced: impl Iterator<Item = u64> + Clone) -> bool {
+    let from_there = introduced.clone().filter(|other| *other == origin).count();
+    from_there < MAX_INTRODUCED && introduced.count() < MAX_INTRODUCED_BY_ALL
+}
+
+/// Anything could come from a client. If it is not a channel, or it cannot be waited for, it is not wanted.
+fn is_of_use(channel: Handle) -> bool {
+    matches!(wait_for(ConditionKind::MESSAGE, channel, NOW), Ok(()) | Err(Error::TIMED_OUT))
 }
 
 #[cfg(test)]
@@ -373,5 +496,54 @@ mod tests {
         assert_eq!(Order::read(&letter), None, "it is not a name");
         letter.write(b"finish", &[]);
         assert_eq!(Order::read(&letter), None);
+    }
+
+    #[test]
+    fn nobody_introduces_so_many_that_others_cannot() {
+        let mut introduced = Vec::new();
+        // The last one finds that there are too many in total.
+        for (origin, most) in [(1, MAX_INTRODUCED), (2, MAX_INTRODUCED - 1), (3, 1), (4, 0), (2, 0)] {
+            let before = introduced.len();
+            while can_introduce(origin, introduced.iter().copied()) {
+                introduced.push(origin);
+                if origin == 2 && introduced.len() - before == most {
+                    break;
+                }
+            }
+            assert_eq!(introduced.len() - before, most, "from {origin}");
+        }
+        assert_eq!(introduced.len(), MAX_INTRODUCED_BY_ALL);
+    }
+
+    #[test]
+    fn an_introduction_is_understood_at_both_sides() {
+        let introduction = Introduction(Name::new("measure"));
+        let mut letter = Letter::EMPTY;
+        for door in [Some(Handle(7)), None] {
+            introduction.write(&mut letter, door);
+            assert_eq!(Introduction::read(&letter), Some((introduction, door)));
+        }
+        let name = *introduction.0.bytes();
+        let with = |bytes: &[u8], handles: &[Handle]| {
+            let mut letter = Letter::EMPTY;
+            letter.write(bytes, handles);
+            Introduction::read(&letter).is_some()
+        };
+        assert!(with(&[&[0][..], &name].concat(), &[Handle(1)]));
+        assert!(!with(&[&[0][..], &name].concat(), &[Handle(1), Handle(2)]));
+        assert!(!with(&[&[1][..], &name].concat(), &[Handle(1)]), "it is a request");
+        assert!(!with(&name, &[Handle(1)]));
+        assert!(!with(&[0], &[Handle(1)]));
+        assert!(!with(&[&[0][..], b"a strange name!!"].concat(), &[Handle(1)]));
+    }
+
+    #[test]
+    fn whoever_is_introduced_is_never_taken_for_another_one() {
+        const KEYBOARD: Name = Name::new("keyboard");
+        let real = Client { name: KEYBOARD, introduced_by: None };
+        let other = Client { introduced_by: Some(Name::new("shell")), ..real };
+        assert!(real.is(KEYBOARD) && !real.is(Name::new("shell")));
+        assert!(!other.is(KEYBOARD) && !other.is(Name::new("shell")));
+        assert_eq!((real.to_string(), other.to_string()), ("keyboard".into(), "shell/keyboard".into()));
     }
 }

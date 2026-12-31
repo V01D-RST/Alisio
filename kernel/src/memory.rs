@@ -10,7 +10,7 @@ use alisio_arch::cpu;
 use alisio_heap::PageSource;
 use alisio_kcore::accounts::PageOwners;
 use alisio_kcore::cpu::{Cpu, Feature};
-use alisio_kcore::memory::without;
+use alisio_kcore::memory::{usable_bytes, without};
 use alisio_kcore::page_allocator::{LOWEST, Layout, PageAllocator};
 use alisio_kcore::page_users::PageUsers;
 use alisio_paging::{Access, Caching, FrameSource, MapError, PageTables, find, for_each_table};
@@ -74,10 +74,23 @@ pub fn kernel_root() -> u64 {
     ROOT.load(Ordering::Relaxed)
 }
 
+/// How much RAM the firmware left for the system, in bytes, whoever has it now.
+static ALL: AtomicU64 = AtomicU64::new(0);
+
+pub fn all() -> u64 {
+    ALL.load(Ordering::Relaxed)
+}
+
+/// What nobody uses now, in bytes. Programs cannot have all of it: see [`ONLY_FOR_KERNEL`].
+pub fn free_now() -> u64 {
+    PAGES.lock().as_ref().map_or(0, |pages| pages.free_pages() * PAGE_SIZE)
+}
+
 /// # Safety
 /// Only once, on the boot stack. `info` and `regions` must be what the loader left, already
 /// checked, and nothing else may be using the memory they call usable.
 pub unsafe fn take_over(info: &BootInfo, regions: &[MemoryRegion], processor: &Cpu) {
+    ALL.store(usable_bytes(regions).expect("somebody has checked them"), Ordering::Relaxed);
     // SAFETY: promised by the caller.
     let mut pages = unsafe { free_memory(regions) };
     let before = pages.free_pages();

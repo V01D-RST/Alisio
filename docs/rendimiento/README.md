@@ -13,7 +13,7 @@ objetivos de [SPEC.md](../SPEC.md) se comprueban solo con las de los portátiles
 ## Añadir cifras
 
 ```sh
-cargo xtask measure                     # arranca la imagen publicada tres veces en QEMU y guarda la mejor cifra de cada cosa
+cargo xtask measure                     # arranca la imagen publicada tres veces en QEMU, teclea `medir` y guarda la mejor cifra de cada cosa
 cargo xtask measure lenovo LOG01.TXT    # guarda las de un portátil, del registro que deja en el USB (docs/pruebas)
 ```
 
@@ -22,8 +22,9 @@ guarda ni falla por él: los equipos de CI cambian. Su registro se guarda a mano
 
 ## Qué es cada columna
 
-El kernel y el programa `measure` las escriben en cada arranque. De cada operación se toma la media de un grupo de repeticiones que dura
-medio milisegundo, y de 20 grupos, el más rápido: a los otros los ha molestado algo.
+Las tres primeras y la última las escribe el kernel en cada arranque; las demás, el programa `measure`, cuando alguien teclea `medir`. De
+cada operación se toma la media de un grupo de repeticiones que dura medio milisegundo, y de 20 grupos, el más rápido: a los otros los ha
+molestado algo.
 
 | Columna | Qué es |
 |---|---|
@@ -41,7 +42,8 @@ medio milisegundo, y de 20 grupos, el más rápido: a los otros los ha molestado
 | `thread lock`, `wait lock` | Cuánto han esperado en total las CPU durante el arranque por los candados de las colas de hilos, y por los de las esperas. |
 
 Desde la tarea 8 de la fase 2, la consola y el driver del teclado también están en marcha mientras se mide. Solo trabajan cuando alguien
-escribe en el registro, y `measure` lo hace entre una medida y otra.
+escribe en el registro, y `measure` lo hace entre una medida y otra. Desde la tarea 9, `measure` lo arranca el intérprete de órdenes, así
+que está en un grupo dentro de otro.
 
 Las unidades son microsegundos (`us`) y nanosegundos (`ns`). Una casilla vacía es algo que esa versión no medía.
 
@@ -67,8 +69,9 @@ más. Con los dos candados repartidos (`6995aaec7`) y 4 CPU, tarda lo mismo que 
 arranque suman 0,14 ms. Esa fila **no se puede comparar** con la anterior del mismo procesador: aquella máquina de CI tenía 2 CPU.
 
 **QEMU sin aceleración:** desde `dd82eec26`, `switch` sale un 64 % peor y `full switch` un 53 %, pero **no es del kernel**. Los datos de las
-colas de hilos están ahora en el montón, y a veces caen en una página donde antes se ejecutó el firmware. QEMU conserva la traducción
-de ese código, y mientras la conserva cada escritura en esa página es lenta. Con 2 GiB de memoria en vez de 512 MiB, o si se borran las
-páginas antes de darlas al montón, desaparece, y `full switch` queda en menos de la mitad que antes: 47 µs en lugar de 104. Un procesador
-de verdad no traduce nada, así que no se ha cambiado el kernel por esto. Ante una subida así sin motivo, repetir la medida con otra
-cantidad de memoria antes de buscar el fallo.
+colas de hilos están ahora en el montón, y a veces caen en una página donde antes se ejecutó el firmware. QEMU conserva la traducción de ese
+código, y mientras la conserva cada escritura en esa página es lenta. Con 2 GiB de memoria en vez de 512 MiB, o si se borran las páginas
+antes de darlas al montón, desaparece, y `full switch` queda en menos de la mitad que antes: 47 µs en lugar de 104. Un procesador de verdad
+no traduce nada, así que no se ha cambiado el kernel por esto. Ante una subida así sin motivo, repetir la medida con otra cantidad de
+memoria antes de buscar el fallo. Volvió a pasar en la tarea 9: `clone` subió de 130 a 340 µs y `message`, de 118 a 175, y con 1 GiB las dos
+versiones dan lo mismo (tres medidas de cada una, alternadas: `clone`, de 127 a 142 µs; `message`, de 113 a 143).

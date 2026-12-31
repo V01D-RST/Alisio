@@ -427,6 +427,8 @@ fn silence_what_the_firmware_left() {
     let _ = interrupts_in_50_ms(); // one could be on its way
     assert_eq!(interrupts_in_50_ms(), 0);
     assert_eq!((ports.read_u8(0x21), ports.read_u8(0xa1)), (0xff, 0xff));
+    // The keyboard needs them later.
+    *interrupts::DEVICES.lock() = Some(devices);
     println!("self-test: {noisy} interrupts from a device, and none after silencing it");
 }
 

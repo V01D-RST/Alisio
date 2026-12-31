@@ -37,7 +37,7 @@ const LIMITS: Limits = Limits { memory: 8 << 20, threads: 4 };
 
 /// Starts whoever drives a device in some way.
 fn starter(first: &First) -> impl Fn(&Owned, u64) -> Child {
-    let starter = Starter::new(first, ARCHIVE, PLACE).expect("the kernel gives it");
+    let starter = Starter::new(&first.own, ARCHIVE, PLACE).expect("the kernel gives it");
     move |device, what| {
         let mut given = Given::default();
         given.add(DEVICE, Owned::new(copy(device.get(), first_rights::DEVICE).expect("it can be copied")));

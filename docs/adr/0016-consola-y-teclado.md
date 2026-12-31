@@ -86,8 +86,6 @@ perdona: el orden de las órdenes y esperar antes de cada una.
 
 ## Límites conocidos
 
-- Hasta el intérprete de órdenes (tarea 9), en la imagen publicada nadie lee lo que se teclea, y la consola y el teclado se cierran en cuanto
-  terminan las medidas, a la vez que los demás servicios.
 - Una sola distribución, la española de España. Cambiarla exigirá ajustes, en la fase 3.
 - Lo que escribe el kernel por su cuenta, sin que hable ningún programa, sale en la consola con la siguiente línea de un programa.
 - Si la consola tarda más de un segundo en responder, las teclas de ese momento se pierden.

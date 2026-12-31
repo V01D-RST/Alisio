@@ -223,8 +223,20 @@ pub const READ_LOG: u64 = 40;
 /// The most that [`READ_LOG`] gives, in bytes.
 pub const LOG_PIECE: u64 = 1024;
 
+/// Machine [READ], and [`ALL_MEMORY`] or [`FREE_MEMORY`]. Gives how much there is, in bytes.
+pub const LOOK_AT_MACHINE: u64 = 41;
+
+/// All that the firmware leaves for the system.
+pub const ALL_MEMORY: u64 = 0;
+/// What nobody uses now.
+pub const FREE_MEMORY: u64 = 1;
+
 /// The highest number.
-pub const LAST_CALL: u64 = READ_LOG;
+pub const LAST_CALL: u64 = LOOK_AT_MACHINE;
+
+/// What the first program ends with if the computer has to restart. With 0, there is nothing left to do, and
+/// anything else is a failure. All that was running ends with it, so the devices have already stopped.
+pub const RESTART: u32 = 1 << 16;
 
 /// Devices that are not on PCI Express, after all the others. They cannot use the memory.
 pub mod built_in {

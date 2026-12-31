@@ -9,6 +9,7 @@ use core::arch::asm;
 use alisio_abi::program::{self, Error};
 
 pub mod birth;
+pub mod children;
 pub mod console;
 pub mod devices;
 pub mod doors;
@@ -23,6 +24,8 @@ pub mod objects;
 pub mod programs;
 pub mod server;
 pub mod services;
+pub mod shell;
+pub mod text;
 pub mod threads;
 pub mod waits;
 

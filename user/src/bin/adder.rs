@@ -1,23 +1,30 @@
 //! Adds up the numbers that it gets, until nobody can ask it any more. Without a number it fails, so that
-//! we can see that the others go on. Only the tests start it.
+//! we can see that the others go on. While nobody asks for anything, it says so. Only the tests start it.
 #![no_std]
 #![no_main]
 
 use core::arch::asm;
 
-use alisio_abi::program::{Error, Handle, Letter, NEVER};
+use alisio_abi::program::{Error, Handle, Letter};
 use system::birth::receive_own;
+use system::log;
 use system::messages::{answer, receive};
+use system::waits::after;
 
 system::entry!(main);
 
 fn main(_: u64, channel: Handle) -> u32 {
     receive_own(channel).expect("whoever started this left them there");
+    const A_WHILE: u64 = 500_000_000;
     let mut letter = Letter::EMPTY;
     let mut total = 0u64;
     loop {
-        let reply = match receive(channel, &mut letter, NEVER) {
+        let reply = match receive(channel, &mut letter, after(A_WHILE)) {
             Ok(reply) => reply,
+            Err(Error::TIMED_OUT) => {
+                log!("nobody asks for anything");
+                continue;
+            }
             Err(Error::CLOSED) => return 0,
             Err(error) => panic!("the channel does not work: {error:?}"),
         };
@@ -32,7 +39,7 @@ fn main(_: u64, channel: Handle) -> u32 {
 }
 
 fn fail() -> ! {
-    system::log!("failing on purpose, to see that only this program ends");
+    log!("failing on purpose, to see that only this program ends");
     // SAFETY: there never is anything there, so nothing changes and nothing continues after this.
     unsafe { asm!("mov byte ptr [0], 1", "ud2", options(noreturn)) }
 }

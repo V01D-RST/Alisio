@@ -23,7 +23,7 @@ use crate::accounts::{self, AccountId};
 use crate::console::{self, println};
 use crate::devices::{Device, Interrupt};
 use crate::groups::OpenGroup;
-use crate::memory::Room;
+use crate::memory::{self, Room};
 use crate::process::{Ending, Object, Process, Thread};
 use crate::space::{Memory, Space, WhenCloned};
 use crate::time;
@@ -90,6 +90,7 @@ pub fn answer(mut caller: Caller, registers: &mut Registers) -> ControlFlow<()> 
             READ_PORT => caller.read_port(a, b),
             WRITE_PORT => caller.write_port(a, b, c),
             READ_LOG => caller.read_log(a, b, c, d),
+            LOOK_AT_MACHINE => caller.look_at_machine(a, b),
             _ => Err(Error::UNKNOWN_CALL),
         }
     };
@@ -202,6 +203,16 @@ impl Caller<'_> {
         let len = part.end - part.start;
         self.view.write(address, &text[..len as usize])?;
         Ok(len << 48 | part.start)
+    }
+
+    fn look_at_machine(&self, machine: u64, what: u64) -> Answer {
+        let look = match what {
+            ALL_MEMORY => memory::all,
+            FREE_MEMORY => memory::free_now,
+            _ => return Err(Error::BAD_ARGUMENT),
+        };
+        self.check_machine(machine, Rights::READ)?;
+        Ok(look())
     }
 
     /// Whether the program can do that, which almost nobody can.
