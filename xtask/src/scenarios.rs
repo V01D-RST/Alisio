@@ -503,6 +503,24 @@ const SCENARIOS: &[Scenario] = &[
     SHELL,
     Scenario {
         name: "somebody ends the log while something else writes in it, and nothing is lost",
+        others: Others::EndlessMeasure,
+        typed: &[
+            ("keyboard: ready", "medir{ret}"),
+            ("shell/measure: nobody asks for anything", "terminar log{ret}"),
+        ],
+        end: End::TextSeen,
+        output: &[],
+        // The first one can come from the service that ends.
+        stop_after: &[
+            "init: shell ends log, so it starts again",
+            "shell/measure: nobody asks for anything",
+            "shell/measure: nobody asks for anything",
+            "shell/measure: nobody asks for anything",
+        ],
+        ..BOOT
+    },
+    Scenario {
+        name: "somebody measures, and is told when it is done",
         others: Others::Intact,
         typed: &[(READY, "medir{ret}terminar log{ret}")],
         output: &[
@@ -1801,7 +1819,7 @@ fn run(scenario: &Scenario, artifacts: &Artifacts, release: &Artifacts) -> Resul
         Others::Intact => Some(all),
         Others::Truncated => Some(all[..100].to_vec()),
         Others::Missing => None,
-        // It waits for somebody to tell it something.
+        // It waits for somebody to tell it something, and says so.
         Others::EndlessMeasure => Some(artifacts.others_with(Some(&artifacts.adder))),
         // It does not get what it needs.
         Others::BrokenMeasure => Some(artifacts.others_with(Some(&artifacts.log))),
