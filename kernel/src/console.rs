@@ -3,6 +3,7 @@
 //! does.
 
 use core::fmt::{self, Write};
+use core::ops::Range;
 
 use alisio_abi::boot::{DIRECT_MAP_BASE, FRAMEBUFFER_BASE, Framebuffer, PhysSlice};
 use alisio_abi::crash_log::{self, COPIES, CrashLog, Reason, SIZE};
@@ -53,6 +54,11 @@ pub unsafe fn keep_log(places: [PhysSlice; COPIES]) {
     // SAFETY: this runs once, so there is no other reference.
     console.log = CrashLog::new(unsafe { &mut *memory });
     console.places = places;
+}
+
+/// See [`CrashLog::read`]. After [`seal_log`] there is nothing.
+pub fn read_log(from: u64, place: &mut [u8]) -> Range<u64> {
+    CONSOLE.lock().log.as_ref().map_or(0..0, |log| log.read(from, place))
 }
 
 /// Closes the copy of the log, for the loader to save it. Returns whether it will find it, if the

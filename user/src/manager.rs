@@ -176,7 +176,7 @@ impl Manager<'_> {
         let entry = self.table[index];
         let mut given = Given::default();
         if entry.writes_log {
-            let rights = Rights::WRITE.and(Rights::SEND);
+            let rights = Rights::WRITE.and(Rights::READ).and(Rights::SEND);
             given.add(MACHINE, Owned::new(copy(self.machine, rights)?));
         }
         if let Some(device) = &self.devices[index] {

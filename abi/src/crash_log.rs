@@ -6,6 +6,8 @@
 //! A header and then the text, which wraps around over its oldest part when it is full.
 //! Header, in little-endian 64-bit numbers: the mark of a [`Reason`], bytes ever written, checksum.
 
+use core::ops::Range;
+
 const HEADER: usize = 24;
 
 /// Bytes of each of the places for the log, and of the log while the kernel writes it.
@@ -72,6 +74,20 @@ impl<'a> CrashLog<'a> {
             self.written += now.len() as u64;
             bytes = later;
         }
+    }
+
+    /// Copies as much as fits of what comes from a position, counted in bytes since the start, and gives which
+    /// part it is. If that is already lost, it is what comes after.
+    pub fn read(&self, from: u64, place: &mut [u8]) -> Range<u64> {
+        let text = &self.memory[HEADER..];
+        let oldest = self.written.saturating_sub(text.len() as u64);
+        let start = from.clamp(oldest, self.written);
+        let len = (self.written - start).min(place.len() as u64) as usize;
+        let at = (start % text.len() as u64) as usize;
+        let (first, second) = place[..len].split_at_mut(len.min(text.len() - at));
+        first.copy_from_slice(&text[at..at + first.len()]);
+        second.copy_from_slice(&text[..second.len()]);
+        start..start + len as u64
     }
 
     /// Marks the log as finished. Without this the loader ignores it. Returns the part of the
@@ -144,6 +160,7 @@ fn checksum(written: u64, text: &[u8]) -> u64 {
 mod tests {
     extern crate std;
     use super::*;
+    use std::string::String;
     use std::vec::Vec;
 
     fn read(memory: &[u8]) -> Option<Vec<u8>> {
@@ -185,6 +202,35 @@ mod tests {
         assert_eq!(read(&memory).unwrap(), b"defghijk");
         write(&mut memory, &[b"0123456789abcdefghijkl"]);
         assert_eq!(read(&memory).unwrap(), b"efghijkl");
+    }
+
+    #[test]
+    fn it_can_be_read_while_it_is_written() {
+        let mut memory = [0; HEADER + 8];
+        let mut log = CrashLog::new(&mut memory).unwrap();
+        let read = |log: &CrashLog, from, room| {
+            let mut place = [b'-'; 12];
+            let range = log.read(from, &mut place[..room]);
+            let len = (range.end - range.start) as usize;
+            assert!(place[len..].iter().all(|byte| *byte == b'-'));
+            (range.start, String::from_utf8(place[..len].to_vec()).unwrap())
+        };
+        assert_eq!(read(&log, 0, 12), (0, "".into()));
+        log.append(b"abcde");
+        assert_eq!(read(&log, 0, 12), (0, "abcde".into()));
+        assert_eq!(read(&log, 0, 3), (0, "abc".into()));
+        assert_eq!(read(&log, 3, 12), (3, "de".into()));
+        assert_eq!(read(&log, 5, 12), (5, "".into()));
+        assert_eq!(read(&log, 3, 0), (3, "".into()));
+        // The oldest part is lost, and what is left goes on at the start of the memory.
+        log.append(b"fghij");
+        assert_eq!(read(&log, 3, 12), (3, "defghij".into()));
+        assert_eq!(read(&log, 0, 12), (2, "cdefghij".into()));
+        assert_eq!(read(&log, 0, 7), (2, "cdefghi".into()));
+        assert_eq!(read(&log, 9, 12), (9, "j".into()));
+        // Nobody has written that yet.
+        assert_eq!(read(&log, 11, 12), (10, "".into()));
+        assert_eq!(read(&log, u64::MAX, 12), (10, "".into()));
     }
 
     #[test]

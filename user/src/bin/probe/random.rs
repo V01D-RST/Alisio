@@ -308,6 +308,7 @@ fn one_call(state: &mut State, number: u64, step: u32) -> bool {
         FIND_DEVICE | LOOK_AT_DEVICE | DRIVE | GET_REGISTERS | LISTEN | READ_PORT | WRITE_PORT => {
             ([first, offset, 0, 0, 0, 0], state.check(first, &[], Rights::CONTROL))
         }
+        READ_LOG => ([first, offset, address, 0, 0, 0], state.check(first, &[], Rights::READ)),
         _ => unreachable!("call {number}"),
     };
     // SAFETY: this program does not have its own space nor its own process.

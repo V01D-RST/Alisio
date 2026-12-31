@@ -214,8 +214,17 @@ pub const READ_PORT: u64 = 38;
 /// that is not of this device.
 pub const WRITE_PORT: u64 = 39;
 
+/// Machine [READ], position, address, size up to [`LOG_PIECE`]. Reads the log of the kernel, which only
+/// remembers the last part. A position is how many bytes were written before. Gives in the lower 48 bits the
+/// position of the first byte that is there now, which is another one if that part is lost, and in the
+/// others, how many bytes there are. A character can be cut.
+pub const READ_LOG: u64 = 40;
+
+/// The most that [`READ_LOG`] gives, in bytes.
+pub const LOG_PIECE: u64 = 1024;
+
 /// The highest number.
-pub const LAST_CALL: u64 = WRITE_PORT;
+pub const LAST_CALL: u64 = READ_LOG;
 
 /// Devices that are not on PCI Express, after all the others. They cannot use the memory.
 pub mod built_in {
@@ -469,7 +478,7 @@ pub mod first_rights {
     pub const GROUP: Rights = ANY.and(Rights::CONTROL).and(Rights::WAIT);
     pub const EVENT: Rights = ANY.and(Rights::SIGNAL).and(Rights::WAIT);
     pub const CHANNEL: Rights = ANY.and(Rights::READ).and(Rights::WRITE).and(Rights::WAIT);
-    pub const MACHINE: Rights = ANY.and(Rights::WRITE).and(Rights::CONTROL);
+    pub const MACHINE: Rights = ANY.and(Rights::READ).and(Rights::WRITE).and(Rights::CONTROL);
     pub const DEVICE: Rights = ANY.and(Rights::READ).and(Rights::CONTROL);
     // What comes from a device is only for its driver.
     pub const REGISTERS: Rights = Rights::READ.and(Rights::WRITE);

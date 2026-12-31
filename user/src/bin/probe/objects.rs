@@ -67,7 +67,9 @@ pub fn be_a_child(what: u64, detail: u64, given: Handle) {
         groups::WRITES_LATER => groups::write_later(),
         groups::GREEDY => groups::be_greedy(detail, given),
         groups::BUSY => groups::be_busy(detail, given),
-        services::COUNTS..=services::WRITES_A_LITTLE => services::be_one(what, given),
+        services::COUNTS..=services::WRITES_A_LITTLE
+        | services::FOLLOWS_THE_LOG
+        | services::FOLLOWS_THE_LOG_TO_THE_END => services::be_one(what, given),
         devices::DRIVES => devices::drive(detail, given),
         built_in::DRIVES_BUILT_IN => built_in::drive(detail, given),
         drivers::SERVES..=drivers::FAILS_AT_ONCE => drivers::be_one(what, detail, given),
@@ -116,6 +118,7 @@ fn check_that_nothing_accepts(handle: Handle, expected: Error) {
         (LEND, [number, number, 0, PAGE, read, HERE]),
         (READ_PORT, [number, 0, 0, 0, 0, 0]),
         (WRITE_PORT, [number, 0, 0, 0, 0, 0]),
+        (READ_LOG, [number, 0, letter, 0, 0, 0]),
     ] {
         let can_be_nobody = [WAKE, REQUEUE, CREATE_MEMORY, CREATE_SPACE, CREATE_GROUP, LOOK_AT_GROUP];
         if can_be_nobody.contains(&call_number) && number == 0 {

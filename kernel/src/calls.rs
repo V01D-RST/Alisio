@@ -20,7 +20,7 @@ use alisio_arch::gateway::Registers;
 use alisio_kcore::scheduler::Importance;
 
 use crate::accounts::{self, AccountId};
-use crate::console::println;
+use crate::console::{self, println};
 use crate::devices::{Device, Interrupt};
 use crate::groups::OpenGroup;
 use crate::memory::Room;
@@ -89,6 +89,7 @@ pub fn answer(mut caller: Caller, registers: &mut Registers) -> ControlFlow<()> 
             LEND => caller.lend([a, b, c, d, e, f]),
             READ_PORT => caller.read_port(a, b),
             WRITE_PORT => caller.write_port(a, b, c),
+            READ_LOG => caller.read_log(a, b, c, d),
             _ => Err(Error::UNKNOWN_CALL),
         }
     };
@@ -189,6 +190,18 @@ impl Caller<'_> {
             false => println!("{}", OneLine(text)),
         }
         Ok(0)
+    }
+
+    fn read_log(&self, machine: u64, from: u64, address: u64, size: u64) -> Answer {
+        if size > LOG_PIECE {
+            return Err(Error::BAD_ARGUMENT);
+        }
+        self.check_machine(machine, Rights::READ)?;
+        let mut text = [0; LOG_PIECE as usize];
+        let part = console::read_log(from, &mut text[..size as usize]);
+        let len = part.end - part.start;
+        self.view.write(address, &text[..len as usize])?;
+        Ok(len << 48 | part.start)
     }
 
     /// Whether the program can do that, which almost nobody can.

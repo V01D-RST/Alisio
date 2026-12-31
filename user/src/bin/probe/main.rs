@@ -8,7 +8,9 @@ use core::mem::offset_of;
 
 use alisio_abi::boot::{DIRECT_MAP_BASE, KERNEL_BASE};
 use alisio_abi::probe::*;
-use alisio_abi::program::{ADDRESSES, EXIT, Error, Handle, LAST_CALL, LOG, LOG_LIMIT, Rights, STACK_END};
+use alisio_abi::program::{
+    ADDRESSES, EXIT, Error, Handle, LAST_CALL, LOG, LOG_LIMIT, LOG_PIECE, READ_LOG, Rights, STACK_END,
+};
 use system::birth::{First, Own, receive_first};
 use system::log::Destination;
 use system::names::Name;
@@ -143,6 +145,33 @@ fn make_calls(machine: Handle) {
     let first = (start + 5).next_multiple_of(4096) - 5 - start;
     pages[first..][..text.len()].copy_from_slice(text.as_bytes());
     assert_eq!(call(LOG, [machine, pages[first..].as_ptr() as u64, text.len() as u64]), Ok(0));
+    read_the_log(Handle(machine as u32));
+}
+
+fn read_the_log(machine: Handle) {
+    let mut place = [b'-'; LOG_PIECE as usize + 1];
+    let address = place.as_mut_ptr() as u64;
+    // SAFETY: at most, they write there.
+    let read = |machine: Handle, from, address, size| unsafe {
+        call(READ_LOG, [machine.0.into(), from, address, size])
+    };
+    let weak = copy(machine, Rights::WRITE.and(Rights::CONTROL)).expect("it can be copied");
+    assert_eq!(read(weak, 0, address, 1), Err(Error::NO_PERMISSION));
+    close(weak).expect("it is open");
+    assert_eq!(read(Handle(0), 0, address, 1), Err(Error::BAD_HANDLE), "not even in the tests");
+    assert_eq!(read(machine, 0, address, LOG_PIECE + 1), Err(Error::BAD_ARGUMENT));
+    for wrong in [0, KERNEL_BASE, DIRECT_MAP_BASE, STACK_END - 3, 1 << 47, u64::MAX] {
+        assert_eq!(read(machine, 0, wrong, 4), Err(Error::BAD_ADDRESS), "at {wrong:#x}");
+    }
+    assert_eq!(place, [b'-'; _]);
+    // Whatever others are writing now, nobody changes the first line.
+    assert_eq!(read(machine, 0, address, 13), Ok(13 << 48));
+    assert!(place.starts_with(b"Alisio kernel-"));
+    assert_eq!(read(machine, 7, address, LOG_PIECE), Ok(LOG_PIECE << 48 | 7));
+    assert!(place.starts_with(b"kernel ") && place[LOG_PIECE as usize - 1] != b'-' && place.ends_with(b"-"));
+    // There is nothing after the end.
+    let end = read(machine, u64::MAX, address, LOG_PIECE).expect("it is right");
+    assert!(end > LOG_PIECE && end >> 48 == 0, "{end:#x}");
 }
 
 /// Registers of a program. Everything but RSP and RIP.
