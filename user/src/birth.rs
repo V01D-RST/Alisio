@@ -16,6 +16,9 @@ use crate::objects::{Owned, copy};
 pub const LOG_SERVICE: Name = Name::new("log");
 /// The name of what is needed to write in the log of the kernel.
 pub const MACHINE: Name = Name::new("machine");
+/// The name of an event for the service of the log: there is something new in that of the kernel, and it is not
+/// that service who wrote it.
+pub const NEWS: Name = Name::new("news");
 /// The name of the [`devices`](crate::devices) that it has to drive.
 pub const DEVICE: Name = Name::new("device");
 /// The name of the file with all the programs, for those that can start others.

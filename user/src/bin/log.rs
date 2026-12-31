@@ -3,12 +3,13 @@
 #![no_std]
 #![no_main]
 
-use alisio_abi::program::Handle;
-use system::birth::{LOG_SERVICE, MACHINE, receive_own};
+use alisio_abi::program::{ConditionKind, Handle};
+use system::birth::{LOG_SERVICE, MACHINE, NEWS, receive_own};
 use system::log::follow::Followed;
 use system::log::{self, Destination, REFUSED, Request};
 use system::names::Name;
 use system::server::{Event, Server};
+use system::waits::on;
 
 system::entry!(main);
 
@@ -18,9 +19,10 @@ fn main(_: u64, channel: Handle) -> u32 {
     let machine = own.find(MACHINE).expect("without it there is nothing to do");
     log::write_to(Destination::Machine(machine, &NAME));
     let mut server = Server::new(channel);
+    let news = own.find(NEWS).map(|event| on(ConditionKind::ACTIVE, event));
     let mut followed = Followed::default();
     loop {
-        match server.wait() {
+        match server.wait_or(news) {
             Event::Request(client, reply) => {
                 let is_right = match Request::read(&server.letter) {
                     Some(Request::Line(line)) => log::write(machine, &server.client(client), line).is_ok(),

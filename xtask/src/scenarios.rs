@@ -1880,6 +1880,18 @@ const SCENARIOS: &[Scenario] = &[
         ..PROGRAM
     },
     Scenario {
+        name: "what the first program says is on the screen although nobody else says anything",
+        cmdline: "test=program-quiet-services",
+        output: &[
+            "probe: quiet ended with code 3",
+            "console: self-test: what only one says is there without waiting for others",
+            "probe: self-test: nothing was left of the services",
+            "self-test: services left nothing behind",
+            ENDED_WELL,
+        ],
+        ..PROGRAM
+    },
+    Scenario {
         name: "a service that does not look at its doors is replaced",
         cmdline: "test=program-deaf-service",
         output: &[

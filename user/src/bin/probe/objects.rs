@@ -72,7 +72,9 @@ pub fn be_a_child(what: u64, detail: u64, given: Handle) {
         groups::BUSY => groups::be_busy(detail, given),
         services::COUNTS..=services::WRITES_A_LITTLE
         | services::FOLLOWS_THE_LOG
-        | services::FOLLOWS_THE_LOG_TO_THE_END => services::be_one(what, given),
+        | services::FOLLOWS_THE_LOG_TO_THE_END
+        | services::ENDS_QUIETLY
+        | services::FOLLOWS_WHAT_ONE_SAYS => services::be_one(what, given),
         devices::DRIVES => devices::drive(detail, given),
         built_in::DRIVES_BUILT_IN => built_in::drive(detail, given),
         console::READS_LINES

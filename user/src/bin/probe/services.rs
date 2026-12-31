@@ -48,6 +48,10 @@ pub const WRITES_A_LITTLE: u64 = CHILDREN + 24;
 pub const FOLLOWS_THE_LOG: u64 = CHILDREN + 31;
 /// The same, although the service fails.
 pub const FOLLOWS_THE_LOG_TO_THE_END: u64 = CHILDREN + 32;
+/// Does nothing for a while, and ends in a way that only whoever started it says something about.
+pub const ENDS_QUIETLY: u64 = CHILDREN + 54;
+/// Follows the log until it sees that.
+pub const FOLLOWS_WHAT_ONE_SAYS: u64 = CHILDREN + 55;
 
 pub const LIMITS: Limits = Limits { memory: 4 << 20, threads: 40 };
 
@@ -134,6 +138,14 @@ const NOBODY_THERE: &[Entry] = &[
     once(FOLLOWER, FOLLOWS_THE_LOG_TO_THE_END, &[LOG_SERVICE]),
 ];
 
+/// While the only one that says something is the one that looks after the others, which does not need a service
+/// for that.
+const NOBODY_ELSE_SPEAKS: &[Entry] = &[
+    once(Name::new("quiet"), ENDS_QUIETLY, &[]),
+    once(FOLLOWER, FOLLOWS_WHAT_ONE_SAYS, &[LOG_SERVICE]),
+    LOG,
+];
+
 pub fn manage_them(detail: u64, first: First) {
     let starter = Starter::new(&first.own, ARCHIVE, PLACE).expect("the kernel gives it");
     let before = open_handles();
@@ -147,7 +159,8 @@ pub fn manage_them(detail: u64, first: First) {
         5 => family::TABLE,
         6 => requests::TABLE,
         7 => finders::TABLE,
-        _ => usb::TABLE,
+        8 => usb::TABLE,
+        _ => NOBODY_ELSE_SPEAKS,
     };
     let outcome = manager::run(table, starter, &first);
     let wants_to_restart = table.iter().any(|entry| entry.asks_init);
@@ -192,6 +205,19 @@ pub fn be_one(what: u64, channel: Handle) {
             let limit = after(5 * SECOND);
             (1..=3 * LINES).for_each(|line| log!("self-test: message {line} of {}", 3 * LINES));
             _ = wait_any(&[], limit);
+        }
+        ENDS_QUIETLY => {
+            _ = wait_any(&[], after(2 * SECOND));
+            exit(3);
+        }
+        FOLLOWS_WHAT_ONE_SAYS => {
+            let mut follower = Follower::new(own.find(LOG_SERVICE).expect("it is in the table"));
+            let mut search = Search::new(["\nprobe: quiet ended with code 3\n"]);
+            let limit = after(10 * SECOND);
+            while search.is_there.contains(&false) {
+                read_more(&mut follower, &mut search, limit);
+            }
+            log!("self-test: what only one says is there without waiting for others");
         }
         WAITS_FOR_THE_END => {
             THOSE_THAT_FAIL.iter().for_each(|name| wait_until_it_is_gone(&mut service_of(&own, *name)));
@@ -383,26 +409,26 @@ fn share_the_turns(busy: Handle, other: Handle) {
     assert!(2 * other > busy, "{busy} of a connection were attended to, and only {other} of another one");
 }
 
+/// What is remembered between two pieces of a text: enough for a line that is cut.
+const KEPT: usize = 80;
+
 /// Looks for some lines in a text that comes in pieces.
-struct Search {
-    expected: [&'static str; 4],
-    is_there: [bool; 4],
-    last: [u8; Self::KEPT + LOG_PIECE as usize],
+struct Search<const N: usize> {
+    expected: [&'static str; N],
+    is_there: [bool; N],
+    last: [u8; KEPT + LOG_PIECE as usize],
     len: usize,
 }
 
-impl Search {
-    /// Enough for what is cut between two pieces.
-    const KEPT: usize = 80;
-
-    fn new(expected: [&'static str; 4]) -> Self {
-        Self { expected, is_there: [false; 4], last: [0; _], len: 0 }
+impl<const N: usize> Search<N> {
+    fn new(expected: [&'static str; N]) -> Self {
+        Self { expected, is_there: [false; N], last: [0; _], len: 0 }
     }
 
     fn look_at(&mut self, text: &str) {
         if self.len + text.len() > self.last.len() {
-            self.last.copy_within(self.len - Self::KEPT..self.len, 0);
-            self.len = Self::KEPT;
+            self.last.copy_within(self.len - KEPT..self.len, 0);
+            self.len = KEPT;
         }
         self.last[self.len..self.len + text.len()].copy_from_slice(text.as_bytes());
         self.len += text.len();
@@ -413,6 +439,12 @@ impl Search {
     }
 }
 
+fn read_more<const N: usize>(follower: &mut Follower, search: &mut Search<N>, limit: u64) {
+    let channel = follower.channel().expect("there is a service");
+    wait_for(ConditionKind::MESSAGE, channel, limit).expect("there is more to read");
+    follower.read(|text| search.look_at(text));
+}
+
 /// All of it, from what the kernel said at the start to what others are saying now.
 fn follow_the_log(own: Own, expected: [&'static str; 4]) {
     let door = own.find(LOG_SERVICE).expect("it is in the table");
@@ -421,9 +453,7 @@ fn follow_the_log(own: Own, expected: [&'static str; 4]) {
     let mut search = Search::new(expected);
     let limit = after(30 * SECOND);
     while search.is_there.contains(&false) {
-        let channel = follower.channel().expect("there is a service");
-        wait_for(ConditionKind::MESSAGE, channel, limit).expect("there is more to read");
-        follower.read(|text| search.look_at(text));
+        read_more(&mut follower, &mut search, limit);
         pieces += 1;
         if pieces == 3 {
             log!("self-test: this is following itself, with ñ and €");

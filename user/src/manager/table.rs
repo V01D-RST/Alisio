@@ -23,7 +23,8 @@ pub struct Entry {
     pub kind: Kind,
     /// The services that it can use. For any other, it does not even know that they exist.
     pub uses: &'static [Name],
-    /// Whether it gets what is needed to write in the log of the kernel, and to read it.
+    /// Whether it gets what is needed to write in the log of the kernel, to read it, and to know that `init` has
+    /// written there.
     pub writes_log: bool,
     /// Whether it can start others, with a part of what it has: see [`children`](crate::children).
     pub starts_programs: bool,
@@ -60,8 +61,9 @@ impl Entry {
     /// How many things it gets, besides what every program has. A device or the archive may be missing.
     fn given(&self) -> usize {
         let has_init = self.asks_init || self.finds_devices;
-        let others = [self.writes_log, self.starts_programs, has_init, self.drives.is_some()];
-        self.uses.len() + others.into_iter().filter(|is_given| *is_given).count()
+        let others = [self.starts_programs, has_init, self.drives.is_some()];
+        let for_log = if self.writes_log { 2 } else { 0 };
+        self.uses.len() + for_log + others.into_iter().filter(|is_given| *is_given).count()
     }
 }
 
@@ -192,6 +194,9 @@ mod tests {
         ] {
             assert_eq!(with(entry), Err(TableError::TooManyUses(X)));
         }
+        let all_but_one = once(X, USED.split_at(Given::MAX - 1).0);
+        assert_eq!(with(Entry { starts_programs: true, ..all_but_one }), Ok(()));
+        assert_eq!(with(Entry { writes_log: true, ..all_but_one }), Err(TableError::TooManyUses(X)));
     }
 
     #[test]

@@ -12,7 +12,7 @@ use core::{array, fmt, mem};
 
 use alisio_abi::program::*;
 
-use crate::birth::{DEVICE, First, Given, MACHINE};
+use crate::birth::{DEVICE, First, Given, MACHINE, NEWS};
 use crate::devices::{self, Identity, Which};
 use crate::groups::{OWN, look_at_machine, used};
 use crate::log;
@@ -21,7 +21,7 @@ use crate::names::Name;
 use crate::objects::{Owned, copy, kill, status};
 use crate::programs::{Child, Ending, StartError, Starter};
 use crate::server::{Order, give_door, is_of_use};
-use crate::waits::{now, on, until_any, wait_for};
+use crate::waits::{create_event, now, on, signal, until_any, wait_for};
 
 pub mod drivers;
 mod failures;
@@ -80,6 +80,8 @@ struct Manager<'a> {
     starter: Starter<'a>,
     /// See [`LOG`].
     machine: Handle,
+    /// See [`NEWS`].
+    news: Owned,
     archive: Option<(Handle, u64)>,
     states: [State; MAX_ENTRIES],
     failures: [Failures; MAX_ENTRIES],
@@ -119,6 +121,7 @@ pub fn run(table: &[Entry], starter: Starter, first: &First) -> Outcome {
         found: [const { None }; _],
         starter,
         machine,
+        news: Owned::new(create_event(0).expect("nothing else has any memory yet")),
         archive: first.own.archive,
         states,
         failures: [Failures::default(); MAX_ENTRIES],
@@ -129,6 +132,7 @@ pub fn run(table: &[Entry], starter: Starter, first: &First) -> Outcome {
         must_restart: false,
     };
     while manager.advance() {
+        manager.tell_the_log();
         manager.wait();
     }
     if manager.must_restart { Outcome::Restart } else { Outcome::Done }
@@ -180,6 +184,14 @@ impl Manager<'_> {
             self.finish_those_that_nobody_needs();
         }
         !self.states.iter().all(|state| matches!(state, State::Over))
+    }
+
+    /// Whoever follows the log sees at once what this has said: it does not use the service for that, because it
+    /// never waits for the others.
+    fn tell_the_log(&self) {
+        if log::has_written() {
+            _ = signal(self.news.get());
+        }
     }
 
     /// Until something changes, or it is time to do something.
@@ -405,6 +417,7 @@ impl Manager<'_> {
         if entry.writes_log {
             let rights = Rights::WRITE.and(Rights::READ).and(Rights::SEND);
             given.add(MACHINE, Owned::new(copy(self.machine, rights)?));
+            given.add(NEWS, Owned::new(copy(self.news.get(), Rights::WAIT.and(Rights::SEND))?));
         }
         if let Some(archive) = self.archive.filter(|_| entry.starts_programs) {
             given.add_archive(archive)?;
