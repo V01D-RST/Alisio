@@ -32,8 +32,7 @@ struct Scenario {
     cpus: &'static str,
     /// Command to give QEMU when the kernel is ready for it.
     monitor: Option<&'static str>,
-    /// Keys to press every time a text appears: see [`crate::keyboard`].
-    typed: &'static [(&'static str, &'static str)],
+    typed: Typed,
     memory_mib: u32,
     display: Display,
     drive: Drive,
@@ -52,8 +51,10 @@ struct Scenario {
     program: FirstProgram,
     others: Others,
     end: End,
-    /// Must appear in the output. With [`End::TextSeen`] the first one stops the machine;
-    /// on screen, all of them at once do.
+    /// With [`End::TextSeen`], the machine stops when these have appeared, one after the other. If there are
+    /// none, when the first one of `output` does.
+    stop_after: &'static [&'static str],
+    /// Must appear in the output. On screen, the machine stops when all of them can be seen at once.
     output: &'static [&'static str],
     /// Must appear too if the machine runs on a real CPU: QEMU cannot emulate everything.
     output_with_kvm: &'static [&'static str],
@@ -65,6 +66,14 @@ struct Scenario {
     /// stay the same, byte by byte if there are no new files.
     new_files: &'static [(&'static str, &'static [&'static str])],
 }
+
+/// Keys to press every time a text appears in the serial port, or the first time on the screen if there is no
+/// other thing to look at: see [`crate::keyboard`].
+type Typed = &'static [(&'static str, &'static str)];
+
+/// What somebody would do in any computer. All that is typed since that moment is attended to sooner or later.
+const MEASURE_AND_RESTART: Typed =
+    &[("keyboard: ready", "medir{ret}"), ("shell: measure ended with code 0", "reiniciar{ret}")];
 
 enum Kernel {
     /// Test build.
@@ -89,6 +98,12 @@ enum Others {
     Intact,
     Truncated,
     Missing,
+    /// What measures never ends.
+    EndlessMeasure,
+    /// It fails.
+    BrokenMeasure,
+    /// It is not there.
+    NoMeasure,
 }
 
 const BOOT: Scenario = Scenario {
@@ -97,7 +112,7 @@ const BOOT: Scenario = Scenario {
     cpu: "max",
     cpus: "4",
     monitor: None,
-    typed: &[],
+    typed: MEASURE_AND_RESTART,
     memory_mib: 512,
     display: Display::Default,
     drive: Drive::Usb,
@@ -110,6 +125,7 @@ const BOOT: Scenario = Scenario {
     program: FirstProgram::Init,
     others: Others::Intact,
     end: End::Success,
+    stop_after: &[],
     output: &[
         "Alisio loader",
         "Alisio kernel",
@@ -119,18 +135,20 @@ const BOOT: Scenario = Scenario {
         "protection: ",
         "measured: firmware ",
         "init: hello from outside the kernel",
-        "init: starting log console keyboard partner measure",
-        "measure: measured: call ",
+        "init: starting log console keyboard shell",
+        "shell: ready",
+        "shell/measure: measured: call ",
         " ns, guest call ",
-        "measure: measured: clone ",
+        "shell/measure: measured: clone ",
         " ns, first write ",
-        "measure: measured: idle switch ",
+        "shell/measure: measured: idle switch ",
         " ns, idle message ",
-        "measure: measured: switch ",
+        "shell/measure: measured: switch ",
         " ns, message ",
-        "measure: measured: full switch ",
+        "shell/measure: measured: full switch ",
+        "init: shell wants the computer to restart",
         "init: everything has ended",
-        "there is nothing else to do",
+        "the computer restarts",
         "measured: thread lock ",
         ENDED_WELL,
     ],
@@ -320,8 +338,8 @@ const SAVED_REPORT: &[&str] = &[
 const SAVED_LOG: &[&str] = &[
     "Alisio kernel",
     "MiB usable",
-    "init: starting log console keyboard partner measure",
-    "measure: measured: full switch ",
+    "init: starting log console keyboard shell",
+    "shell/measure: measured: full switch ",
     "measured: thread lock ",
     ENDED_WELL,
 ];
@@ -419,6 +437,43 @@ const SERVICES_DONE: &[&str] = &[
 const LOAD_DONE: &[&str] =
     &["probe: self-test: nobody was forgotten in ", "self-test: nothing was left waiting", ENDED_WELL];
 
+/// The shell says this first.
+const READY: &str = "Escribe «ayuda» para ver qué puedes pedirle.";
+
+/// Somebody who only has the screen and the keyboard, and what is published. Each order is typed when the answer
+/// to the last one can be seen.
+const SHELL: Scenario = Scenario {
+    name: "somebody asks the system for all that it can do",
+    kernel: Kernel::Release,
+    others: Others::EndlessMeasure,
+    on_screen: true,
+    typed: &[
+        (READY, "ayuda{ret}"),
+        ("  terminar NOMBRE   termina un programa", "Programas{ret}"),
+        ("\nshell               en marcha           1 ", "memoria{ret}"),
+        ("\nLos programas  ", "dispositivos{ret}"),
+        ("\nffff:0002  Teclado que no es USB                       keyboard", "borrar todo{ret}"),
+        ("No conozco la orden «borrar».", "terminar{ret}terminar nadie{ret}medir ya{ret}"),
+        ("Sobra algo. Se escribe «medir».", "medir{ret}programas{ret}"),
+        ("\n  measure           en marcha           1 ", "medir{ret}"),
+        ("Ya se está midiendo.", "terminar measure{ret}"),
+        ("\nmeasure ya no está en marcha.", "terminar log{ret}"),
+        ("init: shell ends log, so it starts again", "terminar keyboard{ret}"),
+        ("init: shell ends keyboard, so it starts again", "terminar console{ret}"),
+        ("init: shell ends console, so it starts again", "programas{ret}"),
+        ("\nconsole             en marcha           2 ", "terminar shell{ret}"),
+        ("init: shell ends shell, so it starts again", "programas{ret}"),
+    ],
+    end: End::TextSeen,
+    output: &[
+        "\nlog                 en marcha           2 ",
+        "\nconsole             en marcha           2 ",
+        "\nkeyboard            en marcha           2 ",
+        "\nshell               en marcha           2 ",
+    ],
+    ..BOOT
+};
+
 const SCENARIOS: &[Scenario] = &[
     // The first, because it takes longer than all the others together.
     Scenario {
@@ -428,6 +483,27 @@ const SCENARIOS: &[Scenario] = &[
         ..BOOT
     },
     BOOT,
+    SHELL,
+    Scenario {
+        name: "a program that fails when somebody asks for it is explained",
+        others: Others::BrokenMeasure,
+        typed: &[(READY, "medir{ret}")],
+        output: &[
+            "\nmeasure ha fallado. El registro, arriba, dice cómo.",
+            "shell: measure ended with code 101",
+        ],
+        ..SHELL
+    },
+    Scenario {
+        name: "a program that cannot start when somebody asks for it is explained",
+        others: Others::NoMeasure,
+        typed: &[(READY, "medir{ret}")],
+        output: &[
+            "\nNo he podido arrancar measure. El registro, arriba, dice por qué.",
+            "shell: measure cannot start: it is not in the file with the programs",
+        ],
+        ..SHELL
+    },
     Scenario { name: "boots with memory above 4 GiB", memory_mib: 6144, output: &["memory: 6"], ..BOOT },
     Scenario {
         name: "a kernel panic is reported as failure",
@@ -440,28 +516,45 @@ const SCENARIOS: &[Scenario] = &[
         name: "the release image boots",
         kernel: Kernel::Release,
         end: End::TextSeen,
+        stop_after: &["the computer restarts"],
         output: &[
             ENDED_WELL,
             "Alisio kernel",
-            "measure: measured: full switch ",
+            "shell/measure: measured: full switch ",
             "init: everything has ended",
-            "there is nothing else to do",
+            "the computer restarts",
+        ],
+        ..BOOT
+    },
+    Scenario {
+        name: "the computer restarts when somebody asks for it",
+        kernel: Kernel::Release,
+        typed: &[("shell: ready", "reiniciar{ret}")],
+        restarts: true,
+        end: End::TextSeen,
+        stop_after: &[ENDED_WELL, "Alisio loader", "shell: ready"],
+        output: &[
+            "init: shell wants the computer to restart",
+            "init: everything has ended",
+            "the computer restarts",
         ],
         ..BOOT
     },
     Scenario {
         name: "the log can be read on screen",
+        cmdline: PUBLISHED_CMDLINE,
         kernel: Kernel::Release,
+        display: Display::FullHd,
         on_screen: true,
         end: End::TextSeen,
-        // Everything that is copied from a photo of a laptop to docs/rendimiento, at once.
+        // What somebody sees after a test on a laptop. The rest is in the codes.
         output: &[
-            "measured: firmware ",
-            "measured: call ",
-            "measured: full switch ",
+            "shell/measure: measured: full switch ",
             "measured: thread lock ",
             "Alisio kernel",
             ENDED_WELL,
+            "The codes below have the whole log",
+            "Start it from the USB drive again, and this will be saved there.",
         ],
         ..BOOT
     },
@@ -616,7 +709,14 @@ const SCENARIOS: &[Scenario] = &[
     Scenario {
         name: "boots without a screen",
         display: Display::None,
-        output: &["There is no screen the kernel can use", "Alisio kernel", ENDED_WELL],
+        // Nobody can ask for anything, so there is nothing to wait for.
+        output: &[
+            "There is no screen the kernel can use",
+            "Alisio kernel",
+            "init: console has nothing to drive",
+            "shell: there is no console, so nobody can ask for anything",
+            "there is nothing else to do",
+        ],
         ..BOOT
     },
     Scenario {
@@ -1620,6 +1720,31 @@ fn press(key: &str) -> String {
     format!("sendkey {key} {MILLISECONDS}")
 }
 
+/// The commands of QEMU for that, with the text that each list waits for.
+fn commands_of(typed: Typed) -> Result<Vec<(&'static str, Vec<String>)>, String> {
+    typed
+        .iter()
+        .map(|(when, text)| Ok((*when, keyboard::keys(text)?.iter().map(|key| press(key)).collect())))
+        .collect()
+}
+
+/// If this fails, the kernel waits for nothing or there is no picture: it will be noticed.
+fn give(monitor: &MonitorSocket, commands: &[String]) {
+    // The message comes before whoever asks has finished writing it, also on the screen.
+    std::thread::sleep(Duration::from_millis(300));
+    _ = monitor.connect().map(|mut m| commands.iter().try_for_each(|command| m.run(command)));
+}
+
+/// What to do each time that some text appears.
+type Call<'a> = (&'static str, Box<dyn Fn() + 'a>);
+
+fn typists(typed: Typed, monitor: &MonitorSocket) -> Result<Vec<Call<'_>>, String> {
+    let all = commands_of(typed)?.into_iter();
+    Ok(all
+        .map(|(when, commands)| (when, Box::new(move || give(monitor, &commands)) as Box<dyn Fn()>))
+        .collect())
+}
+
 fn run(scenario: &Scenario, artifacts: &Artifacts, release: &Artifacts) -> Result<(), String> {
     // QEMU gives a meaning to commas in file names.
     let id = scenario.name.replace(|c: char| !c.is_ascii_alphanumeric(), "-");
@@ -1637,15 +1762,21 @@ fn run(scenario: &Scenario, artifacts: &Artifacts, release: &Artifacts) -> Resul
         FirstProgram::Truncated => Some(&artifacts.init[..100]),
         FirstProgram::Missing => None,
     };
-    let others = match scenario.program {
+    let all = match scenario.program {
         FirstProgram::Probe => artifacts.others_for_probe(),
         _ => artifacts.others(),
     };
     let others = match scenario.others {
-        Others::Intact => Some(&others[..]),
-        Others::Truncated => Some(&others[..100]),
+        Others::Intact => Some(all),
+        Others::Truncated => Some(all[..100].to_vec()),
         Others::Missing => None,
+        // It waits for somebody to tell it something.
+        Others::EndlessMeasure => Some(artifacts.others_with(Some(&artifacts.adder))),
+        // It does not get what it needs.
+        Others::BrokenMeasure => Some(artifacts.others_with(Some(&artifacts.log))),
+        Others::NoMeasure => Some(artifacts.others_with(None)),
     };
+    let others = others.as_deref();
     write_image(&disk, &artifacts.loader, kernel, [program, others], scenario.cmdline)?;
     if scenario.drive == Drive::LargerUsb {
         // As after copying the image to a real one, which keeps what it had behind.
@@ -1672,18 +1803,16 @@ fn run(scenario: &Scenario, artifacts: &Artifacts, release: &Artifacts) -> Resul
     let picture = dir.join(format!("{id}.ppm"));
     let _ = std::fs::remove_file(&picture); // from an earlier run
     let (end, output) = if scenario.on_screen {
-        qemu::watch_screen(machine, &picture, scenario.output, TIME_LIMIT)
+        qemu::watch_screen(machine, &picture, scenario.output, &commands_of(scenario.typed)?, TIME_LIMIT)
     } else {
-        let stop_at = if scenario.end == End::TextSeen { scenario.output.first().copied() } else { None };
+        let stop_after = match scenario.end {
+            End::TextSeen if scenario.stop_after.is_empty() => &scenario.output[..1],
+            _ => scenario.stop_after,
+        };
         let monitor = MonitorSocket::new();
         let machine = qemu::with_serial(machine, &monitor);
         let machine = if scenario.restarts { machine } else { qemu::with_verdict(machine) };
-        // If this fails, the kernel waits for nothing or there is no picture: it will be noticed.
-        let run = |commands: &[String]| {
-            // The message comes before whoever asks has finished writing it, also on the screen.
-            std::thread::sleep(Duration::from_millis(300));
-            let _ = monitor.connect().map(|mut m| commands.iter().try_for_each(|command| m.run(command)));
-        };
+        let run = |commands: &[String]| give(&monitor, commands);
         let take_picture = format!("screendump {}", picture.display());
         let look = || run(slice::from_ref(&take_picture));
         let look_and_tell = || {
@@ -1697,21 +1826,14 @@ fn run(scenario: &Scenario, artifacts: &Artifacts, release: &Artifacts) -> Resul
         };
         let command = scenario.monitor.map(String::from);
         let run_command = || run(command.as_slice());
-        let typed = scenario
-            .typed
-            .iter()
-            .map(|(_, text)| keyboard::keys(text).map(|keys| keys.iter().map(|key| press(key)).collect()));
-        let typed = typed.collect::<Result<Vec<Vec<_>>, _>>()?;
-        let typists: Vec<_> = typed.iter().map(|commands| || run(commands)).collect();
-        let whens = scenario.typed.iter().map(|(when, _)| *when);
-        let mut calls: Vec<(&str, &dyn Fn())> =
-            whens.zip(typists.iter().map(|typist| typist as &dyn Fn())).collect();
+        let typists = typists(scenario.typed, &monitor)?;
+        let mut calls: Vec<_> = typists.iter().map(|(when, typist)| (*when, &**typist)).collect();
         calls.extend([
             (MONITOR_REQUEST, &run_command as &dyn Fn()),
             (LAST_MESSAGE, &look),
             (PICTURE_REQUEST, &look_and_tell),
         ]);
-        let watch = Watch { stop_at, press_key_at: Some(KEY_REQUEST), calls: &calls, echo: false };
+        let watch = Watch { stop_after, press_key_at: Some(KEY_REQUEST), calls: &calls, echo: false };
         qemu::supervise(machine, watch, TIME_LIMIT)
     };
     let mut disks = image::check_changes(&disk, &before, scenario.new_files);
@@ -1848,7 +1970,10 @@ pub fn run_interactive(cmdline: &str) -> Result<(), String> {
     let machine = qemu::machine(&disk, &dir.join("run.vars"), &hardware)?;
     let monitor = MonitorSocket::new();
     let machine = qemu::with_verdict(qemu::with_serial(machine, &monitor));
-    let (end, _) = qemu::supervise(machine, Watch { echo: true, ..Watch::default() }, TIME_LIMIT);
+    let typists = typists(BOOT.typed, &monitor)?;
+    let calls: Vec<_> = typists.iter().map(|(when, typist)| (*when, &**typist)).collect();
+    let watch = Watch { echo: true, calls: &calls, ..Watch::default() };
+    let (end, _) = qemu::supervise(machine, watch, TIME_LIMIT);
     println!("\n== machine ended: {end:?} ({})", qemu::accelerator());
     if end == End::Success { Ok(()) } else { Err("the kernel did not report success".into()) }
 }
@@ -1893,7 +2018,9 @@ pub fn boot_release(times: usize) -> Result<Vec<String>, String> {
     let boot = |_| {
         let monitor = MonitorSocket::new();
         let machine = qemu::with_serial(qemu::machine(&disk, &variables, &hardware)?, &monitor);
-        let watch = Watch { stop_at: Some(ENDED_WELL), ..Watch::default() };
+        let typists = typists(BOOT.typed, &monitor)?;
+        let calls: Vec<_> = typists.iter().map(|(when, typist)| (*when, &**typist)).collect();
+        let watch = Watch { stop_after: &[ENDED_WELL], calls: &calls, ..Watch::default() };
         match qemu::supervise(machine, watch, TIME_LIMIT) {
             (End::TextSeen, output) => Ok(output),
             (end, output) => Err(format!("ended with {end:?}\n{}", shorten(output.trim()))),

@@ -82,6 +82,10 @@ pub struct Child {
     pub channel: Owned,
 }
 
+/// Addresses that programs do not use for anything else, for [`Starter::new`].
+pub const ARCHIVE_ADDRESS: u64 = 0x1_0000_0000;
+pub const PLACE: u64 = 0x2_0000_0000;
+
 /// Starts programs, from an archive.
 #[derive(Clone, Copy, Debug)]
 pub struct Starter<'a> {
@@ -110,6 +114,22 @@ impl Starter<'static> {
             _ => Ok(Self { space, place, archive, cpus }),
         }
     }
+}
+
+/// Starts only one, for a program that will not start others. Its addresses are as before.
+pub fn start_one(
+    own: &Own,
+    name: &str,
+    number: u64,
+    limits: Limits,
+    given: Given,
+) -> Result<Child, StartError> {
+    let starter = Starter::new(own, ARCHIVE_ADDRESS, PLACE)?;
+    let result = starter.start(name, number, limits, given);
+    let size = (starter.archive.len() as u64).next_multiple_of(PAGE_SIZE);
+    // SAFETY: only the starter used it, and it goes no further than this.
+    unsafe { unmap(own.space, ARCHIVE_ADDRESS, size) }?;
+    result
 }
 
 impl Starter<'_> {

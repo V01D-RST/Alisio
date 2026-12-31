@@ -153,7 +153,7 @@ fn serve_until_it_fails(own: &Own, channel: Handle) {
         desk.show();
         let more = log.channel().map(|channel| on(ConditionKind::MESSAGE, channel));
         match server.wait_or(more) {
-            Event::Own => log.read(|text| desk.write_log(text)),
+            Event::Own => _ = log.read(|text| desk.write_log(text)),
             Event::Request(..) if server.letter.bytes() == FAIL => fail(BY_MISTAKE),
             Event::Request(client, reply) => service::attend(&mut desk, &mut server, client, reply),
             Event::Closed(client) => desk.close(client.number()),

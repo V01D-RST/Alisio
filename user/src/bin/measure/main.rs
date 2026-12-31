@@ -1,8 +1,9 @@
-//! Measures how long the kernel takes to do what programs ask for the most. `init` starts it in each
-//! boot, because there is no way to ask for it yet: see docs/STATE.md.
+//! Measures how long the kernel takes to do what programs ask for the most. Somebody asks for it by typing
+//! `medir`: see `system::shell`.
 //!
-//! There are two of these. One of them is a service that only answers the other one, which writes the lines
-//! that `cargo xtask measure` looks for. Their names are explained in docs/rendimiento/README.md.
+//! It writes the lines that `cargo xtask measure` looks for, and their names are explained in
+//! docs/rendimiento/README.md. For some of them it needs another program, which is this same file: it starts
+//! it, and that one only answers.
 #![no_std]
 #![no_main]
 
@@ -11,13 +12,14 @@ use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use alisio_abi::boot::PAGE_SIZE;
 use alisio_abi::program::*;
-use system::birth::receive_own;
+use system::birth::{Given, receive_own};
 use system::doors::connect;
 use system::guests::enter;
-use system::messages::{answer, ask, receive};
-use system::objects::{clone_space, close, create_memory, create_space, map, map_as, unmap};
-use system::server::{Event, Server};
-use system::services::PARTNER;
+use system::messages::{answer, ask, create_channel, receive};
+use system::names::Name;
+use system::objects::{Owned, clone_space, close, create_memory, create_space, map, map_as, unmap};
+use system::programs::{Limits, start_one};
+use system::server::{Event, Server, give_door};
 use system::threads::{self, Own, Team};
 use system::waits::{after, create_event, now, signal, wait_any, wait_for};
 use system::{call, log};
@@ -31,14 +33,20 @@ fn soon() -> u64 {
     after(30_000 * MS)
 }
 
-/// `number` is 0 for the service.
+/// What the other one starts with.
+const PARTNER: u64 = 1;
+
 fn main(number: u64, channel: Handle) -> u32 {
     let own = receive_own(channel).expect("whoever started this left them there");
-    if number == 0 {
+    if number == PARTNER {
         return serve(channel);
     }
-    let door = own.find(PARTNER).expect("it is in the table");
-    let peer = connect(door, soon()).expect("there is a service");
+    let limits = Limits { memory: 4 << 20, threads: 4 };
+    let partner = start_one(&own, "measure", PARTNER, limits, Given::default());
+    let partner = partner.expect("whoever started this lets it start others");
+    let [door, side] = create_channel().expect("there is memory").map(Owned::new);
+    give_door(partner.channel.get(), Name::new("measure"), side.get()).expect("it has just started");
+    let peer = connect(door.get(), soon()).expect("it is there");
     // It may not be ready yet.
     let peer = peer.get();
     ask(peer, &mut Letter::EMPTY.clone(), soon()).expect("it answers everything");

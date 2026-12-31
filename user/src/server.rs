@@ -54,6 +54,20 @@ impl Order {
         }
     }
 
+    /// For a program that is not a service: whether it must end, because it has been told to or because
+    /// whoever started it is not there. `channel` is the one that it started with.
+    pub fn is_to_finish(channel: Handle) -> bool {
+        let mut letter = Letter::EMPTY;
+        match receive(channel, &mut letter, NOW) {
+            Ok(reply) => {
+                let handles = letter.handles().iter().copied().chain(reply);
+                handles.for_each(|handle| drop(Owned::new(handle)));
+                Self::read(&letter) == Some(Self::Finish)
+            }
+            Err(error) => error == Error::CLOSED,
+        }
+    }
+
     /// `channel` is the one that the other program started with.
     pub fn send(self, channel: Handle) -> Result<(), Error> {
         let mut letter = Letter::EMPTY;

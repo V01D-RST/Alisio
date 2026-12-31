@@ -17,6 +17,7 @@ use crate::doors::connect;
 use crate::messages::ask;
 use crate::names::Name;
 use crate::objects::close;
+use crate::text::Text;
 use crate::waits::after;
 
 pub mod follow;
@@ -67,9 +68,7 @@ macro_rules! log {
 }
 
 pub fn write_line(arguments: fmt::Arguments) {
-    let mut line = Line::<LONGEST>::EMPTY;
-    // It only fails when the line is full.
-    _ = fmt::write(&mut line, arguments);
+    let line = Text::<LONGEST>::of(arguments);
     // If it cannot be written, there is nobody else to tell.
     _ = match DOOR.load(Ordering::Acquire) {
         0 => write_in_kernel(line.as_str()),
@@ -88,8 +87,7 @@ fn write_in_kernel(text: &str) -> Result<(), Error> {
 
 /// Writes a line of somebody. `machine` is what is needed for that.
 pub fn write(machine: Handle, who: &impl fmt::Display, text: &str) -> Result<(), Error> {
-    let mut line = Line::<{ LOG_LIMIT as usize }>::EMPTY;
-    _ = fmt::write(&mut line, format_args!("{who}{SEPARATOR}{text}"));
+    let line = Text::<{ LOG_LIMIT as usize }>::of(format_args!("{who}{SEPARATOR}{text}"));
     write_as_it_is(machine, line.as_str())
 }
 
@@ -182,28 +180,6 @@ impl<'a> Request<'a> {
     }
 }
 
-struct Line<const SIZE: usize> {
-    text: [u8; SIZE],
-    len: usize,
-}
-
-impl<const SIZE: usize> Line<SIZE> {
-    const EMPTY: Self = Self { text: [0; SIZE], len: 0 };
-
-    fn as_str(&self) -> &str {
-        str::from_utf8(&self.text[..self.len]).expect("it is only cut between characters")
-    }
-}
-
-impl<const SIZE: usize> fmt::Write for Line<SIZE> {
-    fn write_str(&mut self, text: &str) -> fmt::Result {
-        let fits = text.floor_char_boundary(SIZE - self.len);
-        self.text[self.len..self.len + fits].copy_from_slice(&text.as_bytes()[..fits]);
-        self.len += fits;
-        if fits == text.len() { Ok(()) } else { Err(fmt::Error) }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -211,20 +187,8 @@ mod tests {
     use core::fmt::Write;
 
     #[test]
-    fn a_line_that_is_too_long_is_cut_between_characters() {
-        const SIZE: usize = 256;
-        let mut line = Line::<SIZE>::EMPTY;
-        write!(line, "{}", "a".repeat(SIZE - 1)).unwrap();
-        assert!(write!(line, "ñandú").is_err());
-        assert_eq!(line.as_str(), "a".repeat(SIZE - 1));
-        write!(line, "b").unwrap();
-        assert!(write!(line, "c").is_err());
-        assert_eq!((line.as_str().len(), line.as_str().ends_with('b')), (SIZE, true));
-    }
-
-    #[test]
     fn the_longest_line_fits_with_the_longest_name() {
-        let mut line = Line::<{ LOG_LIMIT as usize }>::EMPTY;
+        let mut line = Text::<{ LOG_LIMIT as usize }>::EMPTY;
         let (name, text) = (Name::new("exactly-16-chars"), "a".repeat(LONGEST));
         let who = Client { name, introduced_by: Some(name) };
         assert!(write!(line, "{who}{SEPARATOR}{text}").is_ok());

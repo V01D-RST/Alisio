@@ -9,8 +9,8 @@ use crate::manager::table::{Entry, Kind};
 use crate::names::Name;
 use crate::programs::Limits;
 
-/// Answers `measure`, so that it can measure how long that takes.
-pub const PARTNER: Name = Name::new("partner");
+/// Where somebody asks for what they want.
+pub const SHELL: Name = Name::new("shell");
 
 pub const TABLE: &[Entry] = &[
     Entry { writes_log: true, ..Entry::service(LOG_SERVICE, "log", &[]) },
@@ -22,13 +22,13 @@ pub const TABLE: &[Entry] = &[
         drives: Some(Which::Model { vendor: built_in::VENDOR, model: built_in::KEYBOARD }),
         ..Entry::service(KEYBOARD, "keyboard", &[LOG_SERVICE, CONSOLE])
     },
-    // STUB: the last two are there in each boot until there is a way to ask for them. Nothing depends on them.
-    Entry::service(PARTNER, "measure", &[LOG_SERVICE]),
     Entry {
-        number: 1,
-        kind: Kind::Once,
-        limits: Limits { memory: 64 << 20, threads: 200 },
-        ..Entry::service(Name::new("measure"), "measure", &[LOG_SERVICE, PARTNER])
+        kind: Kind::Session,
+        starts_programs: true,
+        asks_init: true,
+        // What it starts counts too.
+        limits: Limits { memory: 128 << 20, threads: 250 },
+        ..Entry::service(SHELL, "shell", &[LOG_SERVICE, CONSOLE])
     },
 ];
 

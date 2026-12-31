@@ -24,6 +24,8 @@ pub mod objects;
 pub mod programs;
 pub mod server;
 pub mod services;
+pub mod shell;
+pub mod text;
 pub mod threads;
 pub mod waits;
 

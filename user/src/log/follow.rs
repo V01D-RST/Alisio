@@ -11,6 +11,7 @@ use crate::messages::{receive, send};
 use crate::names::Name;
 use crate::objects::Owned;
 use crate::server::{Connection, Server};
+use crate::waits::wait_for;
 
 /// The only one that can: there is what every program says.
 pub const FOLLOWER: Name = Name::new("console");
@@ -115,15 +116,25 @@ impl Follower {
         self.connection.take_if(|connection| send(connection.get(), &letter).is_err());
     }
 
-    /// Gives what has come to `tell`.
-    pub fn read(&mut self, tell: impl FnMut(&str)) {
-        let Some(connection) = &self.connection else { return };
+    /// Gives to `tell` all that there is now, unless it takes longer than that.
+    pub fn catch_up(&mut self, limit: u64, mut tell: impl FnMut(&str)) {
+        while let Some(channel) = self.channel()
+            && wait_for(ConditionKind::MESSAGE, channel, limit).is_ok()
+            && self.read(&mut tell)
+        {}
+    }
+
+    /// Gives what has come to `tell`. Returns whether there was more when it was sent.
+    pub fn read(&mut self, tell: impl FnMut(&str)) -> bool {
+        let Some(connection) = &self.connection else { return false };
         let mut letter = Letter::EMPTY;
+        let mut has_more = false;
         match receive(connection.get(), &mut letter, NOW) {
             Ok(_) => {
                 if let Some((start, text)) = read_piece(&letter) {
                     let told = tell_whole_characters(whole_lines(text), tell);
                     self.next = start.saturating_add(told as u64);
+                    has_more = text.len() as u64 == LOG_PIECE;
                 }
                 self.ask();
             }
@@ -131,6 +142,7 @@ impl Follower {
             Err(Error::TIMED_OUT | Error::INTERRUPTED | Error::OUT_OF_MEMORY) => (),
             Err(_) => self.connection = None,
         }
+        has_more
     }
 }
 

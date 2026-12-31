@@ -33,6 +33,14 @@ impl Name {
         is_right.then_some(Self(bytes))
     }
 
+    /// One that somebody types. Those of this system have no capital letters, and nobody has to know it.
+    pub fn from_typed(text: &str) -> Option<Self> {
+        let mut bytes = [0; Self::SIZE];
+        bytes.get_mut(..text.len())?.copy_from_slice(text.as_bytes());
+        bytes.make_ascii_lowercase();
+        Self::read(&bytes)
+    }
+
     /// The same with a number, below 100, to tell some that would be called the same. The end of a long one
     /// is lost.
     pub fn numbered(self, number: usize) -> Self {
@@ -94,6 +102,16 @@ mod tests {
             assert_eq!(Name::read(name.bytes()), Some(name));
         }
         assert_ne!(Name::new("log"), Name::new("logs"));
+    }
+
+    #[test]
+    fn somebody_can_type_a_name() {
+        for (text, name) in [("log", "log"), ("Disk-2", "disk-2"), ("EXACTLY-16-CHARS", "exactly-16-chars")] {
+            assert_eq!(Name::from_typed(text), Some(Name::new(name)));
+        }
+        for text in ["", "ñandú", "a b", "a_b", "longer-than-16-ch"] {
+            assert_eq!(Name::from_typed(text), None, "{text:?}");
+        }
     }
 
     #[test]
