@@ -4,7 +4,7 @@
 //! It does not use anything of the driver to understand it, so that a mistake cannot be on both sides.
 
 use std::cell::{RefCell, RefMut};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -156,8 +156,9 @@ struct Going {
     id: u64,
     /// The device will never answer to this.
     is_silent: bool,
-    /// Where its data goes, and the block that says so.
-    data: (u64, u32),
+    /// Where its data goes, in order, and the first block. In a request, there is at most one piece, which is not
+    /// in the first block. Otherwise, there is one in each block.
+    data: Vec<(u64, u32)>,
     block: u64,
     /// What it is going to say, in order: block, code and what is left.
     steps: VecDeque<(u64, u8, u32)>,
@@ -222,9 +223,10 @@ struct Inner {
     random: Random,
     ids: u64,
     actions: Vec<(u64, u64, Action)>,
-    words: &'static [AtomicU32],
-    /// Where each page is among them.
-    pages: HashMap<u64, usize>,
+    /// What it can use: the words of each page.
+    pages: HashMap<u64, &'static [AtomicU32]>,
+    /// See [`World::new_page`].
+    given: HashSet<u64>,
     /// What the controller has written in its own pages, and where.
     spares: Vec<(u64, u32)>,
 
@@ -285,8 +287,8 @@ impl World {
             random: Random(seed | 1 << 40),
             ids: 0,
             actions: Vec::new(),
-            words: &[],
             pages: HashMap::new(),
+            given: HashSet::new(),
             spares: Vec::new(),
             is_awake: false,
             legacy: if is_absent { [0; 2] } else { [1 << 16 | 1, 0xe000 | 1 << 4 | 1 | 0x000a_0a00] },
@@ -323,12 +325,33 @@ impl World {
         self.0.borrow_mut()
     }
 
-    /// Gives it memory. Until now, it could not use any.
-    pub fn lend(&self, words: &'static [AtomicU32], pages: &'static [u64]) {
+    /// Gives it memory.
+    pub fn lend(&self, words: &'static [AtomicU32], pages: &[u64]) {
         let mut inner = self.inner();
-        assert_eq!(inner.status & HALTED, HALTED, "it could be using what it had before");
-        inner.words = words;
-        inner.pages = pages.iter().copied().zip(0..).collect();
+        for (page, words) in pages.iter().zip(words.chunks(PAGE as usize / 4)) {
+            assert!(inner.pages.insert(*page, words).is_none(), "it already has {page:#x}");
+        }
+    }
+
+    /// Where a page that nobody has used can be.
+    pub fn new_page(&self) -> u64 {
+        let mut inner = self.inner();
+        loop {
+            let page = 0x40_0000_0000 + inner.random.below(1 << 20) * PAGE;
+            if !inner.pages.contains_key(&page) && inner.given.insert(page) {
+                return page;
+            }
+        }
+    }
+
+    /// It cannot use those any more.
+    pub fn end_loan(&self, pages: &[u64]) {
+        let mut inner = self.inner();
+        pages.iter().for_each(|page| assert!(inner.pages.remove(page).is_some()));
+        let all = inner.slots.iter().flat_map(|slot| &slot.pipes).filter_map(|pipe| pipe.going.as_ref());
+        for (address, _) in all.flat_map(|going| &going.data) {
+            assert!(inner.pages.contains_key(&(address & !(PAGE - 1))), "it is using {address:#x}");
+        }
     }
 
     /// The driver has finished, and that memory is of somebody else. Then every device has something to say, and
@@ -805,7 +828,7 @@ impl Inner {
         assert!(address.is_multiple_of(4), "{address:#x}");
         let page = self.pages.get(&(address & !(PAGE - 1)));
         let page = page.unwrap_or_else(|| panic!("{address:#x} is not for the controller"));
-        &self.words[page * 1024 + (address % PAGE / 4) as usize]
+        &page[(address % PAGE / 4) as usize]
     }
 
     fn check_page(&self, address: u64, size: u32) {
@@ -1378,7 +1401,13 @@ impl Inner {
         let state = self.slots[slot].state;
         assert!(state >= 2 && control & 1 << 9 == 0);
         let (added, words) = (input[1], &input[size..]);
-        assert_eq!((input[0], added & 3), (0, 1), "the slot, and nothing leaves");
+        let dropped = input[0];
+        assert_eq!((dropped & 3, added & 3), (0, 1), "the slot");
+        assert_eq!(dropped & !added, 0, "nobody needs them only to leave");
+        for pipe in (2..32).filter(|pipe| dropped & 1 << pipe != 0) {
+            let old = std::mem::take(&mut self.slots[slot].pipes[pipe]);
+            assert!(old.state == 3 || old.state == 1 && old.going.is_none(), "it is in state {}", old.state);
+        }
         let (node, life) = self.slots[slot].node.expect("it is addressed");
         if self.nodes[node].life == life && self.is_alive(node) {
             self.check_slot_context(node, input);
@@ -1448,8 +1477,8 @@ impl Inner {
             }
             (15, 1) => {
                 pipe.state = 3;
-                if let Some(Going { block, data: (_, len), .. }) = pipe.going.take() {
-                    self.say_transfer(slot as u8, index, block, 26, len);
+                if let Some(Going { block, data, .. }) = pipe.going.take() {
+                    self.say_transfer(slot as u8, index, block, 26, data.first().map_or(0, |(_, len)| *len));
                 }
             }
             (16, 3) => {
@@ -1494,9 +1523,14 @@ impl Inner {
         }
         if pipe.going.is_none() {
             let mut next = pipe.next;
+            let max_packet = pipe.max_packet;
             let Some(first) = self.next_block(&mut next) else { return };
             self.ids += 1;
-            let new = if index == 1 { self.read_control(first, next) } else { self.read_normal(first, next) };
+            let new = if index == 1 {
+                self.read_control(first, next)
+            } else {
+                self.read_normal(max_packet, first, next)
+            };
             let pipe = &mut self.slots[usize::from(slot)].pipes[index];
             pipe.going = Some(new);
         }
@@ -1508,17 +1542,44 @@ impl Inner {
         let steps = if index == 1 { self.do_control(slot) } else { self.do_data(slot, index) };
         if !steps.is_empty() {
             let going = self.slots[usize::from(slot)].pipes[index].going.as_mut().expect("it is there");
-            going.steps = steps;
+            // Only what it has to say is left: it does not need the memory any more.
+            (going.steps, going.data) = (steps, Vec::new());
             self.after(MS, Action::Step(slot, index, id));
         }
     }
 
-    fn read_normal(&self, (block, words): (u64, [u32; 4]), after: (u64, bool)) -> Going {
-        assert_eq!(words[3] & !0xc01, 1 << 5 | 1 << 2 & words[3], "a normal block that says when it ends");
-        assert_ne!(words[3] & 1 << 2, 0, "nobody would know that less has come");
-        let address = u64::from(words[0]) | u64::from(words[1]) << 32;
-        let data = (address, words[2] & 0x1_ffff);
-        self.check_page(address, data.1);
+    /// All the blocks of something that moves at once (sections 4.11.2.4 and 4.11.7.1).
+    fn read_normal(&self, max_packet: u32, first: (u64, [u32; 4]), mut after: (u64, bool)) -> Going {
+        const GOES_ON: u32 = 1 << 4;
+        const TELLS: u32 = 1 << 5;
+        const TELLS_IF_SHORT: u32 = 1 << 2;
+        let (block, mut words) = first;
+        let mut all = vec![];
+        loop {
+            assert_eq!(words[3] >> 10, 1, "a normal block");
+            let address = u64::from(words[0]) | u64::from(words[1]) << 32;
+            let len = words[2] & 0x1_ffff;
+            self.check_page(address, len);
+            all.push(((address, len), words[2] >> 17 & 0x1f));
+            assert_eq!(words[2] >> 22, 0, "for the first interrupter");
+            if words[3] & GOES_ON == 0 {
+                assert_eq!(words[3] & 0x3fe & !TELLS_IF_SHORT, TELLS, "nobody would know when it ends");
+                break;
+            }
+            assert_eq!(words[3] & 0x3fe, GOES_ON | TELLS_IF_SHORT, "nobody would know that less has come");
+            let place = after.0;
+            (_, words) = self.next_block(&mut after).expect("a part of it");
+            assert_eq!(after.0, place + 16, "it is at both sides of a link");
+        }
+        let size: u32 = all.iter().map(|((_, len), _)| len).sum();
+        let mut before = 0;
+        for (number, ((_, len), packets)) in all.iter().enumerate() {
+            before += len;
+            let left = size.div_ceil(max_packet) - before / max_packet;
+            let expected = if number + 1 == all.len() { 0 } else { left.min(31) };
+            assert_eq!(*packets, expected, "how many packets are left after {before} of {size}");
+        }
+        let data = all.into_iter().map(|(data, _)| data).collect();
         Going { id: self.ids, is_silent: false, data, block, steps: VecDeque::new(), after }
     }
 
@@ -1529,13 +1590,14 @@ impl Inner {
         let is_in = setup[0] & 0x80 != 0;
         let direction = if len == 0 { 0 } else { 2 + u32::from(is_in) };
         assert_eq!(words[3] >> 16, direction);
-        let mut data = (0, 0);
+        let mut data = Vec::new();
         if len > 0 {
             let (_, words) = self.next_block(&mut next).expect("a half of it");
             assert_eq!((words[3] >> 10 & 0x3f, words[3] >> 16, words[2]), (3, is_in.into(), len));
             assert_eq!(words[3] & 0x3fe, 1 << 2);
-            data = (u64::from(words[0]) | u64::from(words[1]) << 32, len);
-            self.check_page(data.0, len);
+            let address = u64::from(words[0]) | u64::from(words[1]) << 32;
+            self.check_page(address, len);
+            data.push((address, len));
         }
         let (_, words) = self.next_block(&mut next).expect("a half of it");
         assert_eq!((words[3] >> 10 & 0x3f, words[3] >> 16), (4, u32::from(len == 0 || !is_in)));
@@ -1554,7 +1616,8 @@ impl Inner {
         const STALLED: u8 = 6;
         let pipe = &self.slots[usize::from(slot)].pipes[1];
         let (max_packet, going) = (pipe.max_packet, pipe.going.as_ref().expect("it is there"));
-        let (block, (address, len), after) = (going.block, going.data, going.after.0);
+        let (block, after) = (going.block, going.after.0);
+        let (address, len) = going.data.first().copied().unwrap_or_default();
         // They could be at the two sides of a link.
         let mut next = (block, self.fetch(block)[3] & 1 != 0);
         let mut blocks = Vec::new();
@@ -1568,11 +1631,7 @@ impl Inner {
         let words = self.fetch(block);
         let setup: [u8; 8] = [words[0].to_le_bytes(), words[1].to_le_bytes()].concat().try_into().expect("8");
         let is_in = setup[0] & 0x80 != 0;
-        let mut sent = vec![0; if is_in { 0 } else { len as usize }];
-        for (index, byte) in sent.iter_mut().enumerate() {
-            let at = address + index as u64;
-            *byte = self.word(at & !3).load(Ordering::Acquire).to_le_bytes()[(at % 4) as usize];
-        }
+        let sent = if is_in { Vec::new() } else { self.read_bytes(address, len) };
         match self.ask(node, setup, &sent) {
             Answer::Data(mut data) => {
                 assert!(is_in);
@@ -1603,6 +1662,11 @@ impl Inner {
         if *speed == Speed::Super { 512 } else { device[7].into() }
     }
 
+    fn read_bytes(&self, address: u64, len: u32) -> Vec<u8> {
+        let byte = |at: u64| self.word(at & !3).load(Ordering::Acquire).to_le_bytes()[(at % 4) as usize];
+        (address..address + u64::from(len)).map(byte).collect()
+    }
+
     fn write_bytes(&self, address: u64, bytes: &[u8]) {
         for (index, byte) in bytes.iter().enumerate() {
             let at = address + index as u64;
@@ -1616,33 +1680,72 @@ impl Inner {
     fn do_data(&mut self, slot: u8, index: usize) -> VecDeque<(u64, u8, u32)> {
         let pipe = &self.slots[usize::from(slot)].pipes[index];
         let going = pipe.going.as_ref().expect("it is there");
-        let (toggle, block, (address, len)) = (pipe.toggle, going.block, going.data);
-        let Some(node) = self.device_of(slot) else { return [(block, 4, len)].into() };
+        let (toggle, max_packet, block, data) =
+            (pipe.toggle, pipe.max_packet, going.block, going.data.clone());
+        let place = |piece: usize| block + 16 * piece as u64;
+        let size: u32 = data.iter().map(|(_, len)| len).sum();
+        let Some(node) = self.device_of(slot) else { return [(block, 4, data[0].1)].into() };
         assert!(matches!(self.nodes[node].state, State::Configured(_)), "it does not have that endpoint yet");
+        // What fails can fail in any of its parts.
+        let piece = if data.len() == 1 { 0 } else { self.random.below(data.len() as u64) as usize };
+        let fail = |code| [(place(piece), code, data[piece].1)].into();
         if self.nodes[node].halted & 1 << index != 0 {
-            return [(block, 6, len)].into();
+            return fail(6);
         }
         let endpoint = endpoint_address(index);
-        let data = &mut self.nodes[node].gadget.data;
-        let place = data.iter().position(|(address, _)| *address == endpoint);
-        let answer = place.and_then(|place| data.remove(place)).map(|(_, answer)| answer);
+        let is_in = endpoint & 0x80 != 0;
+        let sent = || data.iter().flat_map(|(address, len)| self.read_bytes(*address, *len)).collect();
+        let sent = if is_in { None } else { Some(sent()) };
+        let answer = self.nodes[node].gadget.move_data(endpoint, sent);
         let answer = answer.or_else(|| self.hub_report(node));
-        match answer {
-            Some(Answer::Data(data)) => {
-                assert_eq!(self.nodes[node].toggles & 1 << index != 0, toggle, "they do not count the same");
-                self.nodes[node].toggles ^= 1 << index;
-                self.slots[usize::from(slot)].pipes[index].toggle ^= true;
-                let Some(left) = len.checked_sub(data.len() as u32) else { return [(block, 3, 0)].into() };
-                self.write_bytes(address, &data);
-                [(block, if left == 0 { 1 } else { 13 }, left)].into()
-            }
+        let moved = match &answer {
+            Some(Answer::Data(given)) if is_in => given.len() as u32,
+            Some(Answer::Done) if !is_in => size,
             Some(Answer::Stall) => {
                 self.nodes[node].halted |= 1 << index;
-                [(block, 6, len)].into()
+                return fail(6);
             }
-            Some(Answer::Broken) => [(block, 4, len)].into(),
-            _ => VecDeque::new(),
+            Some(Answer::Broken) => return fail(4),
+            None => return VecDeque::new(),
+            Some(Answer::Silence) => {
+                let going = self.slots[usize::from(slot)].pipes[index].going.as_mut();
+                going.expect("it is there").is_silent = true;
+                return VecDeque::new();
+            }
+            _ => panic!("the device does not know which way it goes: {answer:?}"),
+        };
+        assert_eq!(self.nodes[node].toggles & 1 << index != 0, toggle, "they do not count the same");
+        // If less has come, the last one says so by not being full.
+        let packets = if moved < size { moved / max_packet + 1 } else { size.div_ceil(max_packet) };
+        if packets % 2 == 1 {
+            self.nodes[node].toggles ^= 1 << index;
+            self.slots[usize::from(slot)].pipes[index].toggle ^= true;
         }
+        if moved > size {
+            return [(place(data.len() - 1), 3, 0)].into();
+        }
+        let mut before = 0;
+        let mut steps = VecDeque::new();
+        for (piece, (address, len)) in data.iter().enumerate() {
+            let here = (moved - before).min(*len);
+            if let Some(Answer::Data(given)) = &answer {
+                self.write_bytes(*address, &given[before as usize..][..here as usize]);
+            }
+            before += here;
+            let is_last = piece + 1 == data.len();
+            if here < *len {
+                steps.push_back((place(piece), 13, len - here));
+                // The manual says that it is said again at the end, and not all of them do it (section 4.10.1.1.2).
+                if !is_last && self.random.below(2) == 0 {
+                    steps.push_back((place(data.len() - 1), 13, len - here));
+                }
+                break;
+            }
+            if is_last {
+                steps.push_back((place(piece), 1, 0));
+            }
+        }
+        steps
     }
 
     fn step(&mut self, slot: u8, index: usize, id: u64) {

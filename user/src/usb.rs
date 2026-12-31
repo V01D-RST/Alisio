@@ -11,6 +11,7 @@ pub mod descriptors;
 pub mod devices;
 pub mod door;
 pub mod hubs;
+pub mod loans;
 pub mod memory;
 pub mod ports;
 pub mod registers;

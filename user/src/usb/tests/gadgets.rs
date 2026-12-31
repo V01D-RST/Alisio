@@ -26,8 +26,11 @@ pub struct Gadget {
     pub lies: bool,
     /// How many ports it has, if it is a hub.
     pub ports: u8,
-    /// What is waiting in its endpoints, with the address of each one.
+    /// What is waiting in its endpoints, with the address of each one. In those where data goes out, it is what it
+    /// will do with it: if there is nothing, it takes it.
     pub data: VecDeque<(u8, Answer)>,
+    /// What has gone out, once for each time.
+    pub received: Vec<(u8, Vec<u8>)>,
     /// What it does instead of taking an address, and instead of answering a request with that number. Each
     /// one is used once.
     pub at_address: VecDeque<Answer>,
@@ -76,6 +79,7 @@ impl Gadget {
             lies: false,
             ports: 0,
             data: VecDeque::new(),
+            received: Vec::new(),
             at_address: VecDeque::new(),
             faults: Vec::new(),
             answers: Vec::new(),
@@ -121,6 +125,19 @@ impl Gadget {
         let new =
             Self::new(speed, 9, 4, &[interface(0, [9, 0, 0], &[endpoint(0x81, 3, max, interval, speed)])]);
         Self { ports, ..new }
+    }
+
+    /// What it does when somebody uses that endpoint, with what comes there if data goes out. If there is nothing,
+    /// it has nothing to say yet.
+    pub fn move_data(&mut self, address: u8, sent: Option<Vec<u8>>) -> Option<Answer> {
+        let place = self.data.iter().position(|(other, _)| *other == address);
+        let answer = place.and_then(|place| self.data.remove(place)).map(|(_, answer)| answer);
+        let Some(sent) = sent else { return answer };
+        let answer = answer.unwrap_or(Answer::Done);
+        if answer == Answer::Done {
+            self.received.push((address, sent));
+        }
+        Some(answer)
     }
 
     /// What it says about its ports.

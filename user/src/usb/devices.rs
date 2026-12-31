@@ -6,13 +6,14 @@ use core::fmt;
 use super::Speed;
 use super::blocks::{Block, Code, Command, Setup, Slot};
 use super::bus::{Bus, MS, PATIENCE, PIECE, SLOTS, data, new_ring};
-use super::contexts::{CONTROL, EndpointContext, Kind, SlotContext};
+use super::contexts::{CONTROL, EndpointContext, Input, Kind, SlotContext};
 use super::descriptors::{self, Configuration, MOST_ENDPOINTS, MOST_INTERFACES};
 use super::hubs;
+use super::loans::{Loan, MOST_OF_ONE};
 use super::memory::PAGE;
 use super::ports::{Link, MOST_PORTS, Path, Port};
 use super::registers::Machine;
-use super::rings::Writer;
+use super::rings::{BLOCK, Writer};
 use super::start::Failure;
 use crate::devices::{Connection, Identity};
 use crate::log;
@@ -21,6 +22,8 @@ use crate::log;
 pub(super) const MOST_PIPES: usize = 1 + MOST_ENDPOINTS;
 /// The longest data that a driver can send with a request to its device.
 pub const MOST_SENT: usize = 64;
+/// How long a device can take to move something. A stick that is full can need many seconds to write.
+pub const PATIENCE_TO_MOVE: u64 = 30_000 * MS;
 
 /// Why something with a device has not worked.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -69,16 +72,48 @@ impl fmt::Display for Problem {
     }
 }
 
+/// What an endpoint does: the blocks that the controller has, which are together, and the data of all of them.
+#[derive(Clone, Copy)]
+struct Going {
+    /// The address of the first one, and how many there are.
+    first: u64,
+    count: usize,
+    /// It is a request: if it has data, it is that of its second block.
+    is_request: bool,
+    /// Where the data starts in its page. In each block there is what goes until the end of a page.
+    offset: usize,
+    size: usize,
+}
+
+impl Going {
+    fn index_of(&self, block: u64) -> Option<usize> {
+        let offset = block.checked_sub(self.first)? as usize;
+        (offset.is_multiple_of(BLOCK) && offset / BLOCK < self.count).then_some(offset / BLOCK)
+    }
+
+    /// How much data there is until the end of that block, if it has any.
+    fn until(&self, index: usize) -> Option<usize> {
+        if self.is_request {
+            return (self.count == 3 && index == 1).then_some(self.size);
+        }
+        Some(((index + 1) * PAGE - self.offset).min(self.size))
+    }
+}
+
 /// One of the endpoints that work, and what it does now.
 #[derive(Clone, Copy)]
 struct Pipe {
     ring: Writer,
-    /// The blocks that the controller has: the last one ends all of it, and the one before is the data of a
-    /// request.
-    going: [Option<u64>; 3],
-    /// How much of the data was not used.
-    left: u32,
+    going: Option<Going>,
+    /// How much data there has been, and how it has ended.
+    moved: usize,
     result: Option<Code>,
+}
+
+impl Pipe {
+    fn new(ring: Writer) -> Self {
+        Self { ring, going: None, moved: 0, result: None }
+    }
 }
 
 /// A device can always give less than what is asked for.
@@ -87,14 +122,37 @@ fn has_worked(code: Code) -> bool {
 }
 
 /// What a driver has asked its interface for.
+#[derive(Clone, Copy)]
+enum Order {
+    Control(Setup, [u8; MOST_SENT]),
+    /// Data that goes through an endpoint, to or from what the driver has lent.
+    Move {
+        pipe: usize,
+        loan: usize,
+        offset: usize,
+        len: usize,
+    },
+    /// To forget all that its endpoints of that kind were doing.
+    Restart,
+}
+
+/// What comes out of that.
+#[derive(Clone, Copy)]
+enum Outcome {
+    /// It is where the controller left it: that long.
+    Data(usize),
+    /// How much has moved.
+    Moved(usize),
+}
+
+/// How that goes.
 #[derive(Clone, Copy, Default)]
 enum Errand {
     #[default]
     Nothing,
-    Asked(Setup, [u8; MOST_SENT]),
+    Asked(Order),
     Going,
-    /// It has ended, and what has come is where the controller left it: that long.
-    Done(Result<usize, Problem>),
+    Done(Result<Outcome, Problem>),
 }
 
 /// The same for the data of one of its endpoints.
@@ -128,6 +186,8 @@ pub(super) struct Device {
     known: usize,
     errands: [Errand; MOST_INTERFACES],
     readings: [Reading; MOST_PIPES],
+    /// Which of the loans the controller is using for it.
+    used: Option<usize>,
 }
 
 impl Device {
@@ -138,16 +198,17 @@ impl Device {
             _ => self.pipe_of(|endpoint| endpoint.context() == context),
         };
         let Some(pipe) = index.and_then(|index| self.pipes[index].as_mut()) else { return };
-        // It can be of something that was cancelled.
-        if code.is_stop() || !pipe.going.contains(&Some(block)) {
+        let Some(going) = pipe.going else { return };
+        // It can be of something that was cancelled, or be the second one that says the same: when less data comes
+        // than what fits, some controllers say it there and at the end, and others only once (section 4.10.1.1.2).
+        let Some(index) = going.index_of(block).filter(|_| !code.is_stop() && pipe.result.is_none()) else {
             return;
+        };
+        if let Some(until) = going.until(index) {
+            pipe.moved = until.saturating_sub(left as usize);
         }
-        let [_, data, last] = pipe.going;
-        // The end of a request says nothing of its data, and is the only one that comes if nothing is left.
-        if data.is_none() || data == Some(block) {
-            pipe.left = left;
-        }
-        if !has_worked(code) || last == Some(block) {
+        // After the data of a request there is something else. After any other, no more comes.
+        if !has_worked(code) || !going.is_request || index + 1 == going.count {
             pipe.result = Some(code);
         }
     }
@@ -155,6 +216,15 @@ impl Device {
     fn pipe_of(&self, is_it: impl Fn(&descriptors::Endpoint) -> bool) -> Option<usize> {
         let mut endpoints = self.configuration.endpoints.iter();
         endpoints.position(|endpoint| endpoint.as_ref().is_some_and(&is_it)).map(|index| index + 1)
+    }
+
+    /// Whether something that goes on or that has to begin needs that loan.
+    fn needs(&self, index: usize) -> bool {
+        let waits_for_it = |errand: &Errand| match errand {
+            Errand::Asked(Order::Move { loan, .. }) => *loan == index,
+            _ => false,
+        };
+        self.used == Some(index) || self.errands.iter().any(waits_for_it)
     }
 
     /// The number of the context of that one.
@@ -172,9 +242,15 @@ pub struct Interface {
     index: usize,
 }
 
+#[cfg(test)]
+impl Interface {
+    pub const EXAMPLE: Self = Self { slot: 1, id: 0, index: 0 };
+}
+
 /// What a driver was waiting for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Ended {
+    /// What it has asked for. If it was to move data, what comes is how much, in four bytes.
     Request,
     /// What came from the endpoint with that address.
     Data(u8),
@@ -183,7 +259,7 @@ pub enum Ended {
 /// What the task of a device has to do.
 enum Work {
     Leave,
-    Errand(usize, Setup, [u8; MOST_SENT]),
+    Errand(usize, Order),
     /// An endpoint has stopped because of that.
     Unblock(usize, Code),
 }
@@ -238,6 +314,9 @@ impl<M: Machine> Bus<'_, M> {
             slot?
         };
         let result = self.live(slot).await;
+        if result == Err(Problem::Gone) {
+            self.device(slot, |device| log!("{}: nothing is there any more", device.path));
+        }
         if result.is_err() {
             self.silence(link).await;
         }
@@ -289,7 +368,7 @@ impl<M: Machine> Bus<'_, M> {
         self.show_room(slot, true);
         let ring = new_ring(&self.shared, slot, 0);
         let mut pipes = [None; MOST_PIPES];
-        pipes[0] = Some(Pipe { ring, going: [None; 3], left: 0, result: None });
+        pipes[0] = Some(Pipe::new(ring));
         let id = self.count.get();
         self.count.set(id.wrapping_add(1));
         // What any device takes in one packet, until it says something else.
@@ -313,6 +392,7 @@ impl<M: Machine> Bus<'_, M> {
             known: 0,
             errands: Default::default(),
             readings: Default::default(),
+            used: None,
         };
         self.with(|memory| memory.devices[usize::from(slot) - 1] = Some(device));
         Ok(slot)
@@ -345,11 +425,22 @@ impl<M: Machine> Bus<'_, M> {
         })
     }
 
+    /// The same for one of the others, if it has it.
+    fn endpoint_context(&self, slot: Slot, pipe: usize) -> Option<(u8, EndpointContext)> {
+        self.device(slot, |device| {
+            let endpoint = device.configuration.endpoints[pipe - 1]?;
+            let descriptors::Endpoint { kind, max_packet, burst, interval, payload, .. } = endpoint;
+            let ring = device.pipes[pipe]?.ring.end(&self.shared).0;
+            Some((endpoint.context(), EndpointContext { kind, max_packet, burst, interval, payload, ring }))
+        })?
+    }
+
     async fn give_address(&self, slot: Slot) -> Result<(), Problem> {
         let context = self.slot_context(slot).ok_or(Problem::Gone)?;
         let control = self.control_context(slot);
         let command = |input| Command::AddressDevice { slot, input };
-        let code = self.command_about(command, &context, control).await;
+        let input = Input { slot: &context, endpoints: control, replaces: false };
+        let code = self.command_about(command, input).await;
         if !code.is_right() {
             return Err(Problem::of(code));
         }
@@ -370,7 +461,9 @@ impl<M: Machine> Bus<'_, M> {
         if before != Some(max_packet) {
             let context = self.slot_context(slot).ok_or(Problem::Gone)?;
             let command = |input| Command::EvaluateContext { slot, input };
-            let code = self.command_about(command, &context, self.control_context(slot)).await;
+            let endpoints = self.control_context(slot);
+            let code =
+                self.command_about(command, Input { slot: &context, endpoints, replaces: false }).await;
             if !code.is_right() {
                 return Err(Problem::of(code));
             }
@@ -389,11 +482,7 @@ impl<M: Machine> Bus<'_, M> {
                 self.device(slot, |device| device.pipe_of(|endpoint| endpoint.kind == Kind::InterruptIn));
             let pipe = pipe.flatten().ok_or(strange)?;
             self.device(slot, |hub| log!("{}: {:04x}:{:04x}, a hub", hub.path, what.vendor, what.model));
-            let result = self.be_hub(slot, context, pipe).await;
-            if result == Err(Problem::Gone) {
-                self.tell_that_it_has_gone(slot);
-            }
-            return result;
+            return self.be_hub(slot, context, pipe).await;
         }
         self.serve(slot).await
     }
@@ -401,26 +490,21 @@ impl<M: Machine> Bus<'_, M> {
     /// Makes the device do all that it can, and tells the controller about its endpoints.
     async fn configure(&self, slot: Slot, configuration: Configuration) -> Result<SlotContext, Problem> {
         const SET_CONFIGURATION: u8 = 9;
-        let endpoints = self.device(slot, |device| {
+        self.device(slot, |device| {
             device.configuration = configuration;
-            let mut endpoints = [None; MOST_ENDPOINTS];
-            for (index, endpoint) in configuration.endpoints.iter().enumerate() {
-                let Some(endpoint) = endpoint else { continue };
-                let ring = new_ring(&self.shared, slot, index + 1);
-                device.pipes[index + 1] = Some(Pipe { ring, going: [None; 3], left: 0, result: None });
-                let descriptors::Endpoint { kind, max_packet, burst, interval, payload, .. } = *endpoint;
-                let ring = ring.end(&self.shared).0;
-                let context = EndpointContext { kind, max_packet, burst, interval, payload, ring };
-                endpoints[index] = Some((endpoint.context(), context));
+            for (index, _) in configuration.endpoints.iter().enumerate().filter(|(_, one)| one.is_some()) {
+                device.pipes[index + 1] = Some(Pipe::new(new_ring(&self.shared, slot, index + 1)));
             }
-            endpoints
         });
-        let endpoints = endpoints.ok_or(Problem::Gone)?;
+        let endpoints: [_; MOST_ENDPOINTS] =
+            core::array::from_fn(|index| self.endpoint_context(slot, index + 1));
         let context = self.slot_context(slot).ok_or(Problem::Gone)?;
         // This goes first, because it finds out whether there is room for all of it.
         if endpoints.iter().any(Option::is_some) {
             let command = |input| Command::ConfigureEndpoints { slot, input };
-            let code = self.command_about(command, &context, endpoints.into_iter().flatten()).await;
+            let endpoints = endpoints.into_iter().flatten();
+            let code =
+                self.command_about(command, Input { slot: &context, endpoints, replaces: false }).await;
             if !code.is_right() {
                 return Err(Problem::of(code));
             }
@@ -430,11 +514,7 @@ impl<M: Machine> Bus<'_, M> {
         Ok(context)
     }
 
-    fn tell_that_it_has_gone(&self, slot: Slot) {
-        self.device(slot, |device| log!("{}: nothing is there any more", device.path));
-    }
-
-    /// Does what the drivers of its interfaces ask for.
+    /// Does what the drivers of its interfaces ask for, until it cannot.
     async fn serve(&self, slot: Slot) -> Result<(), Problem> {
         self.device(slot, |device| {
             for interface in device.configuration.interfaces.iter().flatten() {
@@ -444,25 +524,37 @@ impl<M: Machine> Bus<'_, M> {
         });
         loop {
             match self.turns.until(|| self.next_work(slot)).await {
-                Work::Leave => {
-                    self.tell_that_it_has_gone(slot);
-                    return Ok(());
-                }
-                Work::Errand(index, setup, sent) => {
+                Work::Leave => return Err(Problem::Gone),
+                Work::Errand(index, Order::Control(setup, sent)) => {
                     let _taken = self.control_turn(slot).await;
-                    let result =
-                        self.exchange(slot, setup, &sent[..sent.len().min(setup.len().into())]).await;
-                    self.device(slot, |device| {
-                        // If it is something else, nobody wants this any more.
-                        if matches!(device.errands[index], Errand::Going) {
-                            device.errands[index] = Errand::Done(result);
-                        }
-                    });
+                    let sent = &sent[..sent.len().min(setup.len().into())];
+                    let result = self.exchange(slot, setup, sent).await;
+                    self.give_result(slot, index, result.map(Outcome::Data));
                     // Until somebody has it, nobody else can write there.
                     let is_taken =
                         || self.device(slot, |device| !matches!(device.errands[index], Errand::Done(_)));
                     let has_ended = || !self.has(slot) || is_taken() != Some(false);
                     self.turns.until(|| has_ended().then_some(())).await;
+                }
+                Work::Errand(index, Order::Move { pipe, loan, offset, len }) => {
+                    self.device(slot, |device| device.used = Some(loan));
+                    // If this fails, it still is used until the controller forgets the device.
+                    let result = self.move_data(slot, index, pipe, (loan, offset, len)).await?;
+                    self.device(slot, |device| device.used = None);
+                    self.give_result(slot, index, result.map(Outcome::Moved));
+                }
+                Work::Errand(index, Order::Restart) => {
+                    for pipe in 1..MOST_PIPES {
+                        let is_its = |endpoint: descriptors::Endpoint| {
+                            endpoint.interface == index && endpoint.kind.is_bulk()
+                        };
+                        let endpoint =
+                            self.device(slot, |device| device.configuration.endpoints[pipe - 1]).flatten();
+                        if endpoint.is_some_and(is_its) {
+                            self.renew(slot, pipe).await?;
+                        }
+                    }
+                    self.give_result(slot, index, Ok(Outcome::Moved(0)));
                 }
                 Work::Unblock(pipe, code) => {
                     self.revive(slot, pipe).await?;
@@ -479,9 +571,9 @@ impl<M: Machine> Bus<'_, M> {
         }
         self.device(slot, |device| {
             for (index, errand) in device.errands.iter_mut().enumerate() {
-                if let Errand::Asked(setup, data) = *errand {
+                if let Errand::Asked(order) = *errand {
                     *errand = Errand::Going;
-                    return Some(Work::Errand(index, setup, data));
+                    return Some(Work::Errand(index, order));
                 }
             }
             (1..MOST_PIPES).find_map(|pipe| {
@@ -491,13 +583,22 @@ impl<M: Machine> Bus<'_, M> {
         })?
     }
 
+    fn give_result(&self, slot: Slot, index: usize, result: Result<Outcome, Problem>) {
+        self.device(slot, |device| {
+            // If it is something else, nobody wants this any more.
+            if matches!(device.errands[index], Errand::Going) {
+                device.errands[index] = Errand::Done(result);
+            }
+        });
+    }
+
     /// The controller must not know anything of it any more.
     async fn forget(&self, slot: Slot) {
         // Section 4.6.4: nothing can be going on.
         for pipe in 0..MOST_PIPES {
             let busy = self.device(slot, |device| {
                 let is_busy =
-                    device.pipes[pipe].is_some_and(|pipe| pipe.going[2].is_some() && pipe.result.is_none());
+                    device.pipes[pipe].is_some_and(|pipe| pipe.going.is_some() && pipe.result.is_none());
                 is_busy.then(|| device.context_of(pipe))
             });
             if let Some(endpoint) = busy.flatten() {
@@ -523,30 +624,79 @@ impl<M: Machine> Bus<'_, M> {
         self.device(slot, |device| device.link).is_some_and(|link| self.is_there(link))
     }
 
-    /// Gives something to an endpoint, which has nothing else to do.
-    fn begin(&self, slot: Slot, pipe: usize, blocks: [Option<Block>; 3]) {
+    /// Gives something to an endpoint, which has nothing else to do. Its data starts there in a page, and has
+    /// that size.
+    fn begin(&self, slot: Slot, pipe: usize, blocks: &[Block], (offset, size): (usize, usize)) {
         let context = self.device(slot, |device| {
             let context = device.context_of(pipe);
-            let pipe = device.pipes[pipe].as_mut().expect("it has a ring");
-            (pipe.left, pipe.result) = (0, None);
-            pipe.going = pipe.ring.add(&self.shared, blocks);
+            let one = device.pipes[pipe].as_mut().expect("it has a ring");
+            // If the controller only says that it has worked, all of it has moved.
+            (one.moved, one.result) = (size, None);
+            let first = one.ring.add(&self.shared, blocks);
+            one.going = Some(Going { first, count: blocks.len(), is_request: pipe == 0, offset, size });
             context
         });
         context.into_iter().for_each(|context| self.ring(slot, context));
     }
 
-    /// Waits for the end of that. Gives how it was, and how much data was not used.
-    async fn end(&self, slot: Slot, pipe: usize, limit: u64) -> Result<(Code, u32), Problem> {
+    /// Waits for the end of that. Gives how it was, and how much data there has been.
+    async fn end(&self, slot: Slot, pipe: usize, limit: u64) -> Result<(Code, usize), Problem> {
+        self.end_or(slot, pipe, limit, || None).await
+    }
+
+    /// The same, but it can also be over because of something else.
+    async fn end_or(
+        &self,
+        slot: Slot,
+        pipe: usize,
+        limit: u64,
+        is_over: impl Fn() -> Option<Problem>,
+    ) -> Result<(Code, usize), Problem> {
         let result = |device: &mut Device| {
             let pipe = device.pipes[pipe].as_mut().expect("it has a ring");
-            pipe.result.map(|code| (code, pipe.left))
+            pipe.result.map(|code| (code, pipe.moved))
         };
         // What has ended counts, even if the device went away afterwards.
         let look = || match self.device(slot, result) {
             Some(Some(result)) => Some(Ok(result)),
-            _ => (!self.has(slot)).then_some(Err(Problem::Gone)),
+            _ if !self.has(slot) => Some(Err(Problem::Gone)),
+            _ => is_over().map(Err),
         };
         self.turns.until_or(limit, look).await.unwrap_or(Err(Problem::Silent))
+    }
+
+    /// Does what the driver of an interface has asked for with that part of a loan. The outer result is as in
+    /// [`Self::read_pipe`].
+    async fn move_data(
+        &self,
+        slot: Slot,
+        index: usize,
+        pipe: usize,
+        (loan, offset, len): (usize, usize, usize),
+    ) -> Result<Result<usize, Problem>, Problem> {
+        let endpoint = self.device(slot, |device| device.configuration.endpoints[pipe - 1]).flatten();
+        let max_packet = endpoint.ok_or(Problem::Gone)?.max_packet.into();
+        let blocks = self.with(|memory| {
+            memory.loans[loan]
+                .as_ref()
+                .expect("nobody takes it while it is used")
+                .blocks(offset, len, max_packet)
+        });
+        self.begin(slot, pipe, blocks.get(), (offset % PAGE, len));
+        let is_wanted = || self.device(slot, |device| matches!(device.errands[index], Errand::Going));
+        let is_over = || (is_wanted() == Some(false)).then_some(Problem::Silent);
+        match self.end_or(slot, pipe, self.turns.after(PATIENCE_TO_MOVE), is_over).await {
+            Ok((code, moved)) if has_worked(code) => Ok(Ok(moved)),
+            Ok((code, _)) => {
+                self.revive(slot, pipe).await?;
+                Ok(Err(Problem::of(code)))
+            }
+            Err(Problem::Silent) => {
+                self.renew(slot, pipe).await?;
+                Ok(Err(Problem::Silent))
+            }
+            Err(problem) => Err(problem),
+        }
     }
 
     /// Lets the controller use an endpoint again, after something that has failed or that takes too long. What
@@ -560,7 +710,7 @@ impl<M: Machine> Bus<'_, M> {
         }
         let end = self.device(slot, |device| {
             let pipe = device.pipes[pipe].as_mut().expect("it has a ring");
-            pipe.going = [None; 3];
+            pipe.going = None;
             pipe.ring.end(&self.shared)
         });
         let (address, cycle) = end.ok_or(Problem::Gone)?;
@@ -570,14 +720,39 @@ impl<M: Machine> Bus<'_, M> {
 
     /// The same for one that is not of control: the device has to start to count again too.
     async fn revive(&self, slot: Slot, pipe: usize) -> Result<(), Problem> {
+        self.restart(slot, pipe, true).await?;
+        self.clear_halt(slot, pipe).await
+    }
+
+    async fn clear_halt(&self, slot: Slot, pipe: usize) -> Result<(), Problem> {
         const TO_ENDPOINT: u8 = 2;
         const CLEAR_FEATURE: u8 = 1;
         const HALT: u16 = 0;
-        self.restart(slot, pipe, true).await?;
         let endpoint = self.device(slot, |device| device.configuration.endpoints[pipe - 1]).flatten();
         let address = endpoint.ok_or(Problem::Gone)?.address;
         let setup = Setup::new(TO_ENDPOINT, CLEAR_FEATURE, HALT, address.into(), 0);
         self.control(slot, setup, &[], |_| ()).await
+    }
+
+    /// Makes both sides of one that is not of control forget all, whatever it was doing. If it has not failed,
+    /// the controller only starts to count again when it is taken away and put back (section 4.6.8).
+    async fn renew(&self, slot: Slot, pipe: usize) -> Result<(), Problem> {
+        let endpoint = self.device(slot, |device| device.context_of(pipe)).ok_or(Problem::Gone)?;
+        if !self.command(Command::StopEndpoint { slot, endpoint }).await.0.is_right() {
+            // It has failed, or it was already stopped, and then this does nothing.
+            self.command(Command::ResetEndpoint { slot, endpoint }).await;
+        }
+        self.device(slot, |device| {
+            device.pipes[pipe] = Some(Pipe::new(new_ring(&self.shared, slot, pipe)));
+        });
+        let context = self.slot_context(slot).ok_or(Problem::Gone)?;
+        let endpoints = self.endpoint_context(slot, pipe);
+        let command = |input| Command::ConfigureEndpoints { slot, input };
+        let code = self.command_about(command, Input { slot: &context, endpoints, replaces: true }).await;
+        if !code.is_right() {
+            return Err(Problem::of(code));
+        }
+        self.clear_halt(slot, pipe).await
     }
 
     /// Asks the device for something. `sent` is what goes with it, and `read` gets what comes.
@@ -612,10 +787,14 @@ impl<M: Machine> Bus<'_, M> {
         } else {
             self.shared.write_bytes(place, sent);
         }
-        self.begin(slot, 0, Block::control(setup, self.shared.address(place)));
+        let address = self.shared.address(place);
+        match Block::control(setup, address) {
+            [Some(first), Some(data), Some(last)] => self.begin(slot, 0, &[first, data, last], (0, len)),
+            [first, _, last] => self.begin(slot, 0, &[first, last].map(Option::unwrap), (0, 0)),
+        }
         // USB 2.0, section 9.2.6.1.
         match self.end(slot, 0, self.turns.after(PATIENCE)).await {
-            Ok((code, left)) if has_worked(code) => Ok(len.saturating_sub(left as usize)),
+            Ok((code, moved)) if has_worked(code) => Ok(moved),
             Ok((code, _)) => {
                 self.restart(slot, 0, true).await?;
                 Err(Problem::of(code))
@@ -645,22 +824,22 @@ impl<M: Machine> Bus<'_, M> {
         pipe: usize,
         read: impl FnOnce(&[u8]) -> T,
     ) -> Result<Result<T, Problem>, Problem> {
-        let size = self.start_reading(slot, pipe).ok_or(Problem::Gone)?;
-        let (code, left) = self.end(slot, pipe, u64::MAX).await?;
+        self.start_reading(slot, pipe).ok_or(Problem::Gone)?;
+        let (code, moved) = self.end(slot, pipe, u64::MAX).await?;
         if !has_worked(code) {
             self.revive(slot, pipe).await?;
             return Ok(Err(Problem::of(code)));
         }
-        Ok(Ok(self.read_data(slot, pipe, size.saturating_sub(left as usize), read)))
+        Ok(Ok(self.read_data(slot, pipe, moved, read)))
     }
 
-    /// Asks for one packet, and gives its size. It can be shorter.
-    fn start_reading(&self, slot: Slot, pipe: usize) -> Option<usize> {
+    /// Asks for one packet. It can be shorter.
+    fn start_reading(&self, slot: Slot, pipe: usize) -> Option<()> {
         let endpoint = self.device(slot, |device| device.configuration.endpoints[pipe - 1])??;
         let (place, _) = data(slot, pipe);
         let size = usize::from(endpoint.max_packet).min(PIECE);
-        self.begin(slot, pipe, [None, None, Some(Block::normal(self.shared.address(place), size as u32))]);
-        Some(size)
+        self.begin(slot, pipe, &[Block::normal(self.shared.address(place), size as u32)], (0, size));
+        Some(())
     }
 }
 
@@ -710,15 +889,85 @@ impl<M: Machine> Bus<'_, M> {
         let mut data = [0; MOST_SENT];
         let Some(place) = data.get_mut(..sent.len()).filter(|_| is_right) else { return false };
         place.copy_from_slice(sent);
-        let ask = |device: &mut Device| {
+        self.order(interface, Order::Control(setup, data))
+    }
+
+    /// One thing at a time.
+    fn order(&self, interface: Interface, order: Order) -> bool {
+        let order = |device: &mut Device| {
             let errand = &mut device.errands[interface.index];
             let is_free = matches!(errand, Errand::Nothing);
             if is_free {
-                *errand = Errand::Asked(setup, data);
+                *errand = Errand::Asked(order);
             }
             is_free
         };
-        self.of(interface, ask) == Some(true)
+        self.of(interface, order) == Some(true)
+    }
+
+    /// Lets the driver of that interface move data to and from its own memory, which is in those pages for the
+    /// controller. Gives a number for it, or nothing if there is no room. It can be used until
+    /// [`Self::next_unused`] gives the same number.
+    pub fn lend(&self, interface: Interface, pages: &[u64]) -> Option<usize> {
+        let new = Loan::new(interface, pages).filter(|_| self.has_interface(interface))?;
+        self.with(|memory| {
+            let is_its = |loan: &&Loan| loan.owner == interface;
+            if memory.loans.iter().flatten().filter(is_its).count() >= MOST_OF_ONE {
+                return None;
+            }
+            let index = memory.loans.iter().position(Option::is_none)?;
+            memory.loans[index] = Some(new);
+            Some(index)
+        })
+    }
+
+    /// Its driver does not want that any more.
+    pub fn take_back(&self, interface: Interface, loan: usize) -> bool {
+        self.with(|memory| {
+            let loan = memory.loans.get_mut(loan).and_then(Option::as_mut);
+            let loan = loan.filter(|loan| loan.owner == interface && !loan.is_over);
+            loan.map(|loan| loan.is_over = true).is_some()
+        })
+    }
+
+    /// A loan that nobody wants, and that the controller will not use again. Each one comes once.
+    pub fn next_unused(&self) -> Option<usize> {
+        self.with(|memory| {
+            let is_used = |index: usize| memory.devices.iter().flatten().any(|device| device.needs(index));
+            let is_over = |index: &usize| memory.loans[*index].as_ref().is_some_and(|loan| loan.is_over);
+            let index = (0..memory.loans.len()).find(|index| is_over(index) && !is_used(*index))?;
+            memory.loans[index] = None;
+            Some(index)
+        })
+    }
+
+    /// Moves data through the endpoint with that address, which has to be one of bulk: it says which way it
+    /// goes. The rest says where it is in one of its loans. Returns whether that is possible.
+    pub fn start_moving(
+        &self,
+        interface: Interface,
+        address: u8,
+        loan: usize,
+        offset: usize,
+        len: usize,
+    ) -> bool {
+        let is_right = self.with(|memory| {
+            let loan = memory.loans.get(loan).and_then(Option::as_ref);
+            loan.is_some_and(|loan| loan.owner == interface && !loan.is_over && loan.has(offset, len))
+        });
+        let pipe = self.of(interface, |device| {
+            device.pipe_of(|endpoint| {
+                (endpoint.interface, endpoint.address) == (interface.index, address)
+                    && endpoint.kind.is_bulk()
+            })
+        });
+        let Some(pipe) = pipe.flatten().filter(|_| is_right) else { return false };
+        self.order(interface, Order::Move { pipe, loan, offset, len })
+    }
+
+    /// Makes its endpoints of bulk forget all that they were doing, at both sides.
+    pub fn start_again(&self, interface: Interface) -> bool {
+        self.order(interface, Order::Restart)
     }
 
     /// Starts to wait for data from one of its endpoints of interrupt, or goes on with it. Returns whether that
@@ -763,13 +1012,10 @@ impl<M: Machine> Bus<'_, M> {
                 if endpoint.interface != interface.index || !wants(what) {
                     return None;
                 }
-                let (code, left) = device.pipes[pipe].map(|pipe| (pipe.result, pipe.left))?;
-                let size = usize::from(endpoint.max_packet).min(PIECE);
+                let (code, moved) = device.pipes[pipe].map(|pipe| (pipe.result, pipe.moved))?;
                 let result = match (device.readings[pipe], code) {
                     (Reading::Failed(problem), _) => Err(problem),
-                    (Reading::Going, Some(code)) if has_worked(code) => {
-                        Ok(size.saturating_sub(left as usize))
-                    }
+                    (Reading::Going, Some(code)) if has_worked(code) => Ok(Outcome::Data(moved)),
                     _ => return None,
                 };
                 device.readings[pipe] = Reading::Nothing;
@@ -777,15 +1023,23 @@ impl<M: Machine> Bus<'_, M> {
             })
         })??;
         Some(match result {
-            Ok(len) => self.read_data(interface.slot, pipe, len, |bytes| read(what, Ok(bytes))),
+            Ok(Outcome::Data(len)) => {
+                self.read_data(interface.slot, pipe, len, |bytes| read(what, Ok(bytes)))
+            }
+            Ok(Outcome::Moved(count)) => read(what, Ok(&(count as u32).to_le_bytes())),
             Err(problem) => read(what, Err(problem)),
         })
     }
 
-    /// Nobody will take what the driver of that interface has asked for.
+    /// Nobody will take what the driver of that interface has asked for, and what it has lent is not for the next
+    /// one.
     pub fn leave(&self, interface: Interface) {
-        // What is going on ends as always, and then nobody wants it.
+        // What is going on ends as always, and then nobody wants it. If it is to move data, it ends now.
         self.of(interface, |device| device.errands[interface.index] = Errand::Nothing);
+        self.with(|memory| {
+            let its = memory.loans.iter_mut().flatten().filter(|loan| loan.owner == interface);
+            its.for_each(|loan| loan.is_over = true);
+        });
     }
 }
 

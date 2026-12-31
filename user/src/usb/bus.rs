@@ -9,8 +9,9 @@ use core::mem::MaybeUninit;
 use core::pin::Pin;
 
 use super::blocks::{Code, Command, Event, Slot};
-use super::contexts::{EndpointContext, SlotContext, input_size, output_size, write_input};
+use super::contexts::{EndpointContext, Input, input_size, output_size, write_input};
 use super::devices::{Device, MOST_PIPES};
+use super::loans::{Loan, MOST_LOANS, MOST_TOUCHED};
 use super::memory::{PAGE, Shared};
 use super::ports::Port;
 use super::registers::*;
@@ -45,20 +46,22 @@ const MOST_SPARES: usize = PAGE / 8;
 // What there is in the room of a device.
 /// Where the controller writes how it is.
 const OUTPUT: usize = 0;
-const RINGS: usize = PAGE / 2;
-const RING: usize = 16 * BLOCK;
+const RINGS: usize = PAGE;
+const RING: usize = 64 * BLOCK;
 /// What comes and goes through its control endpoint.
-const CONTROL_DATA: usize = PAGE;
+const CONTROL_DATA: usize = 3 * PAGE;
 /// The same for each of the others.
-const DATA: usize = 2 * PAGE;
+const DATA: usize = 4 * PAGE;
 /// The most that comes at once from one of the others.
 pub const PIECE: usize = 1024;
-const ROOM: usize = 4 * PAGE;
+const ROOM: usize = 6 * PAGE;
 
 const _: () = {
     assert!(EVENT_LIST + BLOCK <= INPUT);
     assert!(input_size(64) <= PAGE && output_size(64) <= RINGS - OUTPUT && (SLOTS + 1) * 8 <= EVENT_LIST);
     assert!(RINGS + MOST_PIPES * RING <= CONTROL_DATA && DATA + (MOST_PIPES - 1) * PIECE <= ROOM);
+    // See `Writer`.
+    assert!(3 * MOST_TOUCHED < RING / BLOCK && PAGE.is_multiple_of(RING));
 };
 
 /// How many pages the shared memory must have, all of them with zeros.
@@ -69,10 +72,12 @@ pub fn pages(capabilities: &Capabilities) -> usize {
 /// The most that [`pages`] gives, for a controller that this can use.
 pub const MOST_PAGES: usize = SPARES / PAGE + MOST_SPARES;
 
-/// What is known of the ports and of the devices. It is too much for the stack of a program.
+/// What is known of the ports, of the devices and of what their drivers have lent. It is too much for the stack
+/// of a program.
 pub struct Memory {
     pub(super) ports: [Port; u8::MAX as usize],
     pub(super) devices: [Option<Device>; SLOTS],
+    pub(super) loans: [Option<Loan>; MOST_LOANS],
 }
 
 impl Memory {
@@ -85,6 +90,7 @@ impl Memory {
             let (ports, devices) = (&raw mut (*memory).ports, &raw mut (*memory).devices);
             (0..u8::MAX.into()).for_each(|index| ports.cast::<Port>().add(index).write(Port::EMPTY));
             (0..SLOTS).for_each(|index| devices.cast::<Option<Device>>().add(index).write(None));
+            (&raw mut (*memory).loans).write([const { None }; _]);
             &mut *memory
         }
     }
@@ -278,21 +284,20 @@ impl<'a, M: Machine> Bus<'a, M> {
     pub(super) async fn command_about(
         &self,
         command: impl FnOnce(u64) -> Command,
-        slot: &SlotContext,
-        endpoints: impl IntoIterator<Item = (u8, EndpointContext)>,
+        input: Input<'_, impl IntoIterator<Item = (u8, EndpointContext)>>,
     ) -> Code {
         // There is one place for that, and the controller reads it until the command ends.
         let _taken = self.command.take(&self.turns).await;
         let size = if self.capabilities.has_big_contexts { 64 } else { 32 };
-        write_input(&self.shared, INPUT, size, slot, endpoints);
+        write_input(&self.shared, INPUT, size, input);
         self.give(command(self.shared.address(INPUT))).await.0
     }
 
     async fn give(&self, command: Command) -> (Code, Slot) {
         let mut ring = self.commands.get();
-        let [block] = ring.add(&self.shared, [Some(command.block())]);
+        let block = ring.add(&self.shared, &[command.block()]);
         self.commands.set(ring);
-        self.pending.set(block.map(|block| Pending { block, answer: None }));
+        self.pending.set(Some(Pending { block, answer: None }));
         self.ring(0, 0);
         let answer = || self.pending.get().and_then(|pending| pending.answer);
         if let Some(answer) = self.turns.until_or(self.turns.after(PATIENCE), answer).await {

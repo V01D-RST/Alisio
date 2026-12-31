@@ -10,7 +10,9 @@ pub const BLOCK: usize = 16;
 const LAST_WORD: usize = 12;
 
 /// One where this program writes: commands, or what an endpoint has to do. At its end there is a link to its
-/// start. It has no way to know whether it is full, so nobody can leave there more than what fits.
+/// start. It has no way to know whether it is full, so nobody can leave there more than what fits. Half of it
+/// is always possible if the controller has seen all that was there, and a third if it is still looking at
+/// another third.
 #[derive(Clone, Copy, Debug)]
 pub struct Writer {
     start: usize,
@@ -30,37 +32,40 @@ impl Writer {
     }
 
     /// Leaves some for the controller, which finds all of them or none. It still has to be told. Gives the
-    /// address of each one.
-    pub fn add<const N: usize>(&mut self, shared: &Shared, blocks: [Option<Block>; N]) -> [Option<u64>; N] {
-        // Until the end, the first one is as if nobody had written there.
-        let mut first = None;
-        let addresses = blocks.map(|block| {
-            let Block([a, b, c, control]) = block?;
-            let place = self.start + self.next * BLOCK;
-            shared.write_all(place, &[a, b, c]);
-            let last = place + LAST_WORD;
-            let bit = u32::from(self.cycle);
-            match first {
-                None => {
-                    shared.write(last, control | (bit ^ CYCLE));
-                    first = Some((last, control | bit));
-                }
-                Some(_) => shared.write(last, control | bit),
-            }
-            self.advance(shared);
-            Some(shared.address(place))
-        });
-        first.into_iter().for_each(|(place, control)| shared.write(place, control));
-        addresses
+    /// address of the first one, and the others come after it: there is no link between them, because parts of
+    /// something cannot be at its two sides (section 4.11.7.1).
+    pub fn add(&mut self, shared: &Shared, blocks: &[Block]) -> u64 {
+        // More than that could be written where the controller has to find the link.
+        assert!(!blocks.is_empty() && 2 * blocks.len() <= self.len + 1, "that does not always fit");
+        if self.len - self.next < blocks.len() {
+            self.skip_the_rest(shared);
+        }
+        let first = self.start + self.next * BLOCK;
+        let bit = u32::from(self.cycle);
+        for (index, Block([a, b, c, control])) in blocks.iter().enumerate() {
+            let place = first + index * BLOCK;
+            shared.write_all(place, &[*a, *b, *c]);
+            // Until the end, the first one is as if nobody had written there.
+            let bit = if index == 0 { bit ^ CYCLE } else { bit };
+            shared.write(place + LAST_WORD, control | bit);
+        }
+        self.next += blocks.len();
+        if self.next == self.len {
+            self.skip_the_rest(shared);
+        }
+        shared.write(first + LAST_WORD, blocks[0].0[3] | bit);
+        shared.address(first)
     }
 
-    fn advance(&mut self, shared: &Shared) {
-        self.next += 1;
-        if self.next == self.len {
-            let place = self.start + self.len * BLOCK + LAST_WORD;
-            shared.write(place, shared.read(place) & !CYCLE | u32::from(self.cycle));
-            (self.next, self.cycle) = (0, !self.cycle);
+    /// Goes on from the start. All the places that are left have a link, so that next time nothing there looks
+    /// new. The controller only sees the first one.
+    fn skip_the_rest(&mut self, shared: &Shared) {
+        let Block([a, b, c, control]) = Block::link(shared.address(self.start));
+        for index in (self.next..=self.len).rev() {
+            let place = self.start + index * BLOCK;
+            shared.write_all(place, &[a, b, c, control | u32::from(self.cycle)]);
         }
+        (self.next, self.cycle) = (0, !self.cycle);
     }
 
     /// Where the next one will be, and its cycle: from there, the controller does not find any of those that it
@@ -150,32 +155,57 @@ mod tests {
         }
     }
 
-    fn block(number: u32) -> Option<Block> {
-        Some(Block([number, 0, 0, 1 << 10]))
+    fn block(number: u32) -> Block {
+        Block([number, 0, 0, 1 << 10])
     }
 
     #[test]
     fn the_controller_finds_what_is_written_and_nothing_else() {
+        const LEN: usize = 8;
         with(|shared| {
-            let mut writer = Writer::new(shared, START, 4 * BLOCK);
+            let mut writer = Writer::new(shared, START, LEN * BLOCK);
             let (mut place, mut cycle) = (START, true);
             let mut number = 0;
             // In all the positions, and several times round.
-            for count in [1, 2, 3, 1, 1, 3, 3, 2, 2, 1, 3, 1, 2, 3] {
-                assert_eq!(writer.end(shared), (PAGES[0] + place as u64 % 0x1000, cycle), "before {number}");
-                let blocks = [0, 1, 2].map(|index| block(number + index).filter(|_| index < count));
-                let addresses = writer.add(shared, blocks);
+            for count in [1, 2, 3, 1, 4, 1, 3, 4, 4, 4, 1, 2, 4, 4, 2, 1, 3, 1, 2, 4, 3, 3, 3, 1, 1, 1, 1, 4]
+            {
+                let end = writer.end(shared);
+                let blocks: Vec<_> = (number..number + count).map(block).collect();
+                let first = writer.add(shared, &blocks);
                 let found;
                 (found, place, cycle) = follow(shared, place, cycle);
                 assert_eq!(found, Vec::from_iter(number..number + count));
-                let last = addresses[count as usize - 1].expect("it was written");
-                assert_eq!(shared.read((last - PAGES[0]) as usize), number + count - 1);
-                assert_eq!(addresses.iter().flatten().count(), count as usize);
-                number += count;
-                // The controller jumps as soon as it gets there, or when there is something else.
-                if place == START + 3 * BLOCK {
-                    (place, cycle) = (START, !cycle);
+                let from = (first - PAGES[0]) as usize;
+                for index in 0..count {
+                    assert_eq!(
+                        shared.read(from + index as usize * BLOCK),
+                        number + index,
+                        "one after another"
+                    );
                 }
+                assert!(end.0 == first || first == PAGES[0] + START as u64, "it only goes back to the start");
+                number += count;
+                // Someone who looks from there does not find anything old.
+                let (from, new_cycle) = writer.end(shared);
+                assert_eq!(follow(shared, (from - PAGES[0]) as usize, new_cycle).0, []);
+            }
+        });
+    }
+
+    #[test]
+    fn a_third_of_a_ring_fits_when_the_controller_is_still_looking_at_what_was_before() {
+        const THIRD: u32 = 3;
+        const SIZE: usize = 3 * THIRD as usize;
+        with(|shared| {
+            for before in 0..SIZE - 1 {
+                let mut writer = Writer::new(shared, START, SIZE * BLOCK);
+                (0..before).for_each(|number| _ = writer.add(shared, &[block(number as u32)]));
+                let (from, cycle) = writer.end(shared);
+                for start in [100, 200] {
+                    writer.add(shared, &(start..start + THIRD).map(block).collect::<Vec<_>>());
+                }
+                let found = follow(shared, (from - PAGES[0]) as usize, cycle).0;
+                assert_eq!(found, Vec::from_iter((100..103).chain(200..203)), "after {before}");
             }
         });
     }
@@ -203,7 +233,7 @@ mod tests {
                     }
                 });
                 for round in 0..ROUNDS {
-                    writer.add(shared, [block(2 * round), block(2 * round + 1)]);
+                    writer.add(shared, &[block(2 * round), block(2 * round + 1)]);
                     loop {
                         let is_over = reader.is_finished();
                         if read.load(Ordering::Acquire) > round {

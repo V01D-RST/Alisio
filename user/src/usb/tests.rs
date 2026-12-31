@@ -11,6 +11,7 @@ use super::*;
 use crate::devices::Identity;
 
 mod gadgets;
+mod loans;
 mod model;
 
 use gadgets::{Answer, Gadget};
@@ -25,6 +26,7 @@ struct Stage<'a> {
     turn: &'a mut dyn FnMut(),
     /// What is there now, as the driver sees it.
     found: Vec<(Interface, Identity)>,
+    loans: Vec<loans::Lent>,
 }
 
 impl Stage<'_> {
@@ -35,6 +37,7 @@ impl Stage<'_> {
             assert_eq!(self.bus.failure(), None);
             self.found.extend(std::iter::from_fn(|| self.bus.next_interface()));
             self.found.retain(|(interface, _)| self.bus.has_interface(*interface));
+            self.end_loans();
             if self.world.now() >= end {
                 return;
             }
@@ -76,7 +79,7 @@ fn play(traits: Traits, seed: u64, prepare: impl FnOnce(&World), scene: impl FnO
     {
         let mut tasks = pin!([(); TASKS].map(|()| bus.work()));
         let mut turn = || bus.turn(tasks.as_mut());
-        scene(&mut Stage { world, bus: &bus, turn: &mut turn, found: Vec::new() });
+        scene(&mut Stage { world, bus: &bus, turn: &mut turn, found: Vec::new(), loans: Vec::new() });
     }
     assert_eq!(bus.finish(), Ok(()));
     world.take_back();

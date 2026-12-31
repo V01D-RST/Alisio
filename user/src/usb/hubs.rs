@@ -4,7 +4,7 @@
 use super::Speed;
 use super::blocks::{Command, Setup, Slot};
 use super::bus::{Bus, MS};
-use super::contexts::{HubTraits, SlotContext};
+use super::contexts::{HubTraits, Input, SlotContext};
 use super::devices::Problem;
 use super::ports::{MOST_PORTS, Path, Port, Seen};
 use super::registers::Machine;
@@ -127,7 +127,8 @@ impl<M: Machine> Bus<'_, M> {
             self.control(slot, Hub::ask(is_super), &[], read).await?.ok_or(Problem::Strange("the hub"))?;
         let context = SlotContext { hub: Some(hub.traits), ..context };
         let configure = |input| Command::ConfigureEndpoints { slot, input };
-        let code = self.command_about(configure, &context, []).await;
+        let code =
+            self.command_about(configure, Input { slot: &context, endpoints: [], replaces: false }).await;
         if !code.is_right() {
             return Err(Problem::Failed(code));
         }
