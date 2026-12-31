@@ -107,7 +107,8 @@ Cada regla la aplica quien está más cerca del disco, y no depende de que los d
   QEMU ([0004](0004-arranque-y-diagnostico.md)).
 - **USB:** el cargador dice de qué partición arrancó, y el driver de cada USB solo permite escribir si es la suya. No basta: hoy todas
   nuestras imágenes llevan el mismo identificador, así que dos USB de Alisio son iguales. `init`, que recibe el aviso de todos, espera a
-  conocer los que ya estaban conectados. **Si coinciden dos, no se escribe en ninguno**, y lo dice.
+  conocer los que ya estaban conectados. **Si coinciden dos, no se escribe en ninguno**, y lo dice. La [0019](0019-almacenamiento.md)
+  concreta cómo.
 - **Particiones:** la puerta que recibe cada sistema de archivos solo llega a su partición. Lo comprueba el driver en cada petición.
 - El registro no guarda números de serie de ningún dispositivo.
 
@@ -133,6 +134,8 @@ En la tarea 8: la pantalla y el teclado PS/2, con sus puertos y con su interrupc
 [0016](0016-consola-y-teclado.md). Son los primeros drivers de la imagen publicada.
 
 En la tarea 10: el controlador USB, y los dispositivos que van y vienen detrás de él. Lo explica la [0018](0018-usb.md).
+
+En la tarea 11: los discos USB y sus particiones, y quién puede escribir en ellas. Lo explica la [0019](0019-almacenamiento.md).
 
 **Nada de esto se ha probado en hardware real.**
 

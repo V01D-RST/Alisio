@@ -1,6 +1,6 @@
 # Estado del proyecto
 
-Las fases 0 y **1, kernel**, están cerradas. La **2, sistema base**, va por la tarea 10 de [23](fase-2-tareas.md). Las de la fase 1:
+Las fases 0 y **1, kernel**, están cerradas. La **2, sistema base**, va por la tarea 11 de [23](fase-2-tareas.md). Las de la fase 1:
 
 | Tarea | Estado |
 |---|---|
@@ -29,8 +29,8 @@ hilos de CPU con los P y los E distinguidos, las protecciones de esa CPU, los pr
 demás, el modo restringido y la copia de espacios en las medidas, y el reinicio.
 
 Solo en QEMU, y **sin probar en hardware real**: el panel rojo de fallo, los códigos QR, escribir en el USB, los errores de hardware, los
-servicios, los dispositivos PCIe con sus drivers, la IOMMU, la consola, los teclados PS/2 y USB, el intérprete de órdenes y las pruebas de
-carga. En el HP y el MSI no se ha probado nada.
+servicios, los dispositivos PCIe con sus drivers, la IOMMU, la consola, los teclados PS/2 y USB, los discos USB, el registro guardado en
+ellos, el intérprete de órdenes y las pruebas de carga. En el HP y el MSI no se ha probado nada.
 
 - `cargo xtask test` compila, crea la imagen y la arranca desde un USB emulado. Sale con error si algo falla.
 - **Cargador UEFI:** lee el kernel, comprueba que es válido, lo mapea con los permisos de cada sección, mapea la RAM y
@@ -46,6 +46,10 @@ carga. En el HP y el MSI no se ha probado nada.
   registro como texto ([decisión 0011](adr/0011-registro-en-pantalla.md)). El de un arranque en QEMU, unos 3 KB, cabe en tres. Las
   pruebas los recuperan de una captura y comprueban que son idénticos al puerto serie. Tres lectores ajenos los leen en la captura, y uno
   de ellos, también en todas las fotos simuladas. Falta un móvil de verdad.
+- **El registro se guarda en el USB mientras el sistema funciona** ([decisión 0019](adr/0019-almacenamiento.md)), sin reiniciar y sin depender
+  de la RAM. Cada arranque deja su archivo, `\ALISIO\LOGS\LOG001.TXT`, `LOG002.TXT`…, al día hasta el último segundo. Los archivos que hacen
+  falta para arrancar no se tocan. Probado parando la máquina sin avisar, y con más de 2600 cortes de luz simulados en momentos al azar: lo que ya
+  estaba guardado sigue ahí, y los demás archivos, intactos.
 - **Informe guardado en el USB:** tras un fallo, el kernel espera 3 minutos y reinicia en caliente. El cargador guarda el
   registro en `\ALISIO\CRASH01.TXT` (hasta 99, sin sobrescribir) y espera una tecla antes de volver a arrancar.
   `crash-delay=` en `CMDLINE.TXT` cambia la espera. El kernel deja cinco copias en la RAM, basta con que una llegue intacta, y el
@@ -54,7 +58,10 @@ carga. En el HP y el MSI no se ha probado nada.
   los códigos QR, el equipo se reinicia y el cargador guarda el registro en `\ALISIO\LOG01.TXT`, por el mismo camino que un fallo. Así
   vuelve el resultado de cada prueba en un portátil. Probado con un USB cuatro veces mayor que la imagen. **En el Lenovo no se guarda:** ver
   más abajo.
-- **Solo se escribe en el USB:** el cargador no puede escribir si el firmware no indica que arrancó desde un USB. En cada
+- **Solo se escribe en el USB del que arrancó.** Con el sistema en marcha, un programa solo puede escribir en una partición si `init` le da la
+  puerta para eso, y solo hay una: la del arranque. Con otro USB de Alisio conectado, no se toca. **Si hay dos iguales, no se escribe en
+  ninguno**, y tampoco si el sistema arrancó de un disco interno. Un USB que se conecta más tarde no recibe permiso nunca.
+- **El cargador** no puede escribir si el firmware no indica que arrancó desde un USB. En cada
   arranque de prueba se comprueba que el disco queda idéntico byte a byte, salvo por los informes esperados.
 - **Memoria física:** el kernel reparte bloques de 4 KiB a 2 MiB, los vuelve a unir al liberarlos y rechaza liberar algo que
   no esté repartido. Probado con mapas reales y aleatorios, y usando todas las páginas libres en QEMU. El primer MiB no se
@@ -125,8 +132,8 @@ carga. En el HP y el MSI no se ha probado nada.
   intenta molestar mientras tanto.
 - **USB** ([decisión 0018](adr/0018-usb.md)): un programa maneja el controlador (xHCI) y los concentradores, y cada dispositivo tiene además
   el suyo, que solo puede usar lo que es de su interfaz. **Se puede conectar y desconectar en marcha**, también a través de concentradores: al
-  conectar algo arranca su driver, y al quitarlo, termina. `dispositivos` enseña todo lo conectado, tenga driver o no. Por ahora solo hay
-  driver para teclados, que se pueden usar varios a la vez y junto al PS/2.
+  conectar algo arranca su driver, y al quitarlo, termina. `dispositivos` enseña todo lo conectado, tenga driver o no. Hay drivers para
+  teclados, que se pueden usar varios a la vez y junto al PS/2, y para discos y memorias, con sus particiones.
 - **Un USB que falla o que miente no afecta a los demás.** Probado con un controlador simulado que exige lo que dice la norma y con
   dispositivos simulados que dan datos falsos, no responden o se desconectan en cualquier paso. En QEMU, quitando y poniendo teclados deprisa,
   cerrando `usb` mientras alguien escribe y con un driver que pide lo que no debe.
@@ -208,17 +215,19 @@ carga. En el HP y el MSI no se ha probado nada.
     [0014](adr/0014-drivers.md) dice cuáles, y qué dispositivos no pueden tener driver con ella. **Sin probar en hardware real.**
   - Un dispositivo que no se puede reiniciar guarda lo que su driver dejó a medias. El siguiente driver debe esperar a que acabe antes de
     dejarle usar la memoria; si no, y sin IOMMU, escribe donde ya hay otra cosa.
-  - La imagen publicada solo lleva los de la pantalla, el teclado PS/2, el controlador USB y los teclados USB.
+  - La imagen publicada solo lleva los de la pantalla, el teclado PS/2, el controlador USB, los teclados USB y los discos USB.
   - De las líneas de interrupción antiguas solo se usa la del teclado. Lo que se conecta en marcha solo se detecta si es USB.
 - **USB:**
-  - Sin memorias ni discos USB: es la tarea 11. Tampoco ratón, sonido, cámara ni Bluetooth.
+  - Sin ratón, sonido, cámara ni Bluetooth.
+  - **Discos:** solo con sectores de 512 bytes, tabla de particiones GPT y menos de 2 TiB. Los que el usuario compra suelen venir con otra
+    tabla (MBR), así que hoy solo se entiende el de Alisio. No se rodea ningún defecto de un USB concreto: ninguno se ha probado.
   - Hasta 32 dispositivos por controlador, contando concentradores, y 31 interfaces a la vez.
   - Un teclado que no admita el modo de arranque no tiene driver. Las teclas multimedia no hacen nada.
   - **Los concentradores USB 2.0 y 3 solo se han probado con los simulados.** El de QEMU es de los más antiguos.
   - Los conectores no se duermen cuando no se usan: gasta algo más de batería.
 - **Consola y teclado:**
-  - **Sin un teclado PS/2 o USB que funcione no se puede pedir nada**, tampoco el reinicio que guarda el registro. La tarea 11 lo guarda sin
-    reiniciar. Según el [inventario](HARDWARE.md), los teclados del HP y el Lenovo son PS/2.
+  - **Sin un teclado PS/2 o USB que funcione no se puede pedir nada**, tampoco que se reinicie. El registro se guarda igual en el
+    USB. Según el [inventario](HARDWARE.md), los teclados del HP y el Lenovo son PS/2.
   - `terminar` no pide confirmación. Hoy no se pierde nada, porque ningún programa tiene datos que guardar.
   - Al final de una prueba, los códigos QR no dejan sitio en la pantalla para todas las cifras: están en ellos y en `LOG01.TXT`.
   - Lo que el kernel escribe sin que hable ningún programa sale en la consola con la siguiente línea de alguno.
@@ -246,10 +255,13 @@ carga. En el HP y el MSI no se ha probado nada.
 - **Servicios:**
   - Un servicio atascado, que no termina, no se detecta solo. Quien le pregunta puede poner un límite de tiempo.
   - Uno que falla varias veces seguidas tarda hasta 10 s en volver.
-  - Los anillos y dar permisos distintos a cada cliente llegan con lo primero que los use: tareas 11 y 16.
-  - `log` solo escribe en el registro del kernel, que está en la RAM. Una línea se pierde si `log` tarda más de 1 s en volver.
+  - Los anillos y dar permisos distintos a cada cliente llegan con lo primero que los use: tareas 12 y 16.
+  - Una línea se pierde si `log` tarda más de 1 s en volver.
   - Ninguna prueba nota que un programa gaste CPU sin hacer nada útil: nadie mide lo que gasta cada uno. Se podrá cuando `programas` lo
     enseñe.
+- **Registro en el USB:** 1 MiB por arranque y 999 archivos. Con el USB lleno no se guarda, y el registro lo dice: hay que borrar los antiguos
+  desde otro equipo. Un corte puede llevarse el último segundo. Llevan la fecha 1-1-1980. Depende de que el USB no mienta cuando dice que ha
+  guardado algo.
 - Los archivos del USB no llevan suma de comprobación: uno cortado se detecta, pero un byte cambiado, no siempre.
 - **Objetos:**
   - La memoria se reserva entera al crearla, no al usarla, y cada objeto tiene como mucho 1 GiB.

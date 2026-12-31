@@ -137,12 +137,14 @@ puede esperar además a algo suyo, como un aviso de su dispositivo, y se turna c
 En la tarea 9: que un programa arranque otros con parte de lo suyo, preguntar a `init` y reiniciar el equipo. La
 [0017](0017-interprete-de-ordenes.md) cambia una cosa: no se reinicia con el permiso `Machine`, sino que lo pide `init` al terminar.
 
+En la tarea 11: el registro se guarda en un archivo. No lo hace `log`, como dice arriba, sino otro programa que lo sigue, para que un USB
+atascado no deje a los demás sin poder escribir en él. Lo explica la [0019](0019-almacenamiento.md).
+
 Lo demás llega con lo primero que lo use, para poder probarlo de verdad. No cambia lo decidido, solo cuándo:
 
 | Qué | Cuándo |
 |---|---|
-| Los anillos | Tarea 11, el primer disco |
-| Guardar el registro en un archivo | Tarea 11 |
+| Los anillos | Tarea 12, el primer disco que atiende varias órdenes a la vez: con un USB no ahorran nada |
 | Qué puede hacer cada cliente («solo lectura», «esta carpeta») | Tarea 16, los archivos |
 
 Cifras elegidas, que se pueden cambiar sin otra decisión:

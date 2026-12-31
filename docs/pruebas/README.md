@@ -10,6 +10,9 @@ La hace el usuario cuando estén las tareas 1 a 12 de la [fase 2](../fase-2-tare
 
 - **El registro** ([#38](https://github.com/V01D-RST/Alisio/issues/38)): foto de la pantalla final en los dos arranques. El segundo dice cómo
   ha encontrado el cargador cada copia, y si ha guardado `LOG01.TXT`.
+- **El registro que se guarda solo:** los archivos de `\ALISIO\LOGS`, uno por arranque. Deben estar completos aunque el equipo se apague con
+  el botón. La imagen tiene que ser nueva: las anteriores no tienen esa carpeta.
+- **El USB:** `dispositivos` debe mostrarlo, con su partición. Si hay otro USB a mano, conectarlo en marcha: Alisio solo lo lee.
 - **Los códigos QR:** escanearlos con el móvil. Basta con uno para saber si se leen; con una foto buena, enviada como archivo, se recupera
   el registro entero.
 - **El teclado y las órdenes:** `ayuda`, `programas`, `memoria` y `dispositivos`, con una foto de cada una. Después `medir`, sin tocar nada

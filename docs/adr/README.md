@@ -20,6 +20,7 @@
 | [0016](0016-consola-y-teclado.md) | Consola y teclado: quién convierte teclas en texto y quién dibuja | Aceptada |
 | [0017](0017-interprete-de-ordenes.md) | Intérprete de órdenes: quién arranca, quién termina y quién reinicia | Aceptada |
 | [0018](0018-usb.md) | USB: quién maneja cada parte y qué puede pedir un driver | Aceptada |
+| [0019](0019-almacenamiento.md) | Almacenamiento USB: quién puede escribir y cómo se guarda el registro | Aceptada |
 
 Cada una recoge opciones, elección, motivo y qué nos haría cambiar de idea. Una decisión no se borra: se marca
 como sustituida y se enlaza la nueva.
