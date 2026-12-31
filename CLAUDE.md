@@ -56,7 +56,10 @@ pwsh -NoProfile -File tools/hwinfo/tests/Test-HardwareInventory.ps1
 - Drivers (ADR 0014): `kernel/src/devices.rs` da un dispositivo a un programa y lo para cuando termina; `devices/interrupts.rs`, sus avisos.
   Lo que dice la especificación de PCIe está en `kernel/core/src/pci/`, y se prueba allí con dispositivos simulados. Desde un programa,
   `user/src/devices.rs`, que explica **en qué orden arranca un driver**. Quién lleva cada dispositivo lo dice el campo `drives` de la tabla
-  de `init` (`manager/drivers.rs`). Ejemplo: `probe/edu.rs` y `probe/drivers.rs`. Escenarios: `cargo xtask boot driver`.
+  de `init` (`manager/drivers.rs`). Ejemplo: `probe/edu.rs` y `probe/drivers.rs`. Escenarios: `cargo xtask boot device`.
+- IOMMU (ADR 0014): `kernel/src/iommu.rs` dice qué ve cada dispositivo; cómo se le ordena, en `kernel/core/src/iommu/`, que se prueba con
+  la unidad simulada de `tests/model.rs`. Es más estricta que QEMU: lo que el manual exija y QEMU no compruebe, añadirlo allí. `iommu=off` en la
+  línea de órdenes la desactiva.
 - `abi/src/archive.rs`: `PROGRAMS.BIN`, con los programas que arranca `init`. Los arranca `user/src/programs.rs`: el kernel solo
   carga el primero. Un programa nuevo se añade en `user/Cargo.toml` y en `xtask/src/build.rs`.
 - `kernel/arch/x86_64/src/gateway.rs`: entrada y salida de los programas. Lo que haya en `Gateway`, en la sección `.entry` y en la

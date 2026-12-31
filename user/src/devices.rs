@@ -1,7 +1,7 @@
 //! Devices, and what a program needs to drive one (docs/adr/0014).
 //!
-//! Without an IOMMU, a wrong address given to a device damages the memory of anybody. The only right ones
-//! are those of [`Device::lend`].
+//! The only right addresses for a device are those of [`Device::lend`], and only until that loan is closed.
+//! With any other one, this program ends if there is an IOMMU, and if not it damages the memory of anybody.
 //!
 //! The order matters when a driver starts: [`Device::drive`], [`Device::registers`], make the device stop
 //! whatever the last driver had left half done, and only then [`Device::listen`] and [`Device::lend`], which

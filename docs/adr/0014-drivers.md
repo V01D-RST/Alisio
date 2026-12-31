@@ -122,14 +122,19 @@ un aviso sirve para varias. Lo dirá la tarea 22.
 En la tarea 6: el recorrido del bus, los objetos `Device`, `Interrupt` y el préstamo de memoria, la parada del dispositivo cuando su driver
 termina, y el reparto de `init`. Probado en QEMU con dos dispositivos muy distintos: `edu`, hecho para aprender a escribir drivers, y una
 tarjeta de red de Intel, detrás de un puente y con diez interrupciones. Los drivers de las pruebas fallan a mitad de una copia, terminan sin
-avisar, se cierran a la fuerza, piden lo que no deben y usan su dispositivo desde seis hilos a la vez, sin orden. **Sin probar en hardware
-real.** La imagen publicada no lleva ningún driver todavía.
+avisar, se cierran a la fuerza, piden lo que no deben y usan su dispositivo desde seis hilos a la vez, sin orden.
+
+En la tarea 7: la IOMMU de Intel (VT-d) y el modo de las interrupciones. Probado en QEMU con drivers que dan a su dispositivo direcciones de
+otros, de préstamos que ya han terminado, de solo lectura o fuera de su sitio, y que envían interrupciones que no son suyas. En todos los
+casos se bloquea, el registro lo dice y el driver se cierra. La lógica se prueba además con una IOMMU simulada que recuerda todo lo que el
+manual le permite recordar.
+
+**Nada de esto se ha probado en hardware real.** La imagen publicada no lleva ningún driver todavía, pero sí activa la IOMMU.
 
 | Qué falta | Cuándo |
 |---|---|
-| La IOMMU, y con ella elegir el modo de las interrupciones | Tarea 7 |
-| Las páginas que comparten la tabla de interrupciones y otros registros | Tarea 7 |
 | El teclado PS/2 y la pantalla como `Device`, y los puertos | Tarea 8 |
+| Que la interrupción del teclado PS/2, que no llega como mensaje, pase también por la IOMMU | Tarea 8 |
 | Que un cliente use el segundo dispositivo de un mismo tipo | Tarea 12 |
 
 Se ha concretado así:
@@ -138,16 +143,36 @@ Se ha concretado así:
   primero se llama como dice la tabla, y los siguientes, `nombre-2`, `nombre-3`… Si dos entradas valen para el mismo, lo lleva la primera.
   Un driver sin dispositivo no arranca, y sus clientes lo saben.
 - `init` solo busca dispositivos si alguien de su tabla los maneja.
-- El aviso de que no hay IOMMU sale una vez por arranque, cuando se enciende el primer dispositivo.
+- **La IOMMU se usa entera o no se usa.** Si alguna de sus unidades no puede hacer lo necesario, el arranque sigue sin ella y el registro
+  dice por qué. Lo mismo con `iommu=off` en `CMDLINE.TXT`, por si en algún portátil da problemas.
+- El registro dice en cada arranque si la IOMMU funciona, haya drivers o no.
+- Cada préstamo tiene su propia dirección para el dispositivo, aunque la memoria sea la misma. Un préstamo que se cierra deja de servir antes
+  de que esa memoria pueda ser de otro.
+- El kernel no se fía de lo que el firmware declara: si una zona que un dispositivo «necesita siempre» está en la RAM que usa Alisio, no se la
+  da, y lo dice.
+- **Modo de las interrupciones:** x2APIC si la IOMMU comprueba las interrupciones y admite sus números de CPU, o si el firmware ya lo dejó
+  activado; en los demás casos, el anterior. Si se queda en x2APIC sin que nadie las compruebe, el registro lo dice.
+- Un dispositivo que no para, pero que la IOMMU tiene bloqueado, se da por perdido hasta el siguiente arranque. El sistema sigue.
 
 ## Límites conocidos
 
 - **Un dispositivo que no se puede reiniciar guarda lo que su driver dejó a medias.** Mientras nadie lo use, no puede tocar la RAM. Pero si
   el siguiente driver le devuelve el permiso sin esperar a que acabe, termina de escribir donde le dijo el anterior, que ya es memoria de
   otro. Lo vimos en una prueba mal escrita: escribió en las tablas de páginas de un programa, y el equipo se reinició sin informe. Sin IOMMU
-  solo lo evita el orden que explica `user/src/devices.rs`. Con ella, esa dirección ya no lleva a ningún sitio.
+  solo lo evita el orden que explica `user/src/devices.rs`. Con ella, la escritura se bloquea, pero cuenta como un fallo del driver nuevo, que
+  se cierra. Y si ya ha prestado memoria, esa dirección puede ser ahora de uno de sus préstamos. El orden sigue haciendo falta.
 - Sin IOMMU, un driver que cierra un préstamo mientras su dispositivo aún lo usa causa el mismo daño.
 - La IOMMU separa funciones PCIe. Dos del mismo chip podrían hablarse entre sí sin pasar por ella.
+- **Detrás de un puente antiguo (de PCI Express a PCI), la IOMMU no distingue un dispositivo de otro.** Con ella activa, esos no pueden tener
+  driver, y el registro lo dice. No hay ninguno en los inventarios del HP y el Lenovo.
+- Un dispositivo que el firmware deja fuera de la IOMMU funciona como si no la hubiera, y el registro lo dice.
+- La gráfica ve toda la memoria hasta que tenga driver.
+- Una página con la tabla de interrupciones y otros registros se da entera al driver, si la IOMMU las comprueba. Con ella podría volver a
+  activar un aviso que el kernel ha silenciado. Solo le llegaría a él, pero gastaría CPU.
+- **QEMU no comprueba todo lo que hace una IOMMU de verdad:** deja pasar las interrupciones con el formato antiguo, y no dice de qué
+  dispositivo viene una que `edu` escribe como si fuera memoria. Lo primero está programado como dice el manual, pero no se ha visto funcionar.
+- **Cuánto cuesta la IOMMU está sin medir.** En QEMU, con el equipo de pruebas saturado, los hilos tardan algo más en despertar con ella.
+  Con el equipo libre no hay diferencia, así que parece cosa del emulador. Lo dirá la prueba 2.
 - Lo que un dispositivo puede hacerse a sí mismo depende de su driver: la IOMMU no impide escribir en un disco. Por eso las reglas de los
   discos van aparte.
 - El intérprete de ACPI (tarea 20) necesita la memoria y los puertos que pida el firmware, y con ellos se podrían tocar hasta los

@@ -730,7 +730,8 @@ fn a_page_with_messages_and_registers_can_be_given_if_messages_are_checked() {
     let one = table(0x2040, 4);
     let (all, shared) = hidden(one);
     assert_eq!(all, 0x10_2040..0x10_2080);
-    assert_eq!((count(all), count(shared)), (3, 4));
+    assert_eq!((count(all), count(shared.clone())), (3, 4));
+    assert!(shared.start <= shared.end, "{shared:x?}");
     assert_eq!(one.pages(&zone), 0x10_2000..0x10_3000);
     // One and a half pages: from the middle of one, and until the middle of another.
     assert_eq!(hidden(table(0x2800, 0x180)), (0x10_2800..0x10_4000, 0x10_3000..0x10_4000));
@@ -763,8 +764,11 @@ fn what_devices_say_to_each_other_goes_through_the_unit() {
     let model = bridge(0x7f).with(ACCESS_CONTROL + 4, 0x0040_007f);
     Function(&model).keep_apart();
     assert_eq!(model.at(ACCESS_CONTROL + 4), 0x005d_007f, "what the firmware chose stays");
-    // Those without it, and those that lead back to the beginning.
-    for model in [Model::new(), Model::new().with(0x100, 0x1001_0001), Model::new().with(0x100, u32::MAX)] {
+    // Those without it, those that lead back to the beginning, and one whose maker has the same number.
+    let empty = Model::new().with(0, 0x1234_000d).with(4, 0x7f).can_write(4, 0x7f << 16);
+    for model in
+        [Model::new(), Model::new().with(0x100, 0x1001_0001), Model::new().with(0x100, u32::MAX), empty]
+    {
         let before = model.words.borrow().clone();
         Function(&model).keep_apart();
         assert_eq!(*model.words.borrow(), before);

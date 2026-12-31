@@ -439,7 +439,13 @@ const SCENARIOS: &[Scenario] = &[
         restarts: true,
         codes: true,
         end: End::TextSeen,
-        output: &["log is in \\ALISIO\\LOG01.TXT", "screen: 1920x1080", "ACPI tables: FACP", "8 working"],
+        output: &[
+            "log is in \\ALISIO\\LOG01.TXT",
+            "screen: 1920x1080",
+            "ACPI tables: FACP",
+            IOMMU,
+            "8 working",
+        ],
         new_files: &[("/ALISIO/LOG01.TXT", SAVED_LOG)],
         ..BOOT
     },
