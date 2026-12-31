@@ -18,8 +18,8 @@ use crate::waits::{after, on, wait_any, wait_for};
 
 /// The most that a service can have.
 pub const MAX_DOORS: usize = 31;
-/// Of those, how many can be for programs that a client introduces, and how many in total. There is always
-/// room for as many as the rest of whoever started the service, which are many more than there are now.
+/// Of those, how many can be for programs that a client introduces, and for all those that are introduced. The
+/// rest are for those in the table of the manager, which always fit.
 pub const MAX_INTRODUCED: usize = 6;
 pub const MAX_INTRODUCED_BY_ALL: usize = 12;
 /// Of each client. If it wants more, they wait until it closes others.

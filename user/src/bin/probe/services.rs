@@ -8,6 +8,7 @@ use system::birth::{First, LOG_SERVICE, MACHINE, Own, receive_own};
 use system::doors::{Failure, Service, connect};
 use system::log::Request;
 use system::log::follow::{FOLLOWER, Followed, Follower};
+use system::manager::Outcome;
 use system::manager::table::{Entry, Kind};
 use system::messages::{ask, create_channel, send};
 use system::names::Name;
@@ -19,9 +20,9 @@ use system::{exit, log, manager};
 
 use crate::console::{FRAGILE, TYPING};
 use crate::failures::{ARCHIVE, PLACE, open_handles};
-use crate::family;
 use crate::objects::PAGE;
 use crate::team::{MS, SECOND, soon};
+use crate::{family, requests};
 
 /// A service that counts, and fails if it is asked to.
 pub const COUNTS: u64 = CHILDREN + 15;
@@ -137,8 +138,11 @@ pub fn manage_them(detail: u64, first: First) {
     let starter = Starter::new(&first.own, ARCHIVE, PLACE).expect("the kernel gives it");
     let before = open_handles();
     let start = now();
-    let table = [ALL_KINDS, TOO_MANY_DOORS, NOBODY_THERE, TYPING, FRAGILE, family::TABLE][detail as usize];
-    manager::run(table, starter, &first);
+    let tables = [ALL_KINDS, TOO_MANY_DOORS, NOBODY_THERE, TYPING, FRAGILE, family::TABLE, requests::TABLE];
+    let table = tables[detail as usize];
+    let outcome = manager::run(table, starter, &first);
+    let wants_to_restart = table.iter().any(|entry| entry.number == requests::ASKS_INIT);
+    assert_eq!(outcome, if wants_to_restart { Outcome::Restart } else { Outcome::Done });
     let time = now() - start;
     assert!(detail != 2 || time < 10 * SECOND, "it waited for those that were not there: {} ms", time / MS);
     assert_eq!(open_handles(), before);

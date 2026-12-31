@@ -33,6 +33,7 @@ mod load;
 mod messages;
 mod objects;
 mod random;
+mod requests;
 mod services;
 mod team;
 mod waits;

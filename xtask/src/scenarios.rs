@@ -379,6 +379,25 @@ const FAMILY: Scenario = Scenario {
     ..PROGRAM
 };
 
+const REQUESTS: Scenario = Scenario {
+    cmdline: "test=program-requests",
+    output: &[
+        "asker: self-test: init knows how everything is",
+        "probe: asker ends counter, so it starts again",
+        "asker: self-test: a service that is ended starts again, and that is not a failure",
+        "probe: asker ends worker, and it will not start again",
+        "asker: self-test: init refuses what is not right",
+        "probe: asker failed with exception 14, so it starts again",
+        "probe: asker ends asker, so it starts again",
+        "probe: asker wants the computer to restart",
+        "asker: self-test: nothing else is ended when all of them are ending",
+        "probe: self-test: nothing was left of the services",
+        "self-test: services left nothing behind",
+        ENDED_WELL,
+    ],
+    ..PROGRAM
+};
+
 const SERVICES_DONE: &[&str] = &[
     "client: self-test: those that failed were replaced, behind the same door",
     "probe: counter ended with code 0, so it starts again in 0.1 s",
@@ -1287,6 +1306,12 @@ const SCENARIOS: &[Scenario] = &[
         name: "a program starts others with a part of what it has, with one CPU",
         cpus: "1",
         ..FAMILY
+    },
+    Scenario { name: "a program asks init what is running, and ends it", ..REQUESTS },
+    Scenario {
+        name: "a program asks init what is running, and ends it, with one CPU",
+        cpus: "1",
+        ..REQUESTS
     },
     TYPING,
     Scenario { name: "somebody types and programs read it, with one CPU", cpus: "1", ..TYPING },

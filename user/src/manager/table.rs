@@ -4,11 +4,12 @@ use crate::birth::Given;
 use crate::devices::Which;
 use crate::names::Name;
 use crate::programs::Limits;
-use crate::server::MAX_DOORS;
+use crate::server::{MAX_DOORS, MAX_INTRODUCED_BY_ALL};
 
 /// The most that a table can have.
-pub const MAX_ENTRIES: usize = 32;
-const _: () = assert!(MAX_ENTRIES - 1 <= MAX_DOORS, "all the others could use the same service");
+pub const MAX_ENTRIES: usize = 20;
+// All the others could use the same service, whatever they introduce to it.
+const _: () = assert!(MAX_ENTRIES - 1 + MAX_INTRODUCED_BY_ALL <= MAX_DOORS);
 
 /// One of the programs of the system.
 #[derive(Clone, Copy, Debug)]
@@ -26,6 +27,8 @@ pub struct Entry {
     pub writes_log: bool,
     /// Whether it can start others, with a part of what it has: see [`children`](crate::children).
     pub starts_programs: bool,
+    /// Whether it can ask what is running, end it, and restart the computer: see [`super::requests`].
+    pub asks_init: bool,
     /// The devices that it drives: there is one program for each, and none if there are not any. If several
     /// know the same device, it is for the first one in the table. See [`super::drivers`].
     pub drives: Option<Which>,
@@ -44,6 +47,7 @@ impl Entry {
             uses,
             writes_log: false,
             starts_programs: false,
+            asks_init: false,
             drives: None,
             limits: Limits { memory: 4 << 20, threads: 4 },
         }
@@ -51,7 +55,7 @@ impl Entry {
 
     /// How many things it gets, besides what every program has. A device or the archive may be missing.
     fn given(&self) -> usize {
-        let others = [self.writes_log, self.starts_programs, self.drives.is_some()];
+        let others = [self.writes_log, self.starts_programs, self.asks_init, self.drives.is_some()];
         self.uses.len() + others.into_iter().filter(|is_given| *is_given).count()
     }
 }
@@ -60,6 +64,9 @@ impl Entry {
 pub enum Kind {
     /// Others use it, so it must always be there. If it ends without being asked to, it has failed.
     Service,
+    /// Somebody uses the computer through it. If it fails, it starts again, and if it ends by itself, it is
+    /// because there is nobody.
+    Session,
     /// It does its work and ends.
     Once,
 }
@@ -145,7 +152,10 @@ mod tests {
     fn mistakes_in_a_table_are_found() {
         assert_eq!(check(&[service(A, &[]), once(A, &[])]), Err(TableError::Repeated(A)));
         assert_eq!(check(&[service(A, &[B])]), Err(TableError::Unknown(A, B)));
-        assert_eq!(check(&[service(A, &[B]), once(B, &[])]), Err(TableError::Unknown(A, B)), "it ends");
+        for kind in [Kind::Once, Kind::Session] {
+            let other = Entry { kind, ..service(B, &[]) };
+            assert_eq!(check(&[service(A, &[B]), other]), Err(TableError::Unknown(A, B)), "it ends");
+        }
         assert_eq!(check(&[service(A, &[B, B]), service(B, &[])]), Err(TableError::TooManyUses(A)));
         assert_eq!(check(&[service(A, &[]); MAX_ENTRIES + 1]), Err(TableError::TooLong));
     }
@@ -172,6 +182,7 @@ mod tests {
         for entry in [
             Entry { writes_log: true, ..full },
             Entry { starts_programs: true, ..full },
+            Entry { asks_init: true, ..full },
             Entry { drives: Some(Which::Class(0)), ..full },
         ] {
             assert_eq!(with(entry), Err(TableError::TooManyUses(X)));

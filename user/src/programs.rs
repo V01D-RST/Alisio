@@ -65,7 +65,7 @@ impl fmt::Display for Ending {
 }
 
 /// The most that a program can have, with everything that it starts.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Limits {
     /// In bytes. It includes what the kernel needs for it.
     pub memory: u64,

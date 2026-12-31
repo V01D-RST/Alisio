@@ -44,6 +44,12 @@ impl<D> Drivers<D> {
         Some(index)
     }
 
+    /// Who drives the device that is like that.
+    pub fn driver_of(&self, is_it: impl Fn(&D) -> bool) -> Option<Name> {
+        let index = self.devices.iter().position(|device| device.as_ref().is_some_and(&is_it))?;
+        Some(self.entries[index].name)
+    }
+
     pub fn table(&self) -> &[Entry] {
         &self.entries[..self.count]
     }
@@ -93,6 +99,9 @@ mod tests {
         let all = [("disk", 'a'), ("other", ' '), ("disk-2", 'b'), ("disk-3", 'c')];
         expect(&drivers, &all.map(|(name, device)| (name, Some(device).filter(|d| *d != ' '), true)));
         assert_eq!(drivers.table()[3].drives, DISK.drives);
+        let driver_of = |device| drivers.driver_of(|other| *other == device);
+        assert_eq!((driver_of('a'), driver_of('c')), (Some(DISK.name), Some(Name::new("disk-3"))));
+        assert_eq!(driver_of('d'), None);
     }
 
     #[test]
@@ -120,6 +129,6 @@ mod tests {
         let mut drivers = Drivers::new(&[OTHER, DISK]);
         let added = (0..100).filter(|_| drivers.add(disk(1), 'a').is_some()).count();
         assert_eq!((added, drivers.table().len()), (MAX_ENTRIES - 1, MAX_ENTRIES));
-        assert_eq!(drivers.table()[MAX_ENTRIES - 1].name, Name::new("disk-31"));
+        assert_eq!(drivers.table()[MAX_ENTRIES - 1].name, DISK.name.numbered(MAX_ENTRIES - 1));
     }
 }

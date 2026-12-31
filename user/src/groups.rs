@@ -1,4 +1,4 @@
-//! Groups of programs, which have limits and end together: see [`CREATE_GROUP`].
+//! Groups of programs, which have limits and end together, and how much they use: see [`CREATE_GROUP`].
 
 use alisio_abi::program::*;
 
@@ -31,4 +31,10 @@ pub fn limit(group: Handle, resource: u64) -> Result<u64, Error> {
 fn look_at(group: Handle, resource: u64, what: u64) -> Result<u64, Error> {
     // SAFETY: nothing changes.
     unsafe { call(LOOK_AT_GROUP, [group.0.into(), resource, what]) }
+}
+
+/// Of [`ALL_MEMORY`] or [`FREE_MEMORY`] of the computer. `machine` must allow it.
+pub fn look_at_machine(machine: Handle, what: u64) -> Result<u64, Error> {
+    // SAFETY: nothing changes.
+    unsafe { call(LOOK_AT_MACHINE, [machine.0.into(), what]) }
 }
