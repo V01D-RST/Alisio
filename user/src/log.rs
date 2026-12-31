@@ -69,6 +69,12 @@ macro_rules! log {
 
 pub fn write_line(arguments: fmt::Arguments) {
     let line = Text::<LONGEST>::of(arguments);
+    if cfg!(test) {
+        // There is no kernel of ours there.
+        #[cfg(test)]
+        std::println!("{}", line.as_str());
+        return;
+    }
     // If it cannot be written, there is nobody else to tell.
     _ = match DOOR.load(Ordering::Acquire) {
         0 => write_in_kernel(line.as_str()),

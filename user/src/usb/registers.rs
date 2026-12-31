@@ -106,6 +106,11 @@ impl Protocol {
         self.speeds.get(usize::from(number)).copied().flatten()
     }
 
+    /// The opposite, for what is behind a hub.
+    pub fn number(&self, speed: Speed) -> Option<u8> {
+        self.speeds.iter().position(|one| *one == Some(speed)).map(|number| number as u8)
+    }
+
     fn read(machine: &impl Machine, start: u64) -> Option<Self> {
         const NAME: u32 = u32::from_le_bytes(*b"USB ");
         let [revision, name, ports, slot] = [0, 4, 8, 12].map(|offset| machine.read(start + offset));

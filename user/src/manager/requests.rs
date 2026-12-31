@@ -5,7 +5,7 @@
 
 use alisio_abi::program::*;
 
-use crate::devices::Identity;
+use crate::devices::{Connection, Identity};
 use crate::doors::Failure;
 use crate::messages::ask;
 use crate::names::Name;
@@ -143,8 +143,8 @@ impl Answer {
                 let numbers = [state as u64, starts, memory, threads, limits.memory, limits.threads];
                 write(letter, 1, Some(name), &numbers);
             }
-            Self::Device(Device { identity: Identity { vendor, model, class }, driver }) => {
-                write(letter, 2, driver, &[vendor.into(), model.into(), class.into()]);
+            Self::Device(Device { identity: Identity { connection, vendor, model, class }, driver }) => {
+                write(letter, 2, driver, &[connection as u64, vendor.into(), model.into(), class.into()]);
             }
             Self::Memory(Memory { all, free, programs }) => write(letter, 3, None, &[all, free, programs]),
             Self::Refused => write(letter, 4, None, &[]),
@@ -160,8 +160,10 @@ impl Answer {
                 let limits = Limits { memory: limit, threads: most_threads };
                 Self::Program(Program { name, state, starts, memory, threads, limits })
             }
-            (2, driver, [vendor, model, class, ..]) => {
-                let identity = Identity { vendor: vendor as u16, model: model as u16, class: class as u32 };
+            (2, driver, [connection, vendor, model, class, ..]) => {
+                let connection = *[Connection::Pci, Connection::Usb].get(connection as usize)?;
+                let (vendor, model, class) = (vendor as u16, model as u16, class as u32);
+                let identity = Identity { connection, vendor, model, class };
                 Self::Device(Device { identity, driver })
             }
             (3, _, [all, free, programs, ..]) => Self::Memory(Memory { all, free, programs }),
@@ -232,8 +234,8 @@ mod tests {
         let program = |state| {
             Answer::Program(Program { name: NAME, state, starts: 2, memory: 1 << 40, threads: 3, limits })
         };
-        let device = |driver| {
-            let identity = Identity { vendor: 0xffff, model: 0x1234, class: 0x0c_0330 };
+        let device = |connection, driver| {
+            let identity = Identity { connection, vendor: 0xffff, model: 0x1234, class: 0x0c_0330 };
             Answer::Device(Device { identity, driver })
         };
         for answer in [
@@ -243,8 +245,8 @@ mod tests {
             program(State::Ending),
             program(State::Waiting),
             program(State::Over),
-            device(None),
-            device(Some(NAME)),
+            device(Connection::Pci, None),
+            device(Connection::Usb, Some(NAME)),
             Answer::Memory(Memory { all: 9, free: 5, programs: 1 }),
         ] {
             assert_eq!(Answer::read(&letter(|letter| answer.write(letter))), Some(answer));

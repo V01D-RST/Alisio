@@ -86,14 +86,20 @@ impl Reader {
         Self { start, len: size / BLOCK, next: 0, cycle: true }
     }
 
+    /// The last word of the next one, if the controller has written it. The rest is there by then.
+    fn look(&self, shared: &Shared) -> Option<u32> {
+        let control = shared.read(self.start + self.next * BLOCK + LAST_WORD);
+        ((control & CYCLE != 0) == self.cycle).then_some(control)
+    }
+
+    pub fn is_empty(&self, shared: &Shared) -> bool {
+        self.look(shared).is_none()
+    }
+
     /// The next one, if the controller has written it.
     pub fn next(&mut self, shared: &Shared) -> Option<Block> {
+        let control = self.look(shared)?;
         let place = self.start + self.next * BLOCK;
-        // This goes first: if the controller has written it, the rest is there.
-        let control = shared.read(place + LAST_WORD);
-        if (control & CYCLE != 0) != self.cycle {
-            return None;
-        }
         let [a, b, c] = [0, 4, 8].map(|offset| shared.read(place + offset));
         self.next += 1;
         if self.next == self.len {
@@ -229,8 +235,10 @@ mod tests {
             for count in [0, 1, 3, 2, 4, 4, 1, 3] {
                 let at = START as u64 + u64::from(number % 4) * BLOCK as u64;
                 assert_eq!(reader.address(shared), PAGES[0] + at);
+                assert!(reader.is_empty(shared));
                 (number..number + count).for_each(&mut write);
                 for expected in number..number + count {
+                    assert!(!reader.is_empty(shared));
                     let Block([found, 2, 3, _]) = reader.next(shared).expect("it is there") else {
                         panic!("something else is there")
                     };

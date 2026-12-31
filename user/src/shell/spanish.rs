@@ -5,7 +5,7 @@ use core::fmt::{self, Write};
 use alisio_abi::program::{Status, built_in};
 
 use super::{Mistake, Quoted, Size, Verb};
-use crate::devices::Identity;
+use crate::devices::{Connection, Identity};
 use crate::manager::requests::{Device, Memory, Program, State};
 use crate::names::Name;
 use crate::text::Text;
@@ -149,8 +149,9 @@ pub fn memory(out: &mut impl Write, Memory { all, free, programs }: Memory) -> f
 pub fn devices(out: &mut impl Write, all: impl Iterator<Item = Device>) -> fmt::Result {
     writeln!(out, "{:<9}  {:<42}  LO MANEJA", "NÚMERO", "QUÉ ES")?;
     for Device { identity, driver } in all {
-        let Identity { vendor, model, class } = identity;
+        let Identity { connection, vendor, model, class } = identity;
         let what = match (vendor, model) {
+            _ if connection == Connection::Usb => kind_on_usb(class),
             (built_in::VENDOR, built_in::SCREEN) => "Pantalla, tal como la dejó el firmware",
             (built_in::VENDOR, built_in::KEYBOARD) => "Teclado que no es USB",
             _ => kind_of(class),
@@ -159,6 +160,26 @@ pub fn devices(out: &mut impl Write, all: impl Iterator<Item = Device>) -> fmt::
         writeln!(out, "{vendor:04x}:{model:04x}  {what:<42}  {driver}")?;
     }
     Ok(())
+}
+
+/// The same for an interface of one on USB: "USB Class Codes", in usb.org.
+fn kind_on_usb(class: u32) -> &'static str {
+    match (class >> 16 & 0xff, class >> 8 & 0xff, class & 0xff) {
+        (0x01, ..) => "USB: sonido",
+        (0x02 | 0x0a, ..) => "USB: comunicaciones",
+        (0x03, 0x01, 0x01) => "USB: teclado",
+        (0x03, 0x01, 0x02) => "USB: ratón",
+        (0x03, ..) => "USB: teclas, luces o mandos",
+        (0x06, ..) => "USB: cámara de fotos o escáner",
+        (0x07, ..) => "USB: impresora",
+        (0x08, ..) => "USB: memoria o disco",
+        (0x0b, ..) => "USB: lector de tarjetas de identificación",
+        (0x0e, ..) => "USB: cámara",
+        (0xe0, 0x01, 0x01) => "USB: Bluetooth",
+        (0xe0, ..) => "USB: conexión sin cables",
+        (0xff, ..) => "USB: algo propio de su fabricante",
+        _ => "USB: no sé qué es",
+    }
 }
 
 /// What a device is for: PCI Code and ID Assignment Specification, section 1, class codes. Those that are not
@@ -299,7 +320,7 @@ mod tests {
     #[test]
     fn each_device_says_what_it_is_and_who_drives_it() {
         let device = |vendor, model, class, driver: Option<&'static str>| Device {
-            identity: Identity { vendor, model, class },
+            identity: Identity { connection: Connection::Pci, vendor, model, class },
             driver: driver.map(Name::new),
         };
         let all = [

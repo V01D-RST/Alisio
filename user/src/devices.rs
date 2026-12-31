@@ -15,9 +15,19 @@ use alisio_abi::program::*;
 use crate::call;
 use crate::objects::{Owned, map_as, to_handle};
 
+/// To what a device is connected. The same numbers mean other things in the other one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Connection {
+    /// PCI Express, or what the kernel gives as if it were there.
+    Pci,
+    /// What has an identity here is one of the interfaces of the device.
+    Usb,
+}
+
 /// What a device is, as in the lists that everybody uses.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Identity {
+    pub connection: Connection,
     pub vendor: u16,
     pub model: u16,
     /// What it is for, in three bytes: its class, its subclass and how to use it.
@@ -28,7 +38,8 @@ impl Identity {
     /// From its configuration.
     pub fn of(device: Handle) -> Result<Self, Error> {
         let [identity, class] = [0, 8].map(|offset| look_at(device, offset));
-        Ok(Self { vendor: identity? as u16, model: (identity? >> 16) as u16, class: class? >> 8 })
+        let (vendor, model) = (identity? as u16, (identity? >> 16) as u16);
+        Ok(Self { connection: Connection::Pci, vendor, model, class: class? >> 8 })
     }
 }
 
@@ -41,20 +52,24 @@ impl fmt::Display for Identity {
 /// Which devices a program knows how to drive.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Which {
-    Model {
-        vendor: u16,
-        model: u16,
-    },
-    /// All those that are used in the same way: see [`Identity::class`].
+    /// This one, on PCI.
+    Model { vendor: u16, model: u16 },
+    /// All those on PCI that are used in the same way: see [`Identity::class`].
     Class(u32),
+    /// The same for the interfaces of what is on USB.
+    Interface(u32),
 }
 
 impl Which {
     pub fn includes(self, identity: Identity) -> bool {
-        match self {
-            Self::Model { vendor, model } => (vendor, model) == (identity.vendor, identity.model),
-            Self::Class(class) => class == identity.class,
-        }
+        let (connection, is_it) = match self {
+            Self::Model { vendor, model } => {
+                (Connection::Pci, (vendor, model) == (identity.vendor, identity.model))
+            }
+            Self::Class(class) => (Connection::Pci, class == identity.class),
+            Self::Interface(class) => (Connection::Usb, class == identity.class),
+        };
+        is_it && identity.connection == connection
     }
 }
 
@@ -180,11 +195,19 @@ mod tests {
 
     #[test]
     fn a_program_knows_which_devices_are_for_it() {
-        let identity = Identity { vendor: 0x8086, model: 0x51ed, class: 0x0c_0330 };
+        let (vendor, model, class) = (0x8086, 0x51ed, 0x0c_0330);
+        let identity = Identity { connection: Connection::Pci, vendor, model, class };
         assert!(Which::Model { vendor: 0x8086, model: 0x51ed }.includes(identity));
         assert!(!Which::Model { vendor: 0x8086, model: 0x51ee }.includes(identity));
         assert!(!Which::Model { vendor: 0x8087, model: 0x51ed }.includes(identity));
         assert!(Which::Class(0x0c_0330).includes(identity));
         assert!(!Which::Class(0x0c_0320).includes(identity));
+        assert!(!Which::Interface(0x0c_0330).includes(identity));
+        // The same numbers, and they mean something else.
+        let identity = Identity { connection: Connection::Usb, ..identity };
+        assert!(Which::Interface(0x0c_0330).includes(identity));
+        assert!(!Which::Interface(0x0c_0320).includes(identity));
+        assert!(!Which::Class(0x0c_0330).includes(identity));
+        assert!(!Which::Model { vendor: 0x8086, model: 0x51ed }.includes(identity));
     }
 }

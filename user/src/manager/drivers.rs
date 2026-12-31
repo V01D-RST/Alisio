@@ -63,7 +63,7 @@ impl<D> Drivers<D> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::devices::Which;
+    use crate::devices::{Connection, Which};
 
     const DISK: Entry = Entry { name: Name::new("disk"), drives: Some(Which::Class(0x01_0802)), ..NOTHING };
     const ODD: Which = Which::Model { vendor: 0x1234, model: 0x5678 };
@@ -71,7 +71,7 @@ mod tests {
     const OTHER: Entry = Entry { name: Name::new("other"), ..NOTHING };
 
     const fn disk(model: u16) -> Identity {
-        Identity { vendor: 0x1234, model, class: 0x01_0802 }
+        Identity { connection: Connection::Pci, vendor: 0x1234, model, class: 0x01_0802 }
     }
 
     fn names(drivers: &Drivers<char>) -> Vec<(String, Option<char>, bool)> {
@@ -107,7 +107,7 @@ mod tests {
     #[test]
     fn nobody_drives_what_is_not_in_the_table() {
         let mut drivers = Drivers::new(&[DISK, OTHER]);
-        let network = Identity { vendor: 0x1234, model: 0x5678, class: 0x02_0000 };
+        let network = Identity { class: 0x02_0000, ..disk(0x5678) };
         assert_eq!(drivers.add(network, 'a'), None);
         expect(&drivers, &[("disk", None, false), ("other", None, true)]);
     }

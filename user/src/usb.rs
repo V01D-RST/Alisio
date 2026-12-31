@@ -5,11 +5,16 @@
 //! Specification", 2.0, April 2000, and "USB 3.2", the "Universal Serial Bus 3.2 Specification", 1.1, June 2022.
 
 pub mod blocks;
+pub mod bus;
 pub mod contexts;
 pub mod descriptors;
+pub mod devices;
+pub mod hubs;
 pub mod memory;
+pub mod ports;
 pub mod registers;
 pub mod rings;
+pub mod start;
 pub mod turns;
 
 /// How fast a device talks.
@@ -46,19 +51,4 @@ impl Speed {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn an_endpoint_is_looked_at_as_often_as_it_wants() {
-        let slow = [1, 2, 3, 4, 8, 10, 16, 127, 128, 255].map(|wanted| Speed::Low.interval(wanted));
-        assert_eq!(slow, [3, 4, 4, 5, 6, 6, 7, 9, 10, 10]);
-        assert_eq!([1, 4, 16, 17, 255].map(|wanted| Speed::High.interval(wanted)), [0, 3, 15, 15, 15]);
-    }
-
-    #[test]
-    fn each_speed_has_its_number() {
-        let all = [Speed::Full, Speed::Low, Speed::High, Speed::Super];
-        assert_eq!(all.map(Speed::usual_number), [1, 2, 3, 4]);
-    }
-}
+mod tests;
