@@ -242,6 +242,7 @@ struct Inner {
 
     interrupter: u32,
     segments: u32,
+    first_event: u64,
     table: u64,
     /// Where the events are, how many fit, which one is the next one, and its cycle.
     events: (u64, u32),
@@ -300,6 +301,7 @@ impl World {
             doing: None,
             interrupter: 0,
             segments: 0,
+            first_event: 0,
             table: 0,
             events: (0, 0),
             event: (0, true),
@@ -683,6 +685,7 @@ impl Inner {
                 assert!(low.is_multiple_of(64) && (16..=4096).contains(&size) && zero == 0);
                 let start = u64::from(low) | u64::from(high) << 32;
                 self.check_page(start, size * 16);
+                assert_eq!(self.first_event, start, "it has to know before where they start");
                 self.events = (start, size);
                 (self.event, self.read) = ((0, true), 0);
                 (0..size).for_each(|index| assert_eq!(self.fetch(start + 16 * u64::from(index)), [0; 4]));
@@ -719,7 +722,7 @@ impl Inner {
         (self.command, self.status) = (0, HALTED);
         (self.configure, self.devices, self.commands) = (0, 0, (0, false));
         (self.command_runs, self.command_waits, self.is_stopping, self.doing) = (false, false, false, None);
-        (self.interrupter, self.segments, self.table) = (0, 0, 0);
+        (self.interrupter, self.segments, self.first_event, self.table) = (0, 0, 0, 0);
         (self.is_busy, self.message, self.is_interrupt_due) = (false, false, false);
         self.slots.clear();
         self.after(20 * MS, Action::Awake);
@@ -824,8 +827,9 @@ impl Inner {
     fn write_event_dequeue(&mut self, value: u64) {
         let (start, size) = self.events;
         if self.table == 0 {
-            // The first one goes before the table.
+            // The first one goes before the table (section 4.9.4).
             assert!(self.status & HALTED != 0);
+            self.first_event = value;
             return;
         }
         let index = (value & !0xf).checked_sub(start).map(|offset| offset / 16);

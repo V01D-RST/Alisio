@@ -117,7 +117,8 @@ pub struct Bus<'a, M> {
 }
 
 impl<'a, M: Machine> Bus<'a, M> {
-    /// Makes the controller work. It must be as [`start::stop`] leaves it, and see that memory.
+    /// Makes the controller work. It must be as [`start::stop`] leaves it, and see that memory, which has to be
+    /// new: with zeros, as the kernel gives it.
     pub fn start(
         machine: M,
         capabilities: Capabilities,
@@ -134,7 +135,6 @@ impl<'a, M: Machine> Bus<'a, M> {
         }
         machine.write(register(CONFIGURE), u32::from(capabilities.slots).min(SLOTS as u32));
 
-        shared.clear(DEVICE_LIST..EVENT_BLOCKS);
         for index in 0..capabilities.spares {
             shared.write_long(SPARE_LIST + 8 * index, shared.address(SPARES + index * PAGE));
         }
