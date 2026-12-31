@@ -18,6 +18,8 @@ const TIME_LIMIT: Duration = Duration::from_secs(120);
 const KEY_REQUEST: &str = "Press any key";
 /// The kernel has written everything that it had to, also on the screen.
 const LAST_MESSAGE: &str = "and this will be saved there.";
+/// The kernel ends without failures, by itself or because somebody asks for a restart.
+const ENDED_WELL: &str = ": all went well, and ";
 /// The machine waits until somebody presses a key after looking at it.
 const PICTURE_REQUEST: &str = "self-test: waiting for a picture of the screen";
 /// The kernel is ready for [`Scenario::monitor`].
@@ -128,9 +130,9 @@ const BOOT: Scenario = Scenario {
         " ns, message ",
         "measure: measured: full switch ",
         "init: everything has ended",
-        "init ended with code 0",
+        "there is nothing else to do",
         "measured: thread lock ",
-        "boot complete",
+        ENDED_WELL,
     ],
     output_with_kvm: &[],
     output_when_emulated: &[],
@@ -200,7 +202,7 @@ const SCREEN_AND_KEYBOARD: Scenario = Scenario {
         "self-test: a program had the screen, of 1280x800 and 1280",
         "self-test: the screen and the keyboard only did what their drivers can ask for",
         "self-test: drivers left nothing behind",
-        "boot complete",
+        ENDED_WELL,
     ],
     // The kernel had written this before, and while a program had the screen.
     seen: &["while a program draws, 99", "self-test: a program had the screen", PICTURE_REQUEST],
@@ -232,7 +234,7 @@ const TYPING: Scenario = Scenario {
         "reader: self-test: answer 4 is «ÑANDÚ 1.05»",
         "probe: self-test: nothing was left of the services",
         "self-test: services left nothing behind",
-        "boot complete",
+        ENDED_WELL,
     ],
     seen: &[
         "¿Qué es? ¿El pingüino añora a su cigüeña, según José?",
@@ -266,7 +268,7 @@ const CONSOLE_THAT_FAILS: Scenario = Scenario {
         "keyboard: self-test: the lights are 000",
         "reader: self-test: answer 3 is «tres»",
         "self-test: services left nothing behind",
-        "boot complete",
+        ENDED_WELL,
     ],
     // The new console has all the log, but what programs wrote in the other one is lost.
     seen: &["probe: console failed with exception 14", "again: tres", "the last one:", PICTURE_REQUEST],
@@ -321,45 +323,45 @@ const SAVED_LOG: &[&str] = &[
     "init: starting log console keyboard partner measure",
     "measure: measured: full switch ",
     "measured: thread lock ",
-    "boot complete",
+    ENDED_WELL,
 ];
 
 const WAITS_DONE: &[&str] = &[
     "probe: self-test: whoever waits is told, and nobody else",
     "self-test: waiting left nothing behind",
-    "boot complete",
+    ENDED_WELL,
 ];
 
 const MESSAGES_DONE: &[&str] = &[
     "probe: self-test: every message arrived once, whole and in order",
     "self-test: messages left nothing behind",
-    "boot complete",
+    ENDED_WELL,
 ];
 
 const GUESTS_DONE: &[&str] = &[
     "probe: self-test: this was written by another program",
     "probe: self-test: programs of another system only saw what is theirs, and only this one heard them",
     "self-test: programs of another system left nothing behind",
-    "boot complete",
+    ENDED_WELL,
 ];
 
 const CLONES_DONE: &[&str] = &[
     "self-test: only the pages where somebody writes are copied",
     "probe: self-test: each copy only had what it should",
     "self-test: copies left nothing behind",
-    "boot complete",
+    ENDED_WELL,
 ];
 
 const GROUPS_DONE: &[&str] = &[
     "probe: self-test: groups only had what they could, and nothing was left of them",
     "self-test: groups left nothing behind",
-    "boot complete",
+    ENDED_WELL,
 ];
 
 const FAILURES_DONE: &[&str] = &[
     "probe: self-test: 40 programs failed; ",
     "self-test: nothing was left of those that failed",
-    "boot complete",
+    ENDED_WELL,
 ];
 
 const SERVICES_DONE: &[&str] = &[
@@ -377,22 +379,18 @@ const SERVICES_DONE: &[&str] = &[
     "probe: deaf did not end in time",
     "probe: self-test: nothing was left of the services",
     "self-test: services left nothing behind",
-    "boot complete",
+    ENDED_WELL,
 ];
 
 const LOAD_DONE: &[&str] =
-    &["probe: self-test: nobody was forgotten in ", "self-test: nothing was left waiting", "boot complete"];
+    &["probe: self-test: nobody was forgotten in ", "self-test: nothing was left waiting", ENDED_WELL];
 
 const SCENARIOS: &[Scenario] = &[
     // The first, because it takes longer than all the others together.
     Scenario {
         name: "threads share the CPUs fairly for a minute",
         cmdline: "test=fair",
-        output: &[
-            "7 threads shared 4 CPUs for 60 s",
-            "self-test: the CPUs were shared fairly",
-            "boot complete",
-        ],
+        output: &["7 threads shared 4 CPUs for 60 s", "self-test: the CPUs were shared fairly", ENDED_WELL],
         ..BOOT
     },
     BOOT,
@@ -409,11 +407,11 @@ const SCENARIOS: &[Scenario] = &[
         kernel: Kernel::Release,
         end: End::TextSeen,
         output: &[
-            "boot complete",
+            ENDED_WELL,
             "Alisio kernel",
             "measure: measured: full switch ",
             "init: everything has ended",
-            "init ended with code 0",
+            "there is nothing else to do",
         ],
         ..BOOT
     },
@@ -429,7 +427,7 @@ const SCENARIOS: &[Scenario] = &[
             "measured: full switch ",
             "measured: thread lock ",
             "Alisio kernel",
-            "boot complete",
+            ENDED_WELL,
         ],
         ..BOOT
     },
@@ -517,7 +515,7 @@ const SCENARIOS: &[Scenario] = &[
         output: &[
             "log is in \\ALISIO\\LOG02.TXT",
             "log is in \\ALISIO\\LOG01.TXT",
-            "boot complete",
+            ENDED_WELL,
             "The computer restarts in 1 s",
         ],
         new_files: &[("/ALISIO/LOG01.TXT", SAVED_LOG), ("/ALISIO/LOG02.TXT", SAVED_LOG)],
@@ -560,7 +558,7 @@ const SCENARIOS: &[Scenario] = &[
         name: "asking for the log changes nothing where it cannot be saved",
         cmdline: "report=always crash-delay=1",
         drive: Drive::Internal,
-        output: &["crash reports: only on screen", "the log cannot be saved", "boot complete"],
+        output: &["crash reports: only on screen", "the log cannot be saved", ENDED_WELL],
         ..BOOT
     },
     Scenario {
@@ -584,19 +582,19 @@ const SCENARIOS: &[Scenario] = &[
     Scenario {
         name: "boots without a screen",
         display: Display::None,
-        output: &["There is no screen the kernel can use", "Alisio kernel", "boot complete"],
+        output: &["There is no screen the kernel can use", "Alisio kernel", ENDED_WELL],
         ..BOOT
     },
     Scenario {
         name: "every free page can be used",
         cmdline: "test=all-memory",
-        output: &["self-test: used and freed", "boot complete"],
+        output: &["self-test: used and freed", ENDED_WELL],
         ..BOOT
     },
     Scenario {
         name: "the heap works, also after running out of memory",
         cmdline: "test=heap",
-        output: &["self-test: collections work", "self-test: ran out of memory", "boot complete"],
+        output: &["self-test: collections work", "self-test: ran out of memory", ENDED_WELL],
         ..BOOT
     },
     crash(
@@ -607,7 +605,7 @@ const SCENARIOS: &[Scenario] = &[
     Scenario {
         name: "the kernel lets go of what the loader mapped for the switch",
         cmdline: "test=lower-half",
-        output: &["self-test: the lower half is empty", "boot complete"],
+        output: &["self-test: the lower half is empty", ENDED_WELL],
         ..BOOT
     },
     crash(
@@ -675,7 +673,7 @@ const SCENARIOS: &[Scenario] = &[
             "cpu: Intel(R) Core(TM) i7-8650U CPU @ 1.90GHz, family 6 model 142 stepping 10, microcode 0xf6",
             "cpu features: ",
             "cpu vulnerabilities assumed: spectre-v1 spectre-v2 ",
-            "boot complete",
+            ENDED_WELL,
         ],
         ..BOOT
     },
@@ -684,7 +682,7 @@ const SCENARIOS: &[Scenario] = &[
         cmdline: "test=corrected-error",
         // Bank 2: a valid error, corrected, with an address.
         monitor: Some("mce 0 2 0x9400000000000135 0 0x12345680 0"),
-        output: &["self-test: bank 2, status 0x9400000000000135, address 0x12345680", "boot complete"],
+        output: &["self-test: bank 2, status 0x9400000000000135, address 0x12345680", ENDED_WELL],
         ..BOOT
     },
     Scenario {
@@ -716,7 +714,7 @@ const SCENARIOS: &[Scenario] = &[
     Scenario {
         name: "all CPUs work",
         cmdline: "test=cpus",
-        output: &["CPUs: 4 working, in 4 cores", "self-test: 4 CPUs shared the work", "boot complete"],
+        output: &["CPUs: 4 working, in 4 cores", "self-test: 4 CPUs shared the work", ENDED_WELL],
         output_with_kvm: &["interrupts: x2apic"],
         ..BOOT
     },
@@ -724,21 +722,21 @@ const SCENARIOS: &[Scenario] = &[
         name: "all CPUs work without x2APIC",
         cmdline: "test=cpus",
         cpu: "max,-x2apic",
-        output: &["CPUs: 4 working", "self-test: 4 CPUs shared the work", "boot complete"],
+        output: &["CPUs: 4 working", "self-test: 4 CPUs shared the work", ENDED_WELL],
         ..BOOT
     },
     Scenario {
         name: "a single CPU works",
         cmdline: "test=cpus",
         cpus: "1",
-        output: &["CPUs: 1 working", "self-test: 1 CPUs shared the work", "boot complete"],
+        output: &["CPUs: 1 working", "self-test: 1 CPUs shared the work", ENDED_WELL],
         ..BOOT
     },
     Scenario {
         name: "eight CPUs work, two in each core",
         cmdline: "test=cpus",
         cpus: "8,cores=4,threads=2",
-        output: &["CPUs: 8 working, in 4 cores", "self-test: 8 CPUs shared the work", "boot complete"],
+        output: &["CPUs: 8 working, in 4 cores", "self-test: 8 CPUs shared the work", ENDED_WELL],
         ..BOOT
     },
     Scenario {
@@ -750,7 +748,7 @@ const SCENARIOS: &[Scenario] = &[
             "memory: 245",
             "CPUs: 16 working, in 8 cores",
             "self-test: 16 CPUs shared the work",
-            "boot complete",
+            ENDED_WELL,
         ],
         ..BOOT
     },
@@ -759,7 +757,7 @@ const SCENARIOS: &[Scenario] = &[
         name: "only the CPUs that are there are started, whatever their numbers",
         cmdline: "test=cpus",
         cpus: "5,maxcpus=6,sockets=2,cores=3,threads=1",
-        output: &["CPUs: 5 working", "self-test: 5 CPUs shared the work", "boot complete"],
+        output: &["CPUs: 5 working", "self-test: 5 CPUs shared the work", ENDED_WELL],
         ..BOOT
     },
     Scenario {
@@ -769,7 +767,7 @@ const SCENARIOS: &[Scenario] = &[
             "the CPU with identifier 200 did not start",
             "CPUs: 4 working",
             "self-test: 4 CPUs shared the work",
-            "boot complete",
+            ENDED_WELL,
         ],
         ..BOOT
     },
@@ -782,7 +780,7 @@ const SCENARIOS: &[Scenario] = &[
             "self-test: a thread wakes up in ",
             "self-test: nothing happened while everybody slept",
             "self-test: OutOfMemory after ",
-            "boot complete",
+            ENDED_WELL,
         ],
         ..BOOT
     },
@@ -790,20 +788,20 @@ const SCENARIOS: &[Scenario] = &[
         name: "threads do the same on a single CPU",
         cmdline: "test=threads",
         cpus: "1",
-        output: &["self-test: OutOfMemory after ", "boot complete"],
+        output: &["self-test: OutOfMemory after ", ENDED_WELL],
         ..BOOT
     },
     Scenario {
         name: "threads do the same without TSC-deadline and x2APIC",
         cmdline: "test=threads",
         cpu: "max,-tsc-deadline,-x2apic",
-        output: &["interrupts: xapic", "timer: countdown", "self-test: OutOfMemory after ", "boot complete"],
+        output: &["interrupts: xapic", "timer: countdown", "self-test: OutOfMemory after ", ENDED_WELL],
         ..BOOT
     },
     Scenario {
         name: "threads do not notice when others take their place",
         cmdline: "test=interrupted-threads",
-        output: &["self-test: the registers survived the other threads", "boot complete"],
+        output: &["self-test: the registers survived the other threads", ENDED_WELL],
         ..BOOT
     },
     Scenario {
@@ -812,20 +810,20 @@ const SCENARIOS: &[Scenario] = &[
         output: &[
             "CPUs: 2 are of performance cores, and 2 of efficient ones",
             "self-test: each thread went to the right kind of core",
-            "boot complete",
+            ENDED_WELL,
         ],
         ..BOOT
     },
     Scenario {
         name: "the firmware keeps the thermal sensors of all CPUs, if it uses them",
         cmdline: "test=thermal-sensor",
-        output: &["self-test: the firmware has the thermal sensors of 4 CPUs", "boot complete"],
+        output: &["self-test: the firmware has the thermal sensors of 4 CPUs", ENDED_WELL],
         ..BOOT
     },
     Scenario {
         name: "a CPU with another time is corrected, if it can be",
         cmdline: "test=slow-clock",
-        output: &["CPUs: 4 working", "self-test: 4 CPUs shared the work", "boot complete"],
+        output: &["CPUs: 4 working", "self-test: 4 CPUs shared the work", ENDED_WELL],
         output_with_kvm: &["self-test: the clock of CPU 2 was changed"],
         ..BOOT
     },
@@ -836,7 +834,7 @@ const SCENARIOS: &[Scenario] = &[
             "CPU 2 is not used: its clock is ",
             "CPUs: 3 working",
             "self-test: 3 CPUs shared the work",
-            "boot complete",
+            ENDED_WELL,
         ],
         ..BOOT
     },
@@ -883,7 +881,7 @@ const SCENARIOS: &[Scenario] = &[
     Scenario {
         name: "a 1 ms timer counts right",
         cmdline: "test=timer",
-        output: &["CPUs: 4; controllers for devices: 1", "self-test: the timer is right", "boot complete"],
+        output: &["CPUs: 4; controllers for devices: 1", "self-test: the timer is right", ENDED_WELL],
         output_with_kvm: &["interrupts: x2apic", "timer: tsc-deadline"],
         ..BOOT
     },
@@ -891,7 +889,7 @@ const SCENARIOS: &[Scenario] = &[
         name: "a 1 ms timer counts right without TSC-deadline",
         cmdline: "test=timer",
         cpu: "max,-tsc-deadline",
-        output: &["timer: countdown", "self-test: the timer is right", "boot complete"],
+        output: &["timer: countdown", "self-test: the timer is right", ENDED_WELL],
         output_with_kvm: &["interrupts: x2apic"],
         ..BOOT
     },
@@ -899,7 +897,7 @@ const SCENARIOS: &[Scenario] = &[
         name: "a 1 ms timer counts right without x2APIC",
         cmdline: "test=timer",
         cpu: "max,-x2apic",
-        output: &["interrupts: xapic", "self-test: the timer is right", "boot complete"],
+        output: &["interrupts: xapic", "self-test: the timer is right", ENDED_WELL],
         output_with_kvm: &["timer: tsc-deadline"],
         ..BOOT
     },
@@ -907,7 +905,7 @@ const SCENARIOS: &[Scenario] = &[
     Scenario {
         name: "a timer that is always late is not taken for a broken one",
         cmdline: "test=late-timer",
-        output: &["self-test: a late timer is not a broken one", "boot complete"],
+        output: &["self-test: a late timer is not a broken one", ENDED_WELL],
         ..BOOT
     },
     crash(
@@ -918,25 +916,25 @@ const SCENARIOS: &[Scenario] = &[
     Scenario {
         name: "interrupts do not disturb the code that they interrupt",
         cmdline: "test=interrupted-registers",
-        output: &["self-test: the registers survived", "boot complete"],
+        output: &["self-test: the registers survived", ENDED_WELL],
         ..BOOT
     },
     Scenario {
         name: "interrupts can use the heap",
         cmdline: "test=interrupted-heap",
-        output: &["interrupts used the heap", "boot complete"],
+        output: &["interrupts used the heap", ENDED_WELL],
         ..BOOT
     },
     Scenario {
         name: "devices that the firmware left running are silenced",
         cmdline: "test=noisy-devices",
-        output: &["unexpected interrupt 64", "interrupts from a device, and none after", "boot complete"],
+        output: &["unexpected interrupt 64", "interrupts from a device, and none after", ENDED_WELL],
         ..BOOT
     },
     Scenario {
         name: "an unexpected interrupt is reported and ignored",
         cmdline: "test=unexpected-interrupt",
-        output: &["unexpected interrupt 64", "unexpected interrupt 254", "boot complete"],
+        output: &["unexpected interrupt 64", "unexpected interrupt 254", ENDED_WELL],
         ..BOOT
     },
     Scenario {
@@ -1008,7 +1006,7 @@ const SCENARIOS: &[Scenario] = &[
             "\na line KERNEL PANIC: that looks  [like two",
             "\nboth halves",
             "self-test: every wrong call got its answer",
-            "boot complete",
+            ENDED_WELL,
         ],
         output_when_emulated: &["cleared buffers, ibrs at every entry, barrier between programs"],
         ..PROGRAM
@@ -1018,7 +1016,7 @@ const SCENARIOS: &[Scenario] = &[
         kernel: Kernel::Release,
         end: End::TextSeen,
         output: &[
-            "boot complete",
+            ENDED_WELL,
             "probe: hello from the test program, which without permission gets Err(Error(4))",
         ],
         ..PROGRAM
@@ -1026,7 +1024,7 @@ const SCENARIOS: &[Scenario] = &[
     Scenario {
         name: "programs are told what they do wrong, with the kernel in sight",
         cmdline: "test=program-calls protection=none",
-        output: &["protection: none", "self-test: every wrong call got its answer", "boot complete"],
+        output: &["protection: none", "self-test: every wrong call got its answer", ENDED_WELL],
         ..PROGRAM
     },
     Scenario {
@@ -1051,13 +1049,13 @@ const SCENARIOS: &[Scenario] = &[
     Scenario {
         name: "what a program does wrong ends only the program, with the kernel hidden",
         cmdline: "test=program-faults protection=all",
-        output: &["self-test: every fault ended the program, and nothing else", "boot complete"],
+        output: &["self-test: every fault ended the program, and nothing else", ENDED_WELL],
         ..PROGRAM
     },
     Scenario {
         name: "what a program does wrong ends only the program, with the kernel in sight",
         cmdline: "test=program-faults protection=none",
-        output: &["self-test: every fault ended the program, and nothing else", "boot complete"],
+        output: &["self-test: every fault ended the program, and nothing else", ENDED_WELL],
         ..PROGRAM
     },
     Scenario {
@@ -1092,14 +1090,14 @@ const SCENARIOS: &[Scenario] = &[
             " meltdown ",
             "protection: hidden kernel, cleared buffers",
             "self-test: a program with ",
-            "boot complete",
+            ENDED_WELL,
         ],
         ..PROGRAM
     },
     Scenario {
         name: "programs give back their memory, and there may not be enough",
         cmdline: "test=program-memory",
-        output: &["self-test: a program needs ", "boot complete"],
+        output: &["self-test: a program needs ", ENDED_WELL],
         ..PROGRAM
     },
     Scenario {
@@ -1117,37 +1115,37 @@ const SCENARIOS: &[Scenario] = &[
     Scenario {
         name: "calls with random numbers do nothing wrong, with the kernel hidden",
         cmdline: "test=program-random protection=all",
-        output: &["self-test: calls without any sense did nothing wrong", "boot complete"],
+        output: &["self-test: calls without any sense did nothing wrong", ENDED_WELL],
         ..PROGRAM
     },
     Scenario {
         name: "calls with random numbers do nothing wrong, with the kernel in sight",
         cmdline: "test=program-random protection=none",
-        output: &["self-test: calls without any sense did nothing wrong", "boot complete"],
+        output: &["self-test: calls without any sense did nothing wrong", ENDED_WELL],
         ..PROGRAM
     },
     Scenario {
         name: "memory that was removed cannot be used from any CPU, with the kernel hidden",
         cmdline: "test=program-remove protection=all",
-        output: &["self-test: nobody could use the memory that was removed", "boot complete"],
+        output: &["self-test: nobody could use the memory that was removed", ENDED_WELL],
         ..PROGRAM
     },
     Scenario {
         name: "memory that was removed cannot be used from any CPU, with the kernel in sight",
         cmdline: "test=program-remove protection=none",
-        output: &["self-test: nobody could use the memory that was removed", "boot complete"],
+        output: &["self-test: nobody could use the memory that was removed", ENDED_WELL],
         ..PROGRAM
     },
     Scenario {
         name: "programs with several threads can be ended at any moment, with the kernel hidden",
         cmdline: "test=program-storm protection=all",
-        output: &["self-test: programs could be ended at any moment", "boot complete"],
+        output: &["self-test: programs could be ended at any moment", ENDED_WELL],
         ..PROGRAM
     },
     Scenario {
         name: "programs with several threads can be ended at any moment, with the kernel in sight",
         cmdline: "test=program-storm protection=none",
-        output: &["self-test: programs could be ended at any moment", "boot complete"],
+        output: &["self-test: programs could be ended at any moment", ENDED_WELL],
         ..PROGRAM
     },
     Scenario {
@@ -1433,7 +1431,7 @@ const SCENARIOS: &[Scenario] = &[
             IOMMU,
             " 1234:11e8 00ff00 does not stop, but it cannot use any memory: nobody can drive it any more",
             "self-test: the device that did not stop wrote nothing else",
-            "boot complete",
+            ENDED_WELL,
         ],
         ..DRIVERS
     },
@@ -1462,7 +1460,7 @@ const SCENARIOS: &[Scenario] = &[
             "probe: broken failed with exception 14, so it starts again in 10.0 s",
             "probe: self-test: nothing was left of the services",
             "self-test: services left nothing behind",
-            "boot complete",
+            ENDED_WELL,
         ],
         ..PROGRAM
     },
@@ -1474,7 +1472,7 @@ const SCENARIOS: &[Scenario] = &[
             "probe: b12 failed with exception 14, and it will not start again",
             "probe: self-test: nothing was left of the services",
             "self-test: services left nothing behind",
-            "boot complete",
+            ENDED_WELL,
         ],
         ..PROGRAM
     },
@@ -1487,20 +1485,20 @@ const SCENARIOS: &[Scenario] = &[
             "probe: self-test: somebody asked, ",
             "probe: self-test: it has the mutex, ",
             "probe: self-test: whoever makes others wait has what it needs",
-            "boot complete",
+            ENDED_WELL,
         ],
         ..PROGRAM
     },
     Scenario {
         name: "several threads can change the memory of a program at once",
         cmdline: "test=program-space",
-        output: &["self-test: the tables are always what the kernel believes", "boot complete"],
+        output: &["self-test: the tables are always what the kernel believes", ENDED_WELL],
         ..PROGRAM
     },
     Scenario {
         name: "programs that take all the memory leave some for the kernel",
         cmdline: "test=program-hoard",
-        output: &["self-test: a program has ", "pages were left for the kernel", "boot complete"],
+        output: &["self-test: a program has ", "pages were left for the kernel", ENDED_WELL],
         ..PROGRAM
     },
     Scenario {
@@ -1529,14 +1527,14 @@ const SCENARIOS: &[Scenario] = &[
 const PROGRAMS_APART: &[&str] = &[
     "self-test: no program noticed the others nor the kernel",
     "self-test: the kernel never uses the stack of a program",
-    "boot complete",
+    ENDED_WELL,
 ];
 
 const OBJECTS_DONE: &[&str] = &[
     "self-test: objects only do what they are asked for by whoever can",
     " failed: write to unmapped memory at 0x50000000",
     "self-test: the memory of all the objects came back",
-    "boot complete",
+    ENDED_WELL,
 ];
 
 /// Runs the scenarios whose name contains `filter`.
@@ -1849,7 +1847,7 @@ pub fn boot_release(times: usize) -> Result<Vec<String>, String> {
     let boot = |_| {
         let monitor = MonitorSocket::new();
         let machine = qemu::with_serial(qemu::machine(&disk, &variables, &hardware)?, &monitor);
-        let watch = Watch { stop_at: Some("boot complete"), ..Watch::default() };
+        let watch = Watch { stop_at: Some(ENDED_WELL), ..Watch::default() };
         match qemu::supervise(machine, watch, TIME_LIMIT) {
             (End::TextSeen, output) => Ok(output),
             (end, output) => Err(format!("ended with {end:?}\n{}", shorten(output.trim()))),

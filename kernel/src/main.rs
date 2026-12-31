@@ -38,6 +38,7 @@ use core::fmt;
 
 use alisio_abi::boot::{BootInfo, DIRECT_MAP_BASE, MemoryRegion, PhysSlice};
 use alisio_abi::crash_log::Reason;
+use alisio_abi::program::RESTART;
 use alisio_abi::qemu::{EXIT_FAILURE, EXIT_SUCCESS};
 use alisio_arch::{cpu, machine_check, qemu};
 use alisio_kcore::acpi::ResetRegister;
@@ -159,10 +160,14 @@ extern "sysv64" fn kernel_main(boot_info: *const BootInfo) -> ! {
     let programs = unsafe { [info.first_program, info.other_programs].map(|file| from_loader::<u8>(file)) };
     let times = [info.loader_start, kernel_start];
     let first = threads::spawn(Importance::Normal, move || {
-        let went_well = first_thread(programs, times, notes);
-        qemu::exit(if went_well { EXIT_SUCCESS } else { EXIT_FAILURE });
+        let next = first_thread(programs, times, notes);
+        let has_failed = next == Next::Failed;
+        qemu::exit(if has_failed { EXIT_FAILURE } else { EXIT_SUCCESS });
         if wants_log {
-            crash::end_with_log(if went_well { Reason::Requested } else { Reason::Crash });
+            crash::end_with_log(if has_failed { Reason::Crash } else { Reason::Requested });
+        }
+        if next == Next::Restart {
+            restart::now();
         }
         println!("Hold the power button for 10 seconds to turn the computer off.");
     });
@@ -178,14 +183,23 @@ const COMMIT: &str = match option_env!("ALISIO_COMMIT") {
     None => "dev",
 };
 
+/// What there is to do when nothing runs any more.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Next {
+    Nothing,
+    /// Somebody has asked for it.
+    Restart,
+    /// The first program could not even start.
+    Failed,
+}
+
 /// `first` is the file with the first program, and `others` the archive that it gets. After them
 /// are what the clock said when the loader and the kernel started, and what the loader had to tell.
-/// Returns whether all went well.
 fn first_thread(
     [first, others]: [&'static [u8]; 2],
     [loader_start, kernel_start]: [u64; 2],
     loader_notes: &str,
-) -> bool {
+) -> Next {
     #[cfg(feature = "qemu")]
     selftest::run_with_threads(first, others);
 
@@ -201,19 +215,20 @@ fn first_thread(
         Err(e) => {
             println!("ALISIO CANNOT START: \\ALISIO\\INIT.ELF cannot run: {e}");
             println!("Copy the system to the USB drive again.");
-            return false;
+            return Next::Failed;
         }
     };
-    if !matches!(ending, Ending::Exit(0)) {
-        crash::first_program_ended(&ending);
-    }
-    println!("init {ending}");
+    let (next, plan) = match ending {
+        Ending::Exit(0) => (Next::Nothing, "there is nothing else to do"),
+        Ending::Exit(RESTART) => (Next::Restart, "the computer restarts"),
+        _ => crash::first_program_ended(&ending),
+    };
     let [threads, waits] = [threads::waited(), waits::waited()].map(time::microseconds);
     println!("measured: thread lock {threads} us, wait lock {waits} us");
     // Again: a photo of the screen only has the end.
     println!("{loader_notes}");
-    println!("{NAME} {VERSION} ({COMMIT}): boot complete, nothing else to do yet");
-    true
+    println!("{NAME} {VERSION} ({COMMIT}): all went well, and {plan}");
+    next
 }
 
 /// # Safety

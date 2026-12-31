@@ -124,6 +124,7 @@ fn check_that_nothing_accepts(handle: Handle, expected: Error) {
         (READ_PORT, [number, 0, 0, 0, 0, 0]),
         (WRITE_PORT, [number, 0, 0, 0, 0, 0]),
         (READ_LOG, [number, 0, letter, 0, 0, 0]),
+        (LOOK_AT_MACHINE, [number, ALL_MEMORY, 0, 0, 0, 0]),
     ] {
         let can_be_nobody = [WAKE, REQUEUE, CREATE_MEMORY, CREATE_SPACE, CREATE_GROUP, LOOK_AT_GROUP];
         if can_be_nobody.contains(&call_number) && number == 0 {
