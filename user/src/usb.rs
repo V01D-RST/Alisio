@@ -54,4 +54,4 @@ impl Speed {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

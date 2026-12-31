@@ -12,7 +12,7 @@ use crate::devices::Identity;
 
 mod gadgets;
 mod loans;
-mod model;
+pub mod model;
 
 use gadgets::{Answer, Gadget};
 use model::{Firmware, MS, Traits, World};
