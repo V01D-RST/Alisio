@@ -103,6 +103,8 @@ Todo lo anterior, en la tarea 11. En QEMU, con cada disco comprobado byte a byte
   Algunos USB baratos no lo cumplen, y desde aquí no se puede saber.
 - Un corte de luz puede dejar unos pocos KiB ocupados que no son de ningún archivo. Windows y `fsck.fat` los recuperan.
 - Los archivos llevan la fecha 1-1-1980: el sistema todavía no sabe qué día es.
+- **Se empieza a guardar 2 o 3 segundos después de arrancar**, cuando ya se sabe qué USB hay. Entonces se guarda todo desde el principio,
+  pero si el equipo se apaga o se reinicia antes, ese arranque no deja archivo.
 - Un USB que aparece y desaparece cada menos de dos segundos retrasa la decisión de `init` mientras lo haga.
 - Si alguien cambia un USB por una copia exacta en los segundos que pasan entre el cargador y `usb`, no se nota.
 - Un USB que se atasca puede dejar parada hasta 30 s cada orden suya. No afecta a los demás dispositivos.

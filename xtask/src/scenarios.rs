@@ -1007,10 +1007,16 @@ const SCENARIOS: &[Scenario] = &[
         kernel: Kernel::Release,
         display: Display::FullHd,
         on_screen: true,
+        // Whoever types this is not as fast as a machine: the log is already being saved.
+        typed: &[
+            ("log-saver: the log is saved in ", "medir{ret}"),
+            ("shell: measure ended with code 0", "reiniciar{ret}"),
+        ],
         end: End::TextSeen,
-        // What somebody sees after a test on a laptop. The rest is in the codes.
+        // What somebody sees after a test on a laptop: the last ten lines. The rest is in the codes.
         output: &[
-            "shell/measure: measured: full switch ",
+            "log-saver: this is the last thing that is saved here",
+            "init: everything has ended",
             "measured: thread lock ",
             "Alisio kernel",
             ENDED_WELL,

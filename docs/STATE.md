@@ -260,8 +260,8 @@ ellos, el intérprete de órdenes y las pruebas de carga. En el HP y el MSI no s
   - Ninguna prueba nota que un programa gaste CPU sin hacer nada útil: nadie mide lo que gasta cada uno. Se podrá cuando `programas` lo
     enseñe.
 - **Registro en el USB:** 1 MiB por arranque y 999 archivos. Con el USB lleno no se guarda, y el registro lo dice: hay que borrar los antiguos
-  desde otro equipo. Un corte puede llevarse el último segundo. Llevan la fecha 1-1-1980. Depende de que el USB no mienta cuando dice que ha
-  guardado algo.
+  desde otro equipo. Un corte puede llevarse el último segundo, y si llega en los 2 o 3 primeros, ese arranque no deja archivo. Llevan la
+  fecha 1-1-1980. Depende de que el USB no mienta cuando dice que ha guardado algo.
 - Los archivos del USB no llevan suma de comprobación: uno cortado se detecta, pero un byte cambiado, no siempre.
 - **Objetos:**
   - La memoria se reserva entera al crearla, no al usarla, y cada objeto tiene como mucho 1 GiB.
@@ -321,9 +321,10 @@ ellos, el intérprete de órdenes y las pruebas de carga. En el HP y el MSI no s
 
 ## Siguiente paso
 
-La undécima de las [tareas de la fase 2](fase-2-tareas.md), [#49](https://github.com/V01D-RST/Alisio/issues/49): almacenamiento USB y FAT32,
-para guardar el registro sin reiniciar. Las diez primeras están hechas, a falta de lo que diga el Lenovo en la prueba 2 (tarea 13) sobre los
-candados, el registro ([#38](https://github.com/V01D-RST/Alisio/issues/38)), la IOMMU, el teclado, el intérprete y el USB.
+La duodécima de las [tareas de la fase 2](fase-2-tareas.md), [#50](https://github.com/V01D-RST/Alisio/issues/50): discos NVMe, solo para leer.
+Trae también los anillos de la [0013](adr/0013-servicios.md). Las once primeras están hechas, a falta de lo que diga el Lenovo en la prueba 2
+(tarea 13) sobre los candados, el registro ([#38](https://github.com/V01D-RST/Alisio/issues/38)), la IOMMU, el teclado, el intérprete, el USB
+y los discos USB.
 
 Las siguientes versiones las publica el usuario con un [flujo de GitHub Actions](pruebas/README.md). Su último paso, crear la versión,
 está sin probar hasta que lo lance por primera vez.
