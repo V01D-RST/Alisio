@@ -683,6 +683,15 @@ fn a_controller_that_fails_says_so() {
 }
 
 #[test]
+fn if_something_that_happened_is_lost_nothing_is_right_any_more() {
+    let world: &World = Box::leak(Box::new(World::new(Traits::default(), 1)));
+    let bus = begin(world, FAR).expect("it starts");
+    world.lose_an_event();
+    bus.turn(pin!([(); TASKS].map(|()| bus.work())));
+    assert_eq!(bus.failure(), Some(Failure::Refused("write what happens", Code(21))));
+}
+
+#[test]
 fn a_controller_that_cannot_be_used_is_refused() {
     let start = |traits, start| {
         let world: &World = Box::leak(Box::new(World::new(traits, 1)));

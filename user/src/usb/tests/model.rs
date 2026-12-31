@@ -404,6 +404,11 @@ impl World {
         self.inner().nodes[node].resets
     }
 
+    /// It had nowhere to write something, and says so in the place that it keeps for that (section 4.9.4).
+    pub fn lose_an_event(&self) {
+        self.inner().say([0, 0, 21 << 24, 37 << 10]);
+    }
+
     /// How many devices it knows.
     pub fn slots(&self) -> usize {
         self.inner().slots.iter().filter(|slot| slot.state != 0).count()
@@ -1242,6 +1247,9 @@ impl Inner {
         self.note(format_args!("no more slot {slot}"));
         let is_busy = self.slots[slot].pipes.iter().any(|pipe| pipe.state == 1 && pipe.going.is_some());
         assert!(!is_busy, "it is still doing something");
+        // The manual does not say this, but the controller needs the hub to stop talking to the others.
+        let translator = |other: &Slot| other.output.as_ref().map(|(_, words)| words[2] as usize & 0xff);
+        assert!(!self.slots.iter().any(|other| translator(other) == Some(slot)), "others need that hub");
         self.slots[slot] = Slot::default();
         1
     }

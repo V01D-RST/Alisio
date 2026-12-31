@@ -317,6 +317,13 @@ mod tests {
         let new = read(&[&START, &KEYBOARD, &[7, 5, 0x81, 3, 0, 0x14, 4]], Speed::High);
         let endpoint = new.endpoints[0].expect("it is there");
         assert_eq!((endpoint.max_packet, endpoint.burst, endpoint.payload), (1024, 2, 3072));
+        // For the others those bits mean nothing.
+        for (bytes, speed) in
+            [([7, 5, 0x81, 3, 8, 0x10, 4], Speed::Full), ([7, 5, 0x81, 2, 0, 0x12, 4], Speed::High)]
+        {
+            let endpoint = read(&[&START, &DISK, &bytes], speed).endpoints[0].expect("it is there");
+            assert_eq!(endpoint.burst, 0);
+        }
     }
 
     #[test]
