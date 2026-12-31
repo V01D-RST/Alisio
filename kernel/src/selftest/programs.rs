@@ -19,8 +19,8 @@ use alisio_kcore::exception::Exception;
 use alisio_kcore::scheduler::Importance::Normal;
 use alisio_paging::{LARGE_PAGE_SIZE, Page, find, for_each_page};
 
-use super::FROM_DEVICES;
 use super::threads::pages_left;
+use super::{FAULTS, FROM_DEVICES};
 use crate::accounts;
 use crate::console::println;
 use crate::devices::Device;
@@ -44,7 +44,13 @@ pub fn run(test: &str, file: &'static [u8], others: &'static [u8]) {
         "device-services-with-mistakes" => return drivers(file, others, 5),
         // Nobody can drive it a second time.
         "device-that-is-contained" => return drive(file, others, 6),
-        "device-with-needs" => return drivers(file, others, 7),
+        "device-with-needs" => {
+            // It goes on after its driver has ended.
+            drive(file, others, 7);
+            threads::sleep(500_000);
+            assert_eq!(FAULTS.load(Ordering::Relaxed), 0);
+            return println!("self-test: nothing that a device needed was blocked");
+        }
         "device-behind-an-old-bridge" => return drivers(file, others, 8),
         "device-that-does-not-stop" => return drive(file, others, 1),
         "calls" => calls,

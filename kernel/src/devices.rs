@@ -452,6 +452,8 @@ impl Culprit {
     /// Tells what it tried, and that it could not. If it was for a driver, it ends: it is wrong, or its
     /// device is.
     pub fn answer_for(&self, Fault { attempt, reason, .. }: Fault) {
+        #[cfg(feature = "qemu")]
+        crate::selftest::FAULTS.fetch_add(1, Ordering::Relaxed);
         /// Without a driver to end, it could go on for ever.
         const MOST: u32 = 20;
         static TOLD: AtomicU32 = AtomicU32::new(0);

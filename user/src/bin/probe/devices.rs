@@ -83,7 +83,7 @@ enum Mistake {
     WritesTooMuch,
     /// Where nothing can be lent.
     WritesTooFar,
-    /// With a number that nobody has. This one and the next one are of the network card: QEMU does not know
+    /// With a number that nobody has any more. This one and the next one are of the network card: QEMU does not know
     /// who has sent an interrupt that is written as a copy.
     Interrupts,
     InterruptsAsAnother,
@@ -332,6 +332,7 @@ impl Test<'_> {
         let witness = self.start(&another, SHARES, given);
         let mut address = Letter::EMPTY;
         receive(witness.channel.get(), &mut address, soon()).expect("it says where the device sees it");
+        self.run(&card, CARD);
         for (mistake, number) in MISTAKES.into_iter().zip(MISTAKEN..) {
             let (mut given, ..) = self.for_copying();
             let to_lend = copy(memory.get(), first_rights::MEMORY).expect("it can be copied");
@@ -403,13 +404,17 @@ pub fn drive(what: u64, channel: Handle) {
         SHARES => share(&own, device, channel),
         READS_WHAT_IT_NEEDS => {
             let edu = Edu::new(device, own.space).expect("nobody else has it");
-            // SAFETY: the device can see it, and nothing changes.
-            unsafe { edu.copy(NEEDED_BY_DEVICE.start, false) };
+            // SAFETY: the device can see it, even when this has ended, and nothing changes.
+            unsafe {
+                edu.copy(NEEDED_BY_DEVICE.start, false);
+                edu.start_copy(NEEDED_BY_DEVICE.start, false);
+            }
         }
         MISTAKEN..AT_ONCE => match MISTAKES[(what - MISTAKEN) as usize] {
             // The first one that the kernel gives.
             Mistake::InterruptsAsAnother => interrupt_as(&own, device, 48),
-            Mistake::Interrupts => interrupt_as(&own, device, 200),
+            // The last driver of this device used it, besides others.
+            Mistake::Interrupts => interrupt_as(&own, device, 55),
             how => be_mistaken(&own, device, channel, how),
         },
         AT_ONCE.. => do_anything(&own, device, what - AT_ONCE),
@@ -613,6 +618,9 @@ fn drive_badly(own: &Own, device: Handle) {
     let all = addresses;
     assert!(all[..4].iter().all(|address| *address != 0 && address.is_multiple_of(PAGE)) && all[4] == 0);
     assert!((0..4).all(|index| !all[..index].contains(&all[index])));
+    // They can be used again.
+    assert_eq!(lend(memory.get(), 0, 4 * PAGE, RW, list), Ok(()));
+    assert_eq!(addresses, all);
     lend_a_part(own, &edu);
 
     // The copies of this program do not have them.

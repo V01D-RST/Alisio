@@ -354,8 +354,8 @@ impl Domain {
     /// No device sees it any more. What it had lent can be used for something else.
     pub fn end(&self) {
         let Some(seen) = self.seen.lock().take() else { return };
-        seen.tables.free(&mut self.unit.ram.clone());
         self.unit.registers.lock().leave_domain(self.number);
+        seen.tables.free(&mut self.unit.ram.clone());
     }
 }
 

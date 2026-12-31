@@ -618,6 +618,19 @@ fn a_unit_that_does_not_understand_stops_the_system() {
 }
 
 #[test]
+#[should_panic(expected = "0100 still sees that")]
+fn nothing_that_a_device_sees_is_given_to_another() {
+    let model = Model::all().remove(0);
+    let mut ram = model.ram.clone();
+    let mut unit = started(&model);
+    let (first, _) = lend(&mut unit, &mut ram, NETWORK, 0x10_0000, &[0x5000]);
+    let (second, _) = lend(&mut unit, &mut ram, DISK, 0x10_0000, &[0x6000]);
+    unit.hide(NETWORK);
+    unit.leave_domain(first);
+    unit.leave_domain(second);
+}
+
+#[test]
 #[should_panic(expected = "there is something at 0x100000")]
 fn two_things_are_never_in_the_same_place() {
     let mut ram = Ram::new(true, 10);

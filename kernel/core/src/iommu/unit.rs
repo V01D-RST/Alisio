@@ -435,9 +435,19 @@ impl<R: Registers, M: Memory> Unit<R, M> {
         self.domains[usize::from(number / 64)] >> (number % 64) & 1 != 0
     }
 
-    /// No device can be using it.
-    pub fn leave_domain(&mut self, Domain(number): Domain) {
+    /// After this, its tables can be used for something else. If a device still saw them, it could write in any
+    /// memory, so the system stops.
+    pub fn leave_domain(&mut self, domain: Domain) {
+        const PRESENT: u64 = 1 << 0;
+        let Domain(number) = domain;
         assert!(self.has_domain(number));
+        let buses = (0..=u8::MAX).map(|bus| u16::from(bus) << 8).filter(|bus| self.entry_of(*bus).is_some());
+        for source in buses.flat_map(|bus| bus..=bus | 0xff) {
+            let entry = self.entry_of(source).expect("the bus has a table");
+            let sees_it = self.memory.read(entry) & PRESENT != 0
+                && self.memory.read(entry + 8) >> 8 & 0xffff == number.into();
+            assert!(!sees_it, "{source:04x} still sees that");
+        }
         self.domains[usize::from(number / 64)] &= !(1 << (number % 64));
     }
 

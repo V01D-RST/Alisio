@@ -77,11 +77,16 @@ fn is_running(test: &str) -> bool {
 /// How many times devices have interrupted.
 pub static FROM_DEVICES: AtomicUsize = AtomicUsize::new(0);
 
+/// How many times the IOMMU has told something.
+pub static FAULTS: AtomicUsize = AtomicUsize::new(0);
+
 /// What a device does with what is written in its configuration. One that is broken goes on using the RAM.
 pub fn disobeyed(offset: u16, value: u32) -> u32 {
     const COMMAND: u16 = 4;
-    let tests = ["program-device-that-does-not-stop", "program-device-that-is-contained"];
-    let is_broken = offset == COMMAND && tests.into_iter().any(is_running);
+    let tests = ["that-does-not-stop", "that-is-contained", "with-needs"];
+    let is_broken =
+        |test: &str| test.strip_prefix("program-device-").is_some_and(|rest| tests.contains(&rest));
+    let is_broken = offset == COMMAND && TEST.get().copied().flatten().is_some_and(is_broken);
     if is_broken { value | alisio_kcore::pci::COMMAND_MASTER } else { value }
 }
 

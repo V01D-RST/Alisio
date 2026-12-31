@@ -183,7 +183,7 @@ const MISTAKES: &[&str] = &[
     IOMMU,
     "tried to write at 0x4000000, and it cannot",
     "tried to read at 0x4000000, and it cannot",
-    "IOMMU: 01:00.0 8086:10c9 020000 tried to send the interrupt 200, and it cannot (reason 0x22)",
+    "IOMMU: 01:00.0 8086:10c9 020000 tried to send the interrupt 55, and it cannot (reason 0x22)",
     "IOMMU: 01:00.0 8086:10c9 020000 tried to send the interrupt 48, and it cannot (reason 0x26)",
     "self-test: no device did anything that it could not do",
     "self-test: drivers left nothing behind",
@@ -1276,7 +1276,7 @@ const SCENARIOS: &[Scenario] = &[
             IOMMU,
             "IOMMU: 00:03.0 does not get 2000000..2100000, which the firmware says that it needs",
             "self-test: the device reached what it always needs",
-            "self-test: drivers left nothing behind",
+            "self-test: nothing that a device needed was blocked",
         ],
         ..DRIVERS
     },
