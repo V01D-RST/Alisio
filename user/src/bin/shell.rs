@@ -19,6 +19,7 @@ use system::names::Name;
 use system::programs::{ARCHIVE_ADDRESS, Ending, Limits, PLACE, Starter};
 use system::server::Order as FromInit;
 use system::shell::{Order, parse, spanish};
+use system::text::Pieces;
 use system::threads::{self, Team};
 use system::waits::{after, on, wait_any};
 
@@ -50,7 +51,7 @@ fn main(_: u64, channel: Handle) -> u32 {
     let mut shell = Shell {
         init: Init::new(own.find(INIT).expect("it is in the table")),
         children: Children::new(starter, &own, &[LOG_SERVICE]),
-        out: Out::new(console),
+        out: Pieces::new(Screen(Console::new(console))),
     };
     shell.out.say(spanish::WELCOME);
     shell.out.flush();
@@ -100,7 +101,8 @@ fn read_lines(own: threads::Own) {
 struct Shell {
     init: Init,
     children: Children<'static>,
-    out: Out,
+    /// What this says goes to the console in pieces, not in letters.
+    out: Pieces<2048, Screen>,
 }
 
 impl Shell {
@@ -202,42 +204,12 @@ fn describe(running: &Running) -> requests::Program {
     requests::Program { name, state: State::Running, starts: 1, memory, threads, limits }
 }
 
-/// What this says. It goes to the console in pieces, not in letters.
-struct Out {
-    console: Console,
-    text: [u8; 2048],
-    len: usize,
-}
+struct Screen(Console);
 
-impl Out {
-    fn new(console: Handle) -> Self {
-        Self { console: Console::new(console), text: [0; _], len: 0 }
-    }
-
-    fn say(&mut self, text: &str) {
-        _ = fmt::Write::write_str(self, text);
-    }
-
-    fn flush(&mut self) {
+impl fmt::Write for Screen {
+    fn write_str(&mut self, text: &str) -> fmt::Result {
         /// Nobody waits for a console that does not do its work.
         const LONGEST_WAIT: u64 = 3_000_000_000;
-        let text = str::from_utf8(&self.text[..self.len]).expect("it only has whole texts");
-        _ = self.console.write(text, after(LONGEST_WAIT));
-        self.len = 0;
-    }
-}
-
-impl fmt::Write for Out {
-    fn write_str(&mut self, mut text: &str) -> fmt::Result {
-        while !text.is_empty() {
-            let part;
-            (part, text) = text.split_at(text.floor_char_boundary(self.text.len() - self.len));
-            self.text[self.len..self.len + part.len()].copy_from_slice(part.as_bytes());
-            self.len += part.len();
-            if !text.is_empty() {
-                self.flush();
-            }
-        }
-        Ok(())
+        self.0.write(text, after(LONGEST_WAIT)).map_err(|_| fmt::Error)
     }
 }

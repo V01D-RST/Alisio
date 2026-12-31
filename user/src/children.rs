@@ -83,6 +83,7 @@ impl<'a> Children<'a> {
             .iter()
             .filter_map(|name| own.find(*name).map(|door| Shared { name: *name, door, connection: None }));
         let services = array::from_fn(|_| found.next());
+        assert!(found.next().is_none(), "there is no room for so many services");
         Self { starter, archive: own.archive, services, all: array::from_fn(|_| None) }
     }
 

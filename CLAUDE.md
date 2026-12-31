@@ -29,7 +29,7 @@ cargo xtask check       # formato, avisos, pruebas unitarias y escenarios de QEM
 cargo xtask test        # igual, sin formato ni avisos
 cargo xtask boot        # solo los escenarios de QEMU; `boot crash` elige los que tengan ese texto en el nombre
 cargo xtask measure     # mide el rendimiento y guarda una fila en docs/rendimiento
-cargo xtask run         # arranca una vez y muestra el puerto serie; `run test=null` provoca un fallo
+cargo xtask run         # arranca una vez, teclea `medir` y `reiniciar`, y muestra el puerto serie; `run test=null` provoca un fallo
 cargo fmt --all
 pwsh -NoProfile -File tools/hwinfo/tests/Test-HardwareInventory.ps1
 ```
@@ -48,12 +48,17 @@ pwsh -NoProfile -File tools/hwinfo/tests/Test-HardwareInventory.ps1
   con `xtask/src/codes.rs`.
 - `boot/`: lógica probada en `lib.rs`; lo que toca el firmware, en `main.rs`, `firmware.rs` y `uefi.rs`.
 - `abi/src/program.rs`: contrato entre kernel y programas. `user/`: la biblioteca del sistema, `init` (el primer programa), el servicio
-  `log`, `measure` (las medidas), y los de las pruebas: `probe`, con un módulo por tema, y `adder`. Los permisos de cualquier ejecutable los
-  comprueba `libs/elf/src/image.rs`.
+  `log`, `console`, `keyboard`, `shell`, `measure` (las medidas), y los de las pruebas: `probe`, con un módulo por tema, y `adder`. Los
+  permisos de cualquier ejecutable los comprueba `libs/elf/src/image.rs`.
 - Servicios (ADR 0013): `user/src/services.rs` es la tabla de `init`, y `manager.rs`, quien los arranca, vigila y cierra. Un programa sabe
   qué puede usar por los nombres de `birth.rs`. Para pedir algo, `doors.rs`; para atender, `server.rs`, que no se fía de los clientes. Se
   escribe con `log!`, que en las pruebas también funciona sin permiso; quien lo enseña lo sigue con `log/follow.rs`. Se prueban con
   `probe/services.rs`.
+- Intérprete de órdenes (ADR 0017): `user/src/bin/shell.rs`. Qué entiende, en `shell.rs`, y todo lo que dice, en `shell/spanish.rs`. Lo que
+  se le puede pedir a `init`, en `manager/requests.rs`; solo a quien la tabla da permiso con `asks_init`. El sistema se reinicia cuando
+  `init` termina con `RESTART`. Un programa que arranca otros usa `children.rs`, y para uno solo, `programs::start_one`; los servicios los
+  conocen por una presentación (`server.rs`): quién es un cliente se comprueba con `Client::is`, nunca por su nombre. Pruebas:
+  `probe/family.rs` y `probe/requests.rs`.
 - Drivers (ADR 0014): `kernel/src/devices.rs` da un dispositivo a un programa y lo para cuando termina; `devices/interrupts.rs`, sus avisos.
   Lo que dice la especificación de PCIe está en `kernel/core/src/pci/`, y se prueba allí con dispositivos simulados. Desde un programa,
   `user/src/devices.rs`, que explica **en qué orden arranca un driver**. Quién lleva cada dispositivo lo dice el campo `drives` de la tabla
@@ -64,7 +69,8 @@ pwsh -NoProfile -File tools/hwinfo/tests/Test-HardwareInventory.ps1
   equipo. Mientras un programa tiene la pantalla, el kernel no la toca, salvo si falla (`console.rs`).
 - Consola: `user/src/console.rs` es lo que se le puede pedir; `console/desk.rs`, quién recibe cada línea, y `spanish.rs`, `typing.rs` y
   `line.rs`, de las teclas al texto. El driver, en `user/src/keyboard/`, probado con un controlador simulado más estricto que QEMU.
-  Escenarios que teclean, con `typed`: `cargo xtask boot keyboard`; qué teclas pulsa QEMU para cada letra, en `xtask/src/keyboard.rs`.
+  Escenarios que teclean, con `typed`: `cargo xtask boot keyboard`; qué teclas pulsa QEMU para cada letra, en `xtask/src/keyboard.rs`. Todos
+  los que usan `init` tienen que pedir el reinicio para acabar; si no dicen otra cosa, teclean `medir` y `reiniciar`.
 - La pila de un programa es de 64 KiB y no hay montón: lo grande va en un `static`, como `desk::Memory`.
 - IOMMU (ADR 0014): `kernel/src/iommu.rs` dice qué ve cada dispositivo; cómo se le ordena, en `kernel/core/src/iommu/`, que se prueba con la
   unidad simulada de `tests/model.rs`. Es más estricta que QEMU: lo que el manual exija y QEMU no compruebe, añadirlo allí. `iommu=off` en
@@ -112,7 +118,8 @@ pwsh -NoProfile -File tools/hwinfo/tests/Test-HardwareInventory.ps1
 - `kernel/core/`: lógica sin hardware, con pruebas. `kernel/arch/x86_64/`: instrucciones y puertos.
 - `libs/text/`: la fuente, dibujada a mano en `font.txt`, y la terminal, que solo dibuja lo que cambia. Los usan el kernel, la consola y
   `xtask`, que lee así las capturas de pantalla. Quedan en `target/alisio/*.ppm`.
-- `user/src/bin/measure` y `xtask/src/measure.rs`: las medidas. Una nueva se explica en `docs/rendimiento/README.md`.
+- `user/src/bin/measure` y `xtask/src/measure.rs`: las medidas. El programa lo arranca la orden `medir`. Una nueva se explica en
+  `docs/rendimiento/README.md`.
 - `xtask/src/scenarios.rs`: qué debe pasar en cada arranque. Un fallo corregido añade aquí su escenario. Lo que QEMU no
   sabe emular se exige con `output_with_kvm`, que solo se comprueba en CI.
 - El código solo para pruebas va tras la opción `qemu` del kernel y no llega a la imagen publicada.

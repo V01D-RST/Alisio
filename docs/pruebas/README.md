@@ -12,6 +12,8 @@ La hace el usuario cuando estén las tareas 1 a 12 de la [fase 2](../fase-2-tare
   ha encontrado el cargador cada copia, y si ha guardado `LOG01.TXT`.
 - **Los códigos QR:** escanearlos con el móvil. Basta con uno para saber si se leen; con una foto buena, enviada como archivo, se recupera
   el registro entero.
+- **El teclado y las órdenes:** `ayuda`, `programas`, `memoria` y `dispositivos`, con una foto de cada una. Después `medir`, sin tocar nada
+  hasta que acabe, y `reiniciar`: sin él, el equipo no guarda el registro.
 - **`full switch`** ([#37](https://github.com/V01D-RST/Alisio/issues/37)): antes, 30,8 µs.
 
 ## Publicar una versión

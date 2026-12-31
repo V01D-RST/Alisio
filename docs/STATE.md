@@ -1,6 +1,6 @@
 # Estado del proyecto
 
-Las fases 0 y **1, kernel**, están cerradas. La **2, sistema base**, va por la tarea 9 de [23](fase-2-tareas.md). Las de la fase 1:
+Las fases 0 y **1, kernel**, están cerradas. La **2, sistema base**, va por la tarea 10 de [23](fase-2-tareas.md). Las de la fase 1:
 
 | Tarea | Estado |
 |---|---|
@@ -29,8 +29,8 @@ hilos de CPU con los P y los E distinguidos, las protecciones de esa CPU, los pr
 demás, el modo restringido y la copia de espacios en las medidas, y el reinicio.
 
 Solo en QEMU, y **sin probar en hardware real**: el panel rojo de fallo, los códigos QR, escribir en el USB, los errores de hardware, los
-servicios, los dispositivos PCIe con sus drivers, la IOMMU, la consola, el teclado y las pruebas de carga. En el HP y el MSI no se ha
-probado nada.
+servicios, los dispositivos PCIe con sus drivers, la IOMMU, la consola, el teclado, el intérprete de órdenes y las pruebas de carga. En el
+HP y el MSI no se ha probado nada.
 
 - `cargo xtask test` compila, crea la imagen y la arranca desde un USB emulado. Sale con error si algo falla.
 - **Cargador UEFI:** lee el kernel, comprueba que es válido, lo mapea con los permisos de cada sección, mapea la RAM y
@@ -50,9 +50,10 @@ probado nada.
   registro en `\ALISIO\CRASH01.TXT` (hasta 99, sin sobrescribir) y espera una tecla antes de volver a arrancar.
   `crash-delay=` en `CMDLINE.TXT` cambia la espera. El kernel deja cinco copias en la RAM, basta con que una llegue intacta, y el
   cargador dice cómo ha encontrado cada una.
-- **Registro de un arranque correcto:** con `report=always` en `CMDLINE.TXT`, como lleva la imagen publicada, el equipo se reinicia al
-  terminar y el cargador guarda el registro en `\ALISIO\LOG01.TXT`, por el mismo camino que un fallo. Así vuelve el resultado de cada
-  prueba en un portátil. Probado con un USB cuatro veces mayor que la imagen. **En el Lenovo no se guarda:** ver más abajo.
+- **Registro de un arranque correcto:** con `report=always` en `CMDLINE.TXT`, como lleva la imagen publicada, al teclear `reiniciar` salen
+  los códigos QR, el equipo se reinicia y el cargador guarda el registro en `\ALISIO\LOG01.TXT`, por el mismo camino que un fallo. Así
+  vuelve el resultado de cada prueba en un portátil. Probado con un USB cuatro veces mayor que la imagen. **En el Lenovo no se guarda:** ver
+  más abajo.
 - **Solo se escribe en el USB:** el cargador no puede escribir si el firmware no indica que arrancó desde un USB. En cada
   arranque de prueba se comprueba que el disco queda idéntico byte a byte, salvo por los informes esperados.
 - **Memoria física:** el kernel reparte bloques de 4 KiB a 2 MiB, los vuelve a unir al liberarlos y rechaza liberar algo que
@@ -106,6 +107,14 @@ probado nada.
   perdido, y el resto sigue. Al final se cierran en orden: ninguno termina mientras alguien lo necesite. Probado con servicios que fallan
   por error o terminan sin avisar, que nunca arrancan, que no terminan cuando se les pide o que no miran sus puertas, y con un cliente que
   envía basura sin parar: los demás reciben sus respuestas y no queda nada sin devolver.
+- **Intérprete de órdenes** ([decisión 0017](adr/0017-interprete-de-ordenes.md)): el sistema sigue en marcha hasta que alguien pida
+  reiniciar. Se teclea `ayuda`, `programas`, `terminar NOMBRE`, `memoria`, `dispositivos`, `medir` o `reiniciar`. Los errores se explican.
+  Si falla el intérprete, arranca otro.
+- **Terminar un programa a mano** no estropea a los demás: si alguien lo necesita, vuelve en el acto. Probado con todos los servicios,
+  también con la consola, el teclado y el propio intérprete, tecleando después de cada uno.
+- **Un programa puede arrancar otros** con parte de lo que él puede usar. Los servicios saben quién es cada uno y quién lo ha traído
+  (`shell/measure`), así que nadie puede hacerse pasar por otro. Si el servicio falla, el siguiente los vuelve a conocer. Todos terminan con
+  quien los arrancó.
 - **Registro:** los programas escriben en él a través del servicio `log`, que pone el nombre de cada uno. En la imagen publicada, solo
   `init` y `log` tienen permiso para usar el del kernel. Si `log` falla, el siguiente recibe la línea que estaba a medias.
 - **Consola** ([decisión 0016](adr/0016-consola-y-teclado.md)): un servicio dibuja en la pantalla lo que dicen los programas y, en directo y
@@ -133,7 +142,7 @@ probado nada.
 - **Un dispositivo que interrumpe sin parar** no quita CPU a nadie: de 80 000 avisos, el kernel atiende menos de 1000. También probado con
   seis hilos que usan un dispositivo a la vez, sin orden, mientras interrumpe.
 - **Si `init` falla**, el sistema se detiene como con un fallo del kernel: pantalla, códigos QR, registro guardado y reinicio.
-- **Llamadas al sistema:** con `SYSCALL`, como dice la decisión 0007. Hay 40. Un número desconocido, una dirección que no es del programa o
+- **Llamadas al sistema:** con `SYSCALL`, como dice la decisión 0007. Hay 41. Un número desconocido, una dirección que no es del programa o
   un argumento erróneo devuelven un error.
 - **Objetos con permisos:** proceso, hilo, memoria, espacio de memoria, evento, canal, respuesta, grupo, dispositivo, interrupción y
   préstamo. Un programa solo puede usar los que le han dado, y cada identificador dice para qué. Los permisos se quitan, nunca se añaden.
@@ -153,9 +162,9 @@ probado nada.
 - **Quien espera presta su importancia:** un trabajo de segundo plano pasa por delante mientras alguien importante lo espera, por un
   mensaje o por un mutex, aunque haya otros en medio. Medido en QEMU con las CPU llenas: avanza al menos 4 veces más que otro igual
   al que nadie espera, y vuelve a lo normal al responder.
-- **Medidas de rendimiento:** en cada arranque se mide cuánto tardan el arranque, una llamada, un cambio de hilo y un mensaje, y
-  cuánto esperan las CPU por los candados del kernel. `cargo xtask measure` las guarda en [`rendimiento/`](rendimiento/README.md),
-  un archivo por equipo, y las compara con las anteriores.
+- **Medidas de rendimiento:** en cada arranque se mide cuánto tarda y cuánto esperan las CPU por los candados del kernel, y con la orden
+  `medir`, cuánto tardan una llamada, un cambio de hilo y un mensaje. `cargo xtask measure` las guarda en
+  [`rendimiento/`](rendimiento/README.md), un archivo por equipo, y las compara con las anteriores.
 - **Programas de otros sistemas (prototipo del modo restringido):** un programa nuestro, el traductor, puede ejecutar otro en su
   mismo hilo. El otro no ve la memoria del traductor ni puede llamar al kernel: cada llamada, fallo o interrupción vuelve al
   traductor, que puede leer y cambiar su memoria y sus registros. Aún no hay ningún traductor de verdad: los programas de las
@@ -195,7 +204,10 @@ probado nada.
   - La imagen publicada solo lleva los de la pantalla y el teclado PS/2.
   - De las líneas de interrupción antiguas solo se usa la del teclado, y tampoco se detecta lo que se conecta en marcha.
 - **Consola y teclado:**
-  - En la imagen publicada nadie lee todavía lo que se teclea: se ve, y nada más. Lo hará el intérprete de órdenes (tarea 9).
+  - **Sin un teclado PS/2 que funcione no se puede pedir nada**, tampoco el reinicio que guarda el registro. Según el
+    [inventario](HARDWARE.md), los del HP y el Lenovo lo son. La tarea 10 añade el USB, y la 11 guarda el registro sin reiniciar.
+  - `terminar` no pide confirmación. Hoy no se pierde nada, porque ningún programa tiene datos que guardar.
+  - Al final de una prueba, los códigos QR no dejan sitio en la pantalla para todas las cifras: están en ellos y en `LOG01.TXT`.
   - Lo que el kernel escribe sin que hable ningún programa sale en la consola con la siguiente línea de alguno.
   - No se puede volver hacia arriba, ni hay historial. Solo hay distribución española.
   - Si el firmware dice que el teclado PS/2 avisa de otra forma que en los primeros PC, no se usa, y el registro lo dice.
@@ -278,18 +290,13 @@ probado nada.
 - El reinicio usa el registro que indican las tablas ACPI, solo si es un puerto de E/S. Si no, el informe queda en pantalla.
 - Si el equipo se reinicia sin que el kernel detecte el fallo, no hay informe.
 - No hay bloques contiguos de más de 2 MiB, así que una lista del kernel no puede pasar de ese tamaño.
-- **Sustitutos temporales (`STUB`):** el programa `measure`, con el servicio `partner` que le responde, se ejecuta en cada arranque, y lo
-  retrasa menos de un segundo. En cuanto termina, los servicios se cierran, también la consola, porque nadie puede pedir otra cosa. Con el
-  intérprete de órdenes (tarea 9), `measure` será una orden y los servicios seguirán en marcha.
+- **Sustitutos temporales (`STUB`):** ninguno.
 
 ## Siguiente paso
 
-La novena de las [tareas de la fase 2](fase-2-tareas.md), [#47](https://github.com/V01D-RST/Alisio/issues/47): el intérprete de órdenes. Las
-ocho primeras están hechas, a falta de lo que diga el Lenovo en la prueba 2 (tarea 13) sobre los candados, el registro
-([#38](https://github.com/V01D-RST/Alisio/issues/38)), la IOMMU y el teclado.
-
-Necesita tres cosas que la decisión [0013](adr/0013-servicios.md) dejó para esta tarea: reiniciar el equipo con `Machine`, que un programa
-arranque otros con parte de lo suyo, y preguntar qué hay en marcha.
+La décima de las [tareas de la fase 2](fase-2-tareas.md), [#48](https://github.com/V01D-RST/Alisio/issues/48): el controlador USB (xHCI),
+los concentradores y el teclado USB. Las nueve primeras están hechas, a falta de lo que diga el Lenovo en la prueba 2 (tarea 13) sobre los
+candados, el registro ([#38](https://github.com/V01D-RST/Alisio/issues/38)), la IOMMU, el teclado y el intérprete.
 
 Las siguientes versiones las publica el usuario con un [flujo de GitHub Actions](pruebas/README.md). Su último paso, crear la versión,
 está sin probar hasta que lo lance por primera vez.

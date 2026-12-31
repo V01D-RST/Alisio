@@ -56,6 +56,8 @@ struct Scenario {
     stop_after: &'static [&'static str],
     /// Must appear in the output. On screen, the machine stops when all of them can be seen at once.
     output: &'static [&'static str],
+    /// Must not appear in the output, or be on the screen at any moment if that is what is watched.
+    never: &'static [&'static str],
     /// Must appear too if the machine runs on a real CPU: QEMU cannot emulate everything.
     output_with_kvm: &'static [&'static str],
     /// Must appear too if there is no real CPU: with one, it depends on which it is.
@@ -152,6 +154,7 @@ const BOOT: Scenario = Scenario {
         "measured: thread lock ",
         ENDED_WELL,
     ],
+    never: &["did not end in time"],
     output_with_kvm: &[],
     output_when_emulated: &[],
     seen: &[],
@@ -391,6 +394,7 @@ const FAMILY: Scenario = Scenario {
         "parent: self-test: a program noticed that a service of its parent will not be there any more",
         "parent/last: self-test: this one was one too many",
         "parent: self-test: nothing was left of those that a program had started",
+        "parent: self-test: others can start programs although this one cannot start more",
         "self-test: services left nothing behind",
         ENDED_WELL,
     ],
@@ -434,6 +438,14 @@ const SERVICES_DONE: &[&str] = &[
     ENDED_WELL,
 ];
 
+const SERVICES: Scenario = Scenario {
+    cmdline: "test=program-services",
+    output: SERVICES_DONE,
+    // One of them does not want to.
+    never: &[],
+    ..PROGRAM
+};
+
 const LOAD_DONE: &[&str] =
     &["probe: self-test: nobody was forgotten in ", "self-test: nothing was left waiting", ENDED_WELL];
 
@@ -453,7 +465,9 @@ const SHELL: Scenario = Scenario {
         ("\nshell               en marcha           1 ", "memoria{ret}"),
         ("\nLos programas  ", "dispositivos{ret}"),
         ("\nffff:0002  Teclado que no es USB                       keyboard", "borrar todo{ret}"),
-        ("No conozco la orden «borrar».", "terminar{ret}terminar nadie{ret}medir ya{ret}"),
+        ("No conozco la orden «borrar».", "terminar{ret}"),
+        ("Falta decir qué programa: «terminar NOMBRE».", "terminar nadie{ret}"),
+        ("No hay ningún programa que se llame «nadie».", "medir ya{ret}"),
         ("Sobra algo. Se escribe «medir».", "medir{ret}programas{ret}"),
         ("\n  measure           en marcha           1 ", "medir{ret}"),
         ("Ya se está midiendo.", "terminar measure{ret}"),
@@ -471,6 +485,8 @@ const SHELL: Scenario = Scenario {
         "\nkeyboard            en marcha           2 ",
         "\nshell               en marcha           2 ",
     ],
+    // Only one can measure, and only those that are there can end.
+    never: &["measure-2", "que se llame «measure»"],
     ..BOOT
 };
 
@@ -484,6 +500,22 @@ const SCENARIOS: &[Scenario] = &[
     },
     BOOT,
     SHELL,
+    Scenario {
+        name: "somebody ends the log while something else writes in it, and nothing is lost",
+        others: Others::Intact,
+        typed: &[(READY, "medir{ret}terminar log{ret}")],
+        output: &[
+            "init: shell ends log, so it starts again",
+            "shell/measure: measured: call ",
+            "shell/measure: measured: clone ",
+            "shell/measure: measured: idle switch ",
+            "shell/measure: measured: switch ",
+            "shell/measure: measured: full switch ",
+            "shell: measure ended with code 0",
+            "He acabado de medir.",
+        ],
+        ..SHELL
+    },
     Scenario {
         name: "a program that fails when somebody asks for it is explained",
         others: Others::BrokenMeasure,
@@ -1385,21 +1417,17 @@ const SCENARIOS: &[Scenario] = &[
     Scenario {
         name: "services that fail are replaced and those that lie are ignored, with the kernel hidden",
         cmdline: "test=program-services protection=all",
-        output: SERVICES_DONE,
-        ..PROGRAM
+        ..SERVICES
     },
     Scenario {
         name: "services that fail are replaced and those that lie are ignored, with the kernel in sight",
         cmdline: "test=program-services protection=none",
-        output: SERVICES_DONE,
-        ..PROGRAM
+        ..SERVICES
     },
     Scenario {
         name: "services that fail are replaced and those that lie are ignored, with one CPU",
-        cmdline: "test=program-services",
         cpus: "1",
-        output: SERVICES_DONE,
-        ..PROGRAM
+        ..SERVICES
     },
     Scenario { name: "a program starts others with a part of what it has", ..FAMILY },
     Scenario {
@@ -1620,6 +1648,7 @@ const SCENARIOS: &[Scenario] = &[
             "self-test: services left nothing behind",
             ENDED_WELL,
         ],
+        never: &[],
         ..PROGRAM
     },
     // With one CPU it does not depend on how fast each one of this computer is.
@@ -1803,7 +1832,8 @@ fn run(scenario: &Scenario, artifacts: &Artifacts, release: &Artifacts) -> Resul
     let picture = dir.join(format!("{id}.ppm"));
     let _ = std::fs::remove_file(&picture); // from an earlier run
     let (end, output) = if scenario.on_screen {
-        qemu::watch_screen(machine, &picture, scenario.output, &commands_of(scenario.typed)?, TIME_LIMIT)
+        let Scenario { output, never, typed, .. } = scenario;
+        qemu::watch_screen(machine, &picture, output, never, &commands_of(typed)?, TIME_LIMIT)
     } else {
         let stop_after = match scenario.end {
             End::TextSeen if scenario.stop_after.is_empty() => &scenario.output[..1],
@@ -1851,6 +1881,7 @@ fn run(scenario: &Scenario, artifacts: &Artifacts, release: &Artifacts) -> Resul
     };
     let expected = scenario.output.iter().chain(with_this_cpu);
     let missing: Vec<_> = expected.filter(|text| !output.contains(**text)).collect();
+    let wrong = scenario.never.iter().find(|text| output.contains(**text));
     // Several CPUs may crash at once, but only one tells it.
     let too_many_reports = !scenario.restarts && output.matches("KERNEL PANIC").count() > 1;
     let mixed = output.lines().find(|line| is_mixed(line));
@@ -1858,6 +1889,7 @@ fn run(scenario: &Scenario, artifacts: &Artifacts, release: &Artifacts) -> Resul
     let seen = check_picture(&picture, scenario.seen);
     if end == scenario.end
         && missing.is_empty()
+        && wrong.is_none()
         && !too_many_reports
         && mixed.is_none()
         && disks.is_ok()
@@ -1868,7 +1900,7 @@ fn run(scenario: &Scenario, artifacts: &Artifacts, release: &Artifacts) -> Resul
     }
     Err(format!(
         "ended with {end:?}, expected {:?}; missing output: {missing:?}; \
-         too many reports: {too_many_reports}; mixed messages: {mixed:?}; disks: {disks:?}; \
+         wrong output: {wrong:?}; too many reports: {too_many_reports}; mixed messages: {mixed:?}; disks: {disks:?}; \
          codes: {codes:?}; screen: {seen:?}\n{}",
         scenario.end,
         shorten(output.trim())

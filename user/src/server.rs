@@ -389,20 +389,17 @@ impl Server {
             // It is not in the letter any more.
             self.letter.count = 0;
         } else {
+            // The rest of the letter is as it came.
             self.close_what_is_left();
-            introduction.write(&mut self.letter, None);
             // If there is no room for it, whoever sent all that does not want to know.
             _ = send(channel, &self.letter);
-            self.letter.count = 0;
         }
     }
 
     fn add_introduced(&mut self, by: Connection, name: Name, side: Handle) -> bool {
-        let Some(Door { client, origin, .. }) = self.doors[by.door] else { return false };
-        let introduced = || self.doors.iter().flatten().filter(|door| door.client.introduced_by.is_some());
-        let has_too_many = introduced().filter(|door| door.origin == origin).count() >= MAX_INTRODUCED
-            || introduced().count() >= MAX_INTRODUCED_BY_ALL;
-        if has_too_many || !is_of_use(side) {
+        let Some(&Door { client, origin, .. }) = self.doors[by.door].as_ref() else { return false };
+        let introduced = self.doors.iter().flatten().filter(|door| door.client.introduced_by.is_some());
+        if !can_introduce(origin, introduced.map(|door| door.origin)) || !is_of_use(side) {
             return false;
         }
         let Some(place) = self.doors.iter_mut().find(|door| door.is_none()) else { return false };
@@ -439,6 +436,12 @@ impl Server {
         self.letter.handles().iter().for_each(|handle| _ = close(*handle));
         self.letter.count = 0;
     }
+}
+
+/// Whether another one can come from there, if those that have been introduced come from these places.
+fn can_introduce(origin: u64, introduced: impl Iterator<Item = u64> + Clone) -> bool {
+    let from_there = introduced.clone().filter(|other| *other == origin).count();
+    from_there < MAX_INTRODUCED && introduced.count() < MAX_INTRODUCED_BY_ALL
 }
 
 /// Anything could come from a client. If it is not a channel, or it cannot be waited for, it is not wanted.
@@ -498,6 +501,23 @@ mod tests {
         assert_eq!(Order::read(&letter), None, "it is not a name");
         letter.write(b"finish", &[]);
         assert_eq!(Order::read(&letter), None);
+    }
+
+    #[test]
+    fn nobody_introduces_so_many_that_others_cannot() {
+        let mut introduced = Vec::new();
+        // The last one finds that there are too many in total.
+        for (origin, most) in [(1, MAX_INTRODUCED), (2, MAX_INTRODUCED - 1), (3, 1), (4, 0), (2, 0)] {
+            let before = introduced.len();
+            while can_introduce(origin, introduced.iter().copied()) {
+                introduced.push(origin);
+                if origin == 2 && introduced.len() - before == most {
+                    break;
+                }
+            }
+            assert_eq!(introduced.len() - before, most, "from {origin}");
+        }
+        assert_eq!(introduced.len(), MAX_INTRODUCED_BY_ALL);
     }
 
     #[test]

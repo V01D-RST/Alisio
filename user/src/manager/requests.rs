@@ -270,5 +270,7 @@ mod tests {
         assert!(!with(|letter| letter.bytes[1..].fill(0)), "whom?");
         let strange = letter(|letter| write(letter, 1, Some(NAME), &[4]));
         assert_eq!(Answer::read(&strange), None, "there is no such state");
+        let long = letter(|letter| write(letter, 1, None, &[4; MOST_NUMBERS + 1]));
+        assert_eq!(Request::read(&long), None, "nothing has that many numbers");
     }
 }

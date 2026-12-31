@@ -95,6 +95,7 @@ fn look(init: &Init) {
         panic!("it always knows");
     };
     assert!(own.memory < programs && programs < all - free, "{programs} of {all}, and {free} are free");
+    assert!(free > all / 2, "{free} of {all} are free, and nobody has asked for much");
 
     let devices = || init.devices().map(|device| device.identity);
     assert!(devices().count() > 2, "there are some in each machine");

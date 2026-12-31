@@ -10,6 +10,7 @@ use system::log::follow::{FOLLOWER, Follower};
 use system::manager::table::Entry;
 use system::names::Name;
 use system::programs::{Limits, Starter};
+use system::server::Order;
 use system::waits::{now, wait_any, wait_for};
 
 use crate::failures::{ARCHIVE, PLACE, open_handles};
@@ -34,6 +35,10 @@ pub const IS_ONE_TOO_MANY: u64 = CHILDREN + 43;
 pub const ASKS_FOR_EVER: u64 = CHILDREN + 44;
 /// Has a door, and does nothing with it.
 pub const HAS_A_DOOR: u64 = CHILDREN + 45;
+/// Starts others all the time, and they use a service.
+pub const IS_ANOTHER_PARENT: u64 = CHILDREN + 47;
+/// Uses that service once.
+pub const ADDS_ONE: u64 = CHILDREN + 48;
 
 const PARENT: Name = Name::new("parent");
 const VICTIM: Name = Name::new("victim");
@@ -41,13 +46,21 @@ const MISSING: Name = Name::new("missing");
 const CHILD: Name = Name::new("child");
 const HEIR: Name = Name::new("heir");
 const IDLE: Name = Name::new("idle");
+/// Two programs introduce others to this one.
+const SHARED: Name = Name::new("shared");
 
 pub const TABLE: &[Entry] = &[
     Entry {
         starts_programs: true,
         limits: Limits { memory: 64 << 20, threads: 100 },
-        ..once(PARENT, IS_A_PARENT, &[LOG_SERVICE, COUNTER, VICTIM, MISSING])
+        ..once(PARENT, IS_A_PARENT, &[LOG_SERVICE, COUNTER, VICTIM, MISSING, SHARED])
     },
+    Entry {
+        starts_programs: true,
+        limits: Limits { memory: 16 << 20, threads: 40 },
+        ..service(Name::new("neighbour"), IS_ANOTHER_PARENT, &[LOG_SERVICE, SHARED])
+    },
+    service(SHARED, COUNTS, &[LOG_SERVICE]),
     service(COUNTER, COUNTS, &[LOG_SERVICE]),
     service(VICTIM, COUNTS, &[LOG_SERVICE]),
     Entry { program: "nobody", ..service(MISSING, 0, &[]) },
@@ -62,6 +75,8 @@ pub fn be_one(what: u64, channel: Handle) {
         LOSES_A_DOOR => lose_a_door(&own),
         HAS_ANOTHER_NAME => pretend(&own),
         IS_AN_HEIR => be_an_heir(&own),
+        IS_ANOTHER_PARENT => be_another_parent(&own, channel),
+        ADDS_ONE => assert!(request(&mut service_of(&own, SHARED), &[ADD]).is_ok()),
         IS_ONE_TOO_MANY => {
             wait_until_it_is_gone(&mut service_of(&own, COUNTER));
             log!("self-test: this one was one too many");
@@ -100,7 +115,8 @@ fn wait_for_one(children: &mut Children) -> (Name, Status) {
 
 fn be_a_parent(own: &Own) {
     const SERVICES: &[Name] = &[LOG_SERVICE, COUNTER, VICTIM, MISSING, Name::new("unknown")];
-    let mut children = Children::new(starter_of(own), own, SERVICES);
+    let starter = starter_of(own);
+    let mut children = Children::new(starter, own, SERVICES);
     // The first line and the first child leave some things behind.
     log!("self-test: a program is going to start others");
     children.start(&plan(CHILD, EXITS, &[])).expect("there is memory");
@@ -146,9 +162,37 @@ fn be_a_parent(own: &Own) {
     (2..children::MOST).for_each(|_| assert_eq!(wait_for_one(&mut children).1, Status::KILLED));
     children.look_after_doors();
     assert_eq!(open_handles(), before);
-    // This one ends with its parent.
-    children.start(&plan(IDLE, HAS_A_DOOR, &[COUNTER])).expect("there is memory");
     log!("self-test: nothing was left of those that a program had started");
+    let mut children = Children::new(starter, own, &[SHARED]);
+    // These end with their parent.
+    for _ in 0..children::MOST {
+        children.start(&plan(IDLE, HAS_A_DOOR, &[SHARED])).expect("there is memory");
+    }
+    see_others_use_it(own, &mut children);
+}
+
+/// This program cannot introduce anybody else, but that is not a problem for the others.
+fn see_others_use_it(own: &Own, children: &mut Children) {
+    const ENOUGH: u64 = 10;
+    let mut shared = service_of(own, SHARED);
+    let mut add = || request(&mut shared, &[ADD]).expect("there is a service").0;
+    let (start, limit) = (add(), soon());
+    let mut own_ones = 0;
+    while add() - start - own_ones < ENOUGH {
+        own_ones += 1;
+        children.look_after_doors();
+        assert!(now() < limit, "the others cannot use it");
+        _ = wait_any(&[], system::waits::after(MS));
+    }
+    log!("self-test: others can start programs although this one cannot start more");
+}
+
+fn be_another_parent(own: &Own, channel: Handle) {
+    let mut children = Children::new(starter_of(own), own, &[SHARED]);
+    while !Order::is_to_finish(channel) {
+        children.start(&plan(CHILD, ADDS_ONE, &[SHARED])).expect("there is memory");
+        assert_eq!(wait_for_one(&mut children), (CHILD, Status::exited(0)));
+    }
 }
 
 fn use_a_door(own: &Own) {

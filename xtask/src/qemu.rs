@@ -151,12 +151,13 @@ pub fn supervise(mut command: Command, watch: Watch, limit: Duration) -> (End, S
 }
 
 /// Runs a [`machine`] that only has its screen to talk to us, until every text in
-/// `expected` is visible at once. Leaves the last picture in `picture`. Gives each of those lists of commands
-/// to QEMU the first time that its text can be seen.
+/// `expected` is visible at once, or one of `never` is. Leaves the last picture in `picture`. Gives each of
+/// those lists of commands to QEMU the first time that its text can be seen.
 pub fn watch_screen(
     mut machine: Command,
     picture: &Path,
     expected: &[&str],
+    never: &[&str],
     commands: &[(&str, Vec<String>)],
     limit: Duration,
 ) -> (End, String) {
@@ -186,6 +187,9 @@ pub fn watch_screen(
         let file = std::fs::read(picture).ok().filter(|_| taken);
         if let Some(seen) = file.as_deref().and_then(Picture::parse) {
             text = screen::read(&seen);
+            if let Some(wrong) = never.iter().find(|wrong| text.contains(**wrong)) {
+                break End::Broken(format!("{wrong:?} was on the screen"));
+            }
             if expected.iter().all(|e| text.contains(e)) {
                 break End::TextSeen;
             }
