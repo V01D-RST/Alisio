@@ -779,6 +779,7 @@ fn random_scene(stage: &mut Stage, traits: Traits) {
     ports.extend((1..=traits.old_ports).map(|port| ((0, port), None, Speed::High)));
     ports.extend((1..=traits.super_ports).map(|port| ((0, traits.old_ports + port), None, Speed::Super)));
     let mut count = 0;
+    let most = usize::from(traits.slots).min(bus::SLOTS);
     for time in 1..=120 {
         let choice = world.random(ports.len() as u64) as usize;
         let (place, there, fastest) = ports[choice];
@@ -794,7 +795,7 @@ fn random_scene(stage: &mut Stage, traits: Traits) {
                     is_there
                 });
             }
-        } else if ports.iter().filter(|(_, device, _)| device.is_some()).count() < usize::from(traits.slots) {
+        } else if ports.iter().filter(|(_, device, _)| device.is_some()).count() < most {
             let speeds = match fastest {
                 Speed::Super => &[Speed::Super][..],
                 Speed::High => &[Speed::High, Speed::Full, Speed::Low],
