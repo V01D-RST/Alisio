@@ -27,6 +27,7 @@ mod drivers;
 mod edu;
 mod failures;
 mod family;
+mod finders;
 mod groups;
 mod guests;
 mod load;

@@ -387,7 +387,13 @@ impl<M: Machine> Bus<'_, M> {
         if what.class == hubs::CLASS {
             let pipe =
                 self.device(slot, |device| device.pipe_of(|endpoint| endpoint.kind == Kind::InterruptIn));
-            return self.be_hub(slot, context, pipe.flatten().ok_or(strange)?).await;
+            let pipe = pipe.flatten().ok_or(strange)?;
+            self.device(slot, |hub| log!("{}: {:04x}:{:04x}, a hub", hub.path, what.vendor, what.model));
+            let result = self.be_hub(slot, context, pipe).await;
+            if result == Err(Problem::Gone) {
+                self.tell_that_it_has_gone(slot);
+            }
+            return result;
         }
         self.serve(slot).await
     }
@@ -424,6 +430,10 @@ impl<M: Machine> Bus<'_, M> {
         Ok(context)
     }
 
+    fn tell_that_it_has_gone(&self, slot: Slot) {
+        self.device(slot, |device| log!("{}: nothing is there any more", device.path));
+    }
+
     /// Does what the drivers of its interfaces ask for.
     async fn serve(&self, slot: Slot) -> Result<(), Problem> {
         self.device(slot, |device| {
@@ -435,7 +445,7 @@ impl<M: Machine> Bus<'_, M> {
         loop {
             match self.turns.until(|| self.next_work(slot)).await {
                 Work::Leave => {
-                    self.device(slot, |device| log!("{}: nothing is there any more", device.path));
+                    self.tell_that_it_has_gone(slot);
                     return Ok(());
                 }
                 Work::Errand(index, setup, sent) => {

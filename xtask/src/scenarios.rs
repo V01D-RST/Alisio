@@ -20,6 +20,8 @@ const KEY_REQUEST: &str = "Press any key";
 const LAST_MESSAGE: &str = "and this will be saved there.";
 /// The kernel ends without failures, by itself or because somebody asks for a restart.
 const ENDED_WELL: &str = ": all went well, and ";
+/// The controller of USB, which is in every computer, has done something wrong.
+const WRONG_USB: &str = "1b36:000d 0c0330 tried to";
 /// The machine waits until somebody presses a key after looking at it.
 const PICTURE_REQUEST: &str = "self-test: waiting for a picture of the screen";
 /// The kernel is ready for [`Scenario::monitor`].
@@ -33,6 +35,8 @@ struct Scenario {
     /// Command to give QEMU when the kernel is ready for it.
     monitor: Option<&'static str>,
     typed: Typed,
+    /// The same, but each one only once, when its text appears in the serial port after that of the one before.
+    steps: Typed,
     memory_mib: u32,
     display: Display,
     drive: Drive,
@@ -40,6 +44,8 @@ struct Scenario {
     iommu: Option<&'static str>,
     /// More devices, in QEMU's words.
     devices: &'static [&'static str],
+    /// The keyboard that laptops have inside. Without it, all that is typed goes to one that is on USB.
+    has_keyboard: bool,
     /// Let the kernel restart the machine, instead of ending it with a verdict.
     restarts: bool,
     /// The codes on the screen before the first restart must have the whole log. There must be time for
@@ -70,7 +76,8 @@ struct Scenario {
 }
 
 /// Keys to press every time a text appears in the serial port, or the first time on the screen if there is no
-/// other thing to look at: see [`crate::keyboard`].
+/// other thing to look at: see [`crate::keyboard`]. Something between braces that has a space is a command for
+/// QEMU instead, for what somebody connects and disconnects.
 type Typed = &'static [(&'static str, &'static str)];
 
 /// What somebody would do in any computer. All that is typed since that moment is attended to sooner or later.
@@ -115,11 +122,13 @@ const BOOT: Scenario = Scenario {
     cpus: "4",
     monitor: None,
     typed: MEASURE_AND_RESTART,
+    steps: &[],
     memory_mib: 512,
     display: Display::Default,
     drive: Drive::Usb,
     iommu: Some("intel-iommu"),
     devices: &[],
+    has_keyboard: true,
     restarts: false,
     codes: false,
     on_screen: false,
@@ -137,7 +146,7 @@ const BOOT: Scenario = Scenario {
         "protection: ",
         "measured: firmware ",
         "init: hello from outside the kernel",
-        "init: starting log console keyboard shell",
+        "init: starting log console keyboard usb usb-keyboard shell",
         "shell: ready",
         "shell/measure: measured: call ",
         " ns, guest call ",
@@ -154,7 +163,7 @@ const BOOT: Scenario = Scenario {
         "measured: thread lock ",
         ENDED_WELL,
     ],
-    never: &["did not end in time"],
+    never: &["did not end in time", WRONG_USB],
     output_with_kvm: &[],
     output_when_emulated: &[],
     seen: &[],
@@ -341,7 +350,7 @@ const SAVED_REPORT: &[&str] = &[
 const SAVED_LOG: &[&str] = &[
     "Alisio kernel",
     "MiB usable",
-    "init: starting log console keyboard shell",
+    "init: starting log console keyboard usb usb-keyboard shell",
     "shell/measure: measured: full switch ",
     "measured: thread lock ",
     ENDED_WELL,
@@ -420,6 +429,31 @@ const REQUESTS: Scenario = Scenario {
     ..PROGRAM
 };
 
+const FINDERS: Scenario = Scenario {
+    cmdline: "test=program-finders",
+    output: &[
+        "probe: toy drives 1234:0001",
+        "probe: toy-2 drives 1234:0002",
+        "probe: 1234:0001 is not there any more, for toy",
+        "did not end in time",
+        "finder: self-test: each device had a driver while it was there",
+        "probe: toy failed with exception 14, and it will not start again",
+        "probe: toy ended with code 0, and it will not start again",
+        "finder: self-test: what fails with a device does not matter for the next one",
+        "probe: there are too many devices, so nobody can use 1234:0008",
+        "finder: self-test: there is a limit for the devices, and for their drivers",
+        "finder: self-test: init does not believe that anything is a device",
+        "probe: finder failed with exception 14, so it starts again",
+        "finder: self-test: when who finds devices fails, their drivers end",
+        "finder: self-test: who finds devices ends after their drivers",
+        "probe: self-test: nothing was left of the services",
+        "self-test: services left nothing behind",
+        ENDED_WELL,
+    ],
+    never: &[WRONG_USB],
+    ..PROGRAM
+};
+
 const SERVICES_DONE: &[&str] = &[
     "client: self-test: those that failed were replaced, behind the same door",
     "probe: counter ended with code 0, so it starts again in 0.1 s",
@@ -491,6 +525,137 @@ const SHELL: Scenario = Scenario {
     ..BOOT
 };
 
+/// Connects a keyboard there and disconnects it, eight times.
+macro_rules! come_and_go {
+    ($port:literal) => {
+        concat!(come_and_go!(four $port), come_and_go!(four $port))
+    };
+    (four $port:literal) => {
+        concat!(come_and_go!(two $port), come_and_go!(two $port))
+    };
+    (two $port:literal) => {
+        concat!(come_and_go!(one $port), come_and_go!(one $port))
+    };
+    (one $port:literal) => {
+        concat!("{device_add usb-kbd,id=fast,port=", $port, "}{device_del fast}")
+    };
+}
+
+/// The only keyboard that there is comes and goes, so what is typed only can come from the one that is there.
+const USB_KEYBOARDS: Scenario = Scenario {
+    name: "somebody connects USB keyboards, also to a hub, and disconnects them",
+    has_keyboard: false,
+    typed: &[
+        (READY, "{device_add usb-kbd,id=first,port=2}"),
+        ("usb-keyboard: ready", "programas{ret}"),
+        (
+            "\nusb-keyboard        en marcha           1 ",
+            "{device_add usb-hub,id=hub,port=3}{device_add usb-kbd,id=second,port=3.1}",
+        ),
+        ("usb-keyboard-2: ready", "{device_del first}"),
+        ("0627:0001 is not there any more, for usb-keyboard", "dispositivos{ret}"),
+        ("\n0627:0001  USB: teclado                                usb-keyboard-2", "programas{ret}"),
+        ("\nusb-keyboard        parado              1 ", "{device_del hub}"),
+    ],
+    output: &[
+        "\nusb-keyboard-2      en marcha           1 ",
+        "usb: port 7.1: nothing is there any more",
+        "usb: port 7: nothing is there any more",
+        "0627:0001 is not there any more, for usb-keyboard-2",
+    ],
+    never: &["does not work", "it starts again", "failed", WRONG_USB],
+    ..SHELL
+};
+
+/// Neither the drivers nor whoever types has to do anything when one of the programs in the way fails.
+const USB_THAT_FAILS: Scenario = Scenario {
+    name: "somebody ends what looks after a USB keyboard, and goes on typing",
+    has_keyboard: false,
+    typed: &[],
+    steps: &[
+        ("usb: ready", "{device_add usb-hub,id=hub,port=3}"),
+        (
+            "usb: port 7: 0409:55aa, a hub",
+            "{device_add usb-hub,id=second,port=3.2}{device_add usb-kbd,id=typed,port=3.2.5}",
+        ),
+        ("usb-keyboard: ready", "terminar usb-keyboard{ret}"),
+        ("init: shell ends usb-keyboard, so it starts again", ""),
+        ("usb-keyboard: ready", "terminar usb{ret}"),
+        ("init: shell ends usb, so it starts again", ""),
+        ("usb: ready", ""),
+        ("usb: port 7.2.5: 0627:0001, class 030101", ""),
+        ("usb-keyboard: ready", "medir{ret}"),
+        ("shell: measure ended with code 0", "{device_del second}"),
+        ("0627:0001 is not there any more, for usb-keyboard", "{device_add usb-kbd,id=last,port=3.8}"),
+        ("usb-keyboard: ready", "reiniciar{ret}"),
+    ],
+    output: &["init: shell wants the computer to restart", "init: everything has ended", ENDED_WELL],
+    never: &["does not work", "failed", "did not end in time", WRONG_USB],
+    ..BOOT
+};
+
+/// Things on USB that are there since before the computer starts, so the firmware has used them, or at least
+/// has looked at them.
+const USB_FROM_THE_START: Scenario = Scenario {
+    name: "a USB keyboard that is there from the start works, next to others that nobody drives",
+    has_keyboard: false,
+    devices: &[
+        "usb-hub,port=2",
+        "usb-kbd,port=2.3,usb_version=1",
+        "usb-mouse,port=2.1",
+        "usb-wacom-tablet,port=2.4",
+        "usb-ccid,port=2.5",
+        "usb-net,port=2.8",
+        "usb-audio,port=3,audiodev=silence",
+        "usb-tablet,port=4",
+    ],
+    typed: &[
+        ("usb-keyboard: ready", "dispositivos{ret}"),
+        // Perhaps they were not all there yet.
+        ("\n0627:0001  USB: teclado ", "dispositivos{ret}"),
+    ],
+    output: &[
+        "\n46f4:0001  USB: memoria o disco                        nadie",
+        "\n0627:0001  USB: teclado                                usb-keyboard",
+        "\n0627:0001  USB: teclas, luces o mandos                 nadie",
+        "\n0627:0001  USB: ratón                                  nadie",
+        "\n056a:0000  USB: ratón                                  nadie",
+        "\n08e6:4433  USB: lector de tarjetas de identificación   nadie",
+        "\n0525:a4a2  USB: comunicaciones                         nadie",
+        "\n46f4:0002  USB: sonido                                 nadie",
+    ],
+    never: &["does not work", "it starts again", "failed", WRONG_USB],
+    ..SHELL
+};
+
+/// The same thing comes and goes faster than anybody could do it, also while whoever looks after it is busy.
+const USB_THAT_COMES_AND_GOES: Scenario = Scenario {
+    name: "USB devices that come and go very fast leave nothing behind",
+    has_keyboard: false,
+    typed: &[],
+    steps: &[
+        ("usb: ready", concat!(come_and_go!("2"), "{device_add usb-hub,id=hub,port=3}")),
+        (
+            "usb: port 7: 0409:55aa, a hub",
+            concat!(come_and_go!("3.1"), "{device_add usb-hub,id=second,port=3.8}"),
+        ),
+        (
+            "usb: port 7.8: 0409:55aa, a hub",
+            concat!(
+                come_and_go!("3.8.4"),
+                "{device_add usb-kbd,id=typed,port=3.8.4}{device_del hub}{device_add usb-hub,id=hub,port=3}",
+                "{device_add usb-hub,id=second,port=3.8}{device_add usb-kbd,id=typed,port=3.8.4}",
+            ),
+        ),
+        ("usb: port 7.8.4: 0627:0001, class 030101", ""),
+        (": ready", "medir{ret}"),
+        ("shell: measure ended with code 0", "reiniciar{ret}"),
+    ],
+    output: &["init: shell wants the computer to restart", "init: everything has ended", ENDED_WELL],
+    never: &["failed", "did not end in time", WRONG_USB],
+    ..BOOT
+};
+
 const SCENARIOS: &[Scenario] = &[
     // The first, because it takes longer than all the others together.
     Scenario {
@@ -555,6 +720,25 @@ const SCENARIOS: &[Scenario] = &[
         ],
         ..SHELL
     },
+    USB_KEYBOARDS,
+    USB_THAT_FAILS,
+    Scenario {
+        name: "somebody ends what looks after a USB keyboard, with one CPU",
+        cpus: "1",
+        ..USB_THAT_FAILS
+    },
+    Scenario {
+        name: "somebody ends what looks after a USB keyboard, without an IOMMU",
+        iommu: None,
+        ..USB_THAT_FAILS
+    },
+    USB_THAT_COMES_AND_GOES,
+    Scenario {
+        name: "USB devices that come and go very fast leave nothing behind, with one CPU",
+        cpus: "1",
+        ..USB_THAT_COMES_AND_GOES
+    },
+    USB_FROM_THE_START,
     Scenario { name: "boots with memory above 4 GiB", memory_mib: 6144, output: &["memory: 6"], ..BOOT },
     Scenario {
         name: "a kernel panic is reported as failure",
@@ -1461,6 +1645,12 @@ const SCENARIOS: &[Scenario] = &[
         ..REQUESTS
     },
     TYPING,
+    Scenario { name: "a program finds devices, and init looks for their drivers", ..FINDERS },
+    Scenario {
+        name: "a program finds devices, and init looks for their drivers, with one CPU",
+        cpus: "1",
+        ..FINDERS
+    },
     Scenario { name: "somebody types and programs read it, with one CPU", cpus: "1", ..TYPING },
     CONSOLE_THAT_FAILS,
     Scenario {
@@ -1766,7 +1956,7 @@ pub fn run_all(filter: &str) -> Result<(), String> {
 /// The keyboard only remembers a few keys that nobody has read yet.
 fn press(key: &str) -> String {
     const MILLISECONDS: u32 = 40;
-    format!("sendkey {key} {MILLISECONDS}")
+    if key.contains(' ') { key.into() } else { format!("sendkey {key} {MILLISECONDS}") }
 }
 
 /// The commands of QEMU for that, with the text that each list waits for.
@@ -1792,6 +1982,10 @@ fn typists(typed: Typed, monitor: &MonitorSocket) -> Result<Vec<Call<'_>>, Strin
     Ok(all
         .map(|(when, commands)| (when, Box::new(move || give(monitor, &commands)) as Box<dyn Fn()>))
         .collect())
+}
+
+fn calls_of<'a>(typists: &'a [Call]) -> Vec<(&'a str, &'a dyn Fn())> {
+    typists.iter().map(|(when, typist)| (*when, &**typist as &dyn Fn())).collect()
 }
 
 fn run(scenario: &Scenario, artifacts: &Artifacts, release: &Artifacts) -> Result<(), String> {
@@ -1845,6 +2039,7 @@ fn run(scenario: &Scenario, artifacts: &Artifacts, release: &Artifacts) -> Resul
         drive: scenario.drive,
         iommu: scenario.iommu,
         devices: scenario.devices,
+        has_keyboard: scenario.has_keyboard,
         other_disk: decoy.as_deref(),
         restarts: scenario.restarts,
     };
@@ -1876,16 +2071,19 @@ fn run(scenario: &Scenario, artifacts: &Artifacts, release: &Artifacts) -> Resul
         };
         let command = scenario.monitor.map(String::from);
         let run_command = || run(command.as_slice());
-        let typists = typists(scenario.typed, &monitor)?;
-        let mut calls: Vec<_> = typists.iter().map(|(when, typist)| (*when, &**typist)).collect();
+        let (typists, steps) = (typists(scenario.typed, &monitor)?, typists(scenario.steps, &monitor)?);
+        let mut calls = calls_of(&typists);
         calls.extend([
             (MONITOR_REQUEST, &run_command as &dyn Fn()),
             (LAST_MESSAGE, &look),
             (PICTURE_REQUEST, &look_and_tell),
         ]);
-        let watch = Watch { stop_after, press_key_at: Some(KEY_REQUEST), calls: &calls, echo: false };
+        let steps = &calls_of(&steps);
+        let watch = Watch { stop_after, press_key_at: Some(KEY_REQUEST), calls: &calls, steps, echo: false };
         qemu::supervise(machine, watch, TIME_LIMIT)
     };
+    // To look at what happened when all went well too.
+    std::fs::write(dir.join(format!("{id}.txt")), &output).map_err(|e| e.to_string())?;
     let mut disks = image::check_changes(&disk, &before, scenario.new_files);
     if let Some(decoy) = &decoy {
         disks =
@@ -2016,6 +2214,7 @@ pub fn run_interactive(cmdline: &str) -> Result<(), String> {
         drive: Drive::Usb,
         iommu: BOOT.iommu,
         devices: if cmdline.contains("test=program-device") { FOR_DRIVERS } else { &[] },
+        has_keyboard: BOOT.has_keyboard,
         other_disk: None,
         restarts: false,
     };
@@ -2023,7 +2222,7 @@ pub fn run_interactive(cmdline: &str) -> Result<(), String> {
     let monitor = MonitorSocket::new();
     let machine = qemu::with_verdict(qemu::with_serial(machine, &monitor));
     let typists = typists(BOOT.typed, &monitor)?;
-    let calls: Vec<_> = typists.iter().map(|(when, typist)| (*when, &**typist)).collect();
+    let calls = calls_of(&typists);
     let watch = Watch { echo: true, calls: &calls, ..Watch::default() };
     let (end, _) = qemu::supervise(machine, watch, TIME_LIMIT);
     println!("\n== machine ended: {end:?} ({})", qemu::accelerator());
@@ -2064,6 +2263,7 @@ pub fn boot_release(times: usize) -> Result<Vec<String>, String> {
         drive: BOOT.drive,
         iommu: BOOT.iommu,
         devices: BOOT.devices,
+        has_keyboard: BOOT.has_keyboard,
         other_disk: None,
         restarts: false,
     };
@@ -2071,7 +2271,7 @@ pub fn boot_release(times: usize) -> Result<Vec<String>, String> {
         let monitor = MonitorSocket::new();
         let machine = qemu::with_serial(qemu::machine(&disk, &variables, &hardware)?, &monitor);
         let typists = typists(BOOT.typed, &monitor)?;
-        let calls: Vec<_> = typists.iter().map(|(when, typist)| (*when, &**typist)).collect();
+        let calls = calls_of(&typists);
         let watch = Watch { stop_after: &[ENDED_WELL], calls: &calls, ..Watch::default() };
         match qemu::supervise(machine, watch, TIME_LIMIT) {
             (End::TextSeen, output) => Ok(output),

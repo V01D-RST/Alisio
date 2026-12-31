@@ -22,7 +22,7 @@ use crate::console::{FRAGILE, TYPING};
 use crate::failures::{ARCHIVE, PLACE, open_handles};
 use crate::objects::PAGE;
 use crate::team::{MS, SECOND, soon};
-use crate::{family, requests};
+use crate::{family, finders, requests};
 
 /// A service that counts, and fails if it is asked to.
 pub const COUNTS: u64 = CHILDREN + 15;
@@ -138,10 +138,18 @@ pub fn manage_them(detail: u64, first: First) {
     let starter = Starter::new(&first.own, ARCHIVE, PLACE).expect("the kernel gives it");
     let before = open_handles();
     let start = now();
-    let tables = [ALL_KINDS, TOO_MANY_DOORS, NOBODY_THERE, TYPING, FRAGILE, family::TABLE, requests::TABLE];
-    let table = tables[detail as usize];
+    let table = match detail {
+        0 => ALL_KINDS,
+        1 => TOO_MANY_DOORS,
+        2 => NOBODY_THERE,
+        3 => TYPING,
+        4 => FRAGILE,
+        5 => family::TABLE,
+        6 => requests::TABLE,
+        _ => finders::TABLE,
+    };
     let outcome = manager::run(table, starter, &first);
-    let wants_to_restart = table.iter().any(|entry| entry.number == requests::ASKS_INIT);
+    let wants_to_restart = table.iter().any(|entry| entry.asks_init);
     assert_eq!(outcome, if wants_to_restart { Outcome::Restart } else { Outcome::Done });
     let time = now() - start;
     assert!(detail != 2 || time < 10 * SECOND, "it waited for those that were not there: {} ms", time / MS);

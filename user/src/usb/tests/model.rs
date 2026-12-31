@@ -310,6 +310,28 @@ impl World {
         inner.pages = pages.iter().copied().zip(0..).collect();
     }
 
+    /// The driver has finished, and that memory is of somebody else. Then every device has something to say, and
+    /// time goes by. The manual says that the controller can do anything if it stops while it waits for one
+    /// (section 5.4.1): the one of QEMU still writes what that says.
+    pub fn take_back(&self) {
+        let mut inner = self.inner();
+        assert_eq!(inner.status & HALTED, HALTED, "it uses the memory");
+        inner.pages.clear();
+        for slot in 0..inner.slots.len() {
+            let waits = |index: &usize| inner.slots[slot].pipes[*index].going.is_some();
+            let waiting: Vec<_> = (2..inner.slots[slot].pipes.len()).filter(waits).collect();
+            let Some((node, _)) = inner.slots[slot].node else { continue };
+            let node_there = &mut inner.nodes[node];
+            for index in waiting {
+                node_there.gadget.data.push_back((endpoint_address(index), Answer::Data(vec![0])));
+            }
+            node_there.sockets.iter_mut().for_each(|socket| socket.changes |= CONNECTION);
+            inner.wake(node);
+        }
+        drop(inner);
+        self.rest(1000 * MS);
+    }
+
     /// Puts something in a port. `is_stuck` is that the two sides do not understand each other at first.
     pub fn plug(&self, place: Place, gadget: Gadget, is_stuck: bool) -> usize {
         self.inner().plug(place, gadget, is_stuck)
@@ -345,10 +367,6 @@ impl World {
     /// How many devices it knows.
     pub fn slots(&self) -> usize {
         self.inner().slots.iter().filter(|slot| slot.state != 0).count()
-    }
-
-    pub fn is_halted(&self) -> bool {
-        self.inner().status & HALTED != 0
     }
 
     /// Whether the firmware would still be called, or has the controller.

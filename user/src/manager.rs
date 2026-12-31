@@ -256,7 +256,8 @@ impl Manager<'_> {
                 true
             }
             Some(index) if found.is_gone => {
-                if is_new {
+                // When all ends, whoever found it does it after its driver.
+                if is_new && !matches!(self.states[index], State::Over) {
                     log!(
                         "{} is not there any more, for {}",
                         found.identity,

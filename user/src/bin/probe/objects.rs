@@ -13,7 +13,9 @@ use system::{call, exit, log};
 
 use crate::failures::{self, FAILS};
 use crate::team::{close_all, soon};
-use crate::{built_in, console, devices, drivers, family, groups, load, messages, requests, services, waits};
+use crate::{
+    built_in, console, devices, drivers, family, finders, groups, load, messages, requests, services, waits,
+};
 
 /// Exits at once, with the detail as its code.
 pub const EXITS: u64 = CHILDREN;
@@ -81,6 +83,8 @@ pub fn be_a_child(what: u64, detail: u64, given: Handle) {
             family::be_one(what, given)
         }
         requests::ASKS_INIT => requests::ask_init(given),
+        finders::FINDS_DEVICES => finders::find_devices(given),
+        finders::DRIVES_A_TOY => finders::be_a_toy(given),
         drivers::SERVES..=drivers::FAILS_AT_ONCE => drivers::be_one(what, detail, given),
         _ => panic!("nobody knows how to be the child {what}"),
     }

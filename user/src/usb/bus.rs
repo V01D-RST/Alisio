@@ -197,7 +197,7 @@ impl<'a, M: Machine> Bus<'a, M> {
 
     /// The last thing.
     pub fn finish(self) -> Result<(), Failure> {
-        start::halt(&self.machine, &self.capabilities)
+        start::silence(&self.machine, &self.capabilities)
     }
 
     pub(super) fn with<T>(&self, job: impl FnOnce(&mut Memory) -> T) -> T {

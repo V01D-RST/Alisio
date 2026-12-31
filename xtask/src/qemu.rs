@@ -51,6 +51,8 @@ pub struct Watch<'a> {
     pub press_key_at: Option<&'a str>,
     /// Call each of these every time its text appears.
     pub calls: &'a [(&'a str, &'a dyn Fn())],
+    /// Call each of these once, when its text appears after that of the one before.
+    pub steps: &'a [(&'a str, &'a dyn Fn())],
     /// Show the output as it comes.
     pub echo: bool,
 }
@@ -77,6 +79,35 @@ impl<'a> Search<'a> {
     }
 }
 
+/// Texts that have to appear one after another.
+struct InOrder<'a> {
+    left: std::vec::IntoIter<&'a str>,
+    /// What to look for now.
+    next: Option<Search<'a>>,
+}
+
+impl<'a> InOrder<'a> {
+    fn new(texts: impl Iterator<Item = &'a str>) -> Self {
+        let mut left = texts.collect::<Vec<_>>().into_iter();
+        Self { next: left.next().map(Search::new), left }
+    }
+
+    /// Whether the next one has appeared.
+    fn goes_on_in(&mut self, output: &[u8]) -> bool {
+        let Some(search) = &mut self.next else { return false };
+        let is_there = search.finds_in(output);
+        if is_there {
+            let done = search.done;
+            self.next = self.left.next().map(|text| Search { text, done });
+        }
+        is_there
+    }
+
+    fn is_over(&self) -> bool {
+        self.next.is_none()
+    }
+}
+
 /// Runs `command`, collecting its output, until it ends, `watch` says so or runs out of time.
 pub fn supervise(mut command: Command, watch: Watch, limit: Duration) -> (End, String) {
     let deadline = Instant::now() + limit;
@@ -97,7 +128,9 @@ pub fn supervise(mut command: Command, watch: Watch, limit: Duration) -> (End, S
         }
     });
     let mut output = Vec::new();
-    let (mut stop_after, mut done) = (watch.stop_after, 0);
+    let mut stop_after = InOrder::new(watch.stop_after.iter().copied());
+    let mut steps = InOrder::new(watch.steps.iter().map(|(text, _)| *text));
+    let mut step_calls = watch.steps.iter().map(|(_, call)| call);
     let mut press_key_at = watch.press_key_at.map(Search::new);
     let mut calls: Vec<_> = watch.calls.iter().map(|(text, call)| (Search::new(text), call)).collect();
     let stopped = 'watching: loop {
@@ -110,17 +143,13 @@ pub fn supervise(mut command: Command, watch: Watch, limit: Duration) -> (End, S
                     print!("{}", String::from_utf8_lossy(&bytes));
                 }
                 output.extend(bytes);
-                while let [text, rest @ ..] = stop_after {
-                    let mut search = Search { text, done };
-                    let is_there = search.finds_in(&output);
-                    done = search.done;
-                    if !is_there {
-                        break;
-                    }
-                    if rest.is_empty() {
+                while stop_after.goes_on_in(&output) {
+                    if stop_after.is_over() {
                         break 'watching Some(End::TextSeen);
                     }
-                    stop_after = rest;
+                }
+                while steps.goes_on_in(&output) {
+                    step_calls.next().expect("each one has its text")();
                 }
                 while press_key_at.as_mut().is_some_and(|text| text.finds_in(&output)) {
                     let _ = keyboard.write_all(b"\r"); // fails only if the machine has just ended
@@ -309,6 +338,8 @@ pub struct Hardware<'a> {
     pub iommu: Option<&'a str>,
     /// Others, in QEMU's words.
     pub devices: &'a [&'a str],
+    /// The one that is not USB.
+    pub has_keyboard: bool,
     /// An NVMe disk to leave alone.
     pub other_disk: Option<&'a Path>,
     /// Whether the machine may restart; otherwise that ends it.
@@ -323,13 +354,20 @@ pub fn machine(image: &Path, variables: &Path, hardware: &Hardware) -> Result<Co
     let mut qemu = Command::new("qemu-system-x86_64");
     // An IOMMU can only check the interrupts of the devices that KVM leaves to QEMU.
     let is_split = hardware.iommu.is_some() && accelerator() == "kvm";
-    let kind = ["q35,memory-backend=ram", if is_split { ",kernel-irqchip=split" } else { "" }].concat();
+    let kind = [
+        "q35,memory-backend=ram",
+        if is_split { ",kernel-irqchip=split" } else { "" },
+        if hardware.has_keyboard { "" } else { ",i8042=off" },
+    ]
+    .concat();
     qemu.args(["-machine", &kind, "-cpu", hardware.cpu, "-smp", hardware.cpus])
         .args(["-accel", accelerator(), "-m", &hardware.memory_mib.to_string()])
         .arg("-object")
         // It can be more than this computer has: only what is used takes any.
         .arg(format!("memory-backend-ram,id=ram,size={}M,reserve=off", hardware.memory_mib))
-        .args(["-display", "none", "-nic", "none", "-vga", "none"]);
+        .args(["-display", "none", "-nic", "none", "-vga", "none"])
+        // For whatever has sound.
+        .args(["-audiodev", "none,id=silence"]);
     // Before all the others, or it would not look after them.
     if let Some(iommu) = hardware.iommu {
         qemu.args(["-device", iommu]);
@@ -446,6 +484,19 @@ mod tests {
         let watch = Watch { calls: &[("ready", &call)], ..Watch::default() };
         assert_eq!(supervise(command, watch, Duration::from_secs(10)).0, End::Success);
         assert_eq!(calls.get(), 3);
+    }
+
+    #[test]
+    fn steps_are_taken_once_and_in_order() {
+        let taken = std::cell::RefCell::new(String::new());
+        let (first, second) = (|| taken.borrow_mut().push('1'), || taken.borrow_mut().push('2'));
+        let mut command = Command::new("sh");
+        command.args(["-c", "echo b a b; sleep 0.1; echo a; sleep 0.1; echo b; exit 33"]);
+        let steps: [(&str, &dyn Fn()); 5] =
+            [("a", &first), ("b", &second), ("a", &first), ("b", &second), ("b", &first)];
+        let watch = Watch { steps: &steps, ..Watch::default() };
+        assert_eq!(supervise(command, watch, Duration::from_secs(10)).0, End::Success);
+        assert_eq!(*taken.borrow(), "1212");
     }
 
     #[test]

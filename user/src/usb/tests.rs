@@ -79,7 +79,7 @@ fn play(traits: Traits, seed: u64, prepare: impl FnOnce(&World), scene: impl FnO
         scene(&mut Stage { world, bus: &bus, turn: &mut turn, found: Vec::new() });
     }
     assert_eq!(bus.finish(), Ok(()));
-    assert!(world.is_halted());
+    world.take_back();
 }
 
 #[test]
@@ -461,6 +461,22 @@ fn a_driver_that_goes_does_not_leave_anything_for_the_next_one() {
         };
         play_often(10, |_| (), scene);
     }
+}
+
+/// See [`World::take_back`].
+#[test]
+fn a_controller_that_waits_for_its_devices_stops_too() {
+    let with_a_keyboard = |stage: &mut Stage| {
+        let (_, keyboard) = plug_one(stage, (0, 1), Gadget::keyboard(Speed::High));
+        assert!(stage.bus.read(keyboard, 0x81));
+        stage.pass(SECOND);
+    };
+    play_often(10, |_| (), with_a_keyboard);
+    let with_a_hub = |stage: &mut Stage| {
+        stage.world.plug((0, 1), Gadget::hub(Speed::High, 4), false);
+        stage.pass(SECOND);
+    };
+    play_often(10, |_| (), with_a_hub);
 }
 
 #[test]

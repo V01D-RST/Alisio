@@ -186,7 +186,7 @@ impl<M: Machine> Bus<'_, M> {
             }
         }
         if changes & CHANGED_POWER != 0 {
-            crate::log!("port {port} of a hub: too much current");
+            self.device(slot, |hub| crate::log!("{}.{port}: too much current", hub.path));
         }
         let was_reset = changes & (WAS_RESET | WAS_WARM_RESET) != 0;
         let update = |port: &mut Port| port.update(last, changes & CHANGED_CONNECTION != 0, was_reset);
