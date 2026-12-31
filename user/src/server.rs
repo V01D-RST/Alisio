@@ -261,6 +261,13 @@ impl Server {
         door.connections[connection.index].as_ref().map(Owned::get)
     }
 
+    /// Whether the other side is closed. There could be no event for that yet: whoever comes later can be seen
+    /// first.
+    pub fn has_gone(&self, connection: Connection) -> bool {
+        let is_closed = |channel| wait_for(ConditionKind::CLOSED, channel, NOW).is_ok();
+        self.channel(connection).is_none_or(is_closed)
+    }
+
     /// From where the client that is there comes.
     pub fn origin(&self, connection: Connection) -> Option<Origin> {
         self.doors[connection.door].as_ref().map(|door| door.origin)

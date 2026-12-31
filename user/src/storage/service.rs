@@ -180,7 +180,7 @@ pub fn run(own: &Own, channel: Handle) -> Result<(), Problem> {
             Event::Own => return Err(Failure::Gone.into()),
             Event::Finish => return Ok(()),
             Event::Opened(_) => (),
-            Event::Closed(connection) => service.forget(&stick, connection)?,
+            Event::Closed(connection) => service.give_back(&stick, |_, owner| owner == connection)?,
             Event::Request(connection, reply) => service.attend(&stick, connection, reply)?,
         }
     }
@@ -222,10 +222,14 @@ struct Service<'a> {
 }
 
 impl Service<'_> {
-    /// That client is not there any more.
-    fn forget(&mut self, stick: &Stick, connection: Connection) -> Result<(), Failure> {
+    /// Ends the loans of those clients.
+    fn give_back(
+        &mut self,
+        stick: &Stick,
+        is_one: impl Fn(&Server, Connection) -> bool,
+    ) -> Result<(), Failure> {
         for loan in &mut self.loans {
-            if let Some(loan) = loan.take_if(|loan| loan.owner == connection) {
+            if let Some(loan) = loan.take_if(|loan| is_one(&self.server, loan.owner)) {
                 stick.interface.give_back(loan.number)?;
             }
         }
@@ -260,13 +264,18 @@ impl Service<'_> {
         answer: &mut [u8; Description::LEN],
     ) -> Result<usize, Trouble> {
         let refused = Trouble::Answer(Fault::Refused);
+        let request = Request::read(&self.server.letter).ok_or(refused)?;
+        if matches!(request, Request::Lend(..)) && self.loans.iter().all(Option::is_some) {
+            // The one that had them could have gone.
+            self.give_back(stick, Server::has_gone).map_err(Trouble::End)?;
+        }
         let origin = self.server.origin(connection).ok_or(refused)?;
         let is_its = |doors: &&Doors| doors.reads == origin || doors.writes == origin;
         let doors = self.doors.iter().flatten().find(is_its).ok_or(refused)?;
         let (partition, can_write) = (doors.partition, doors.writes == origin);
         let disk = self.disk.as_mut().ok_or(refused)?;
         let is_its = |loan: &Loan, number: u8| loan.owner == connection && loan.number == number;
-        let result = match Request::read(&self.server.letter).ok_or(refused)? {
+        let result = match request {
             Request::Describe => {
                 *answer = Description { partition, can_write }.write();
                 return Ok(answer.len());

@@ -11,7 +11,7 @@ use system::devices::Which;
 use system::log;
 use system::manager::requests::{self, INIT, Init, Program, Request as ToInit, State};
 use system::manager::table::Entry;
-use system::messages::{ask, create_channel, receive};
+use system::messages::{ask, create_channel, receive, send};
 use system::names::Name;
 use system::objects::{Owned, create_memory, map};
 use system::programs::{Child, Limits, start_one};
@@ -107,7 +107,7 @@ pub fn use_a_disk(channel: Handle) {
     leave_the_partition(&writer, &partition);
     use_what_others_lent(&reader, &writer);
     ask_for_nonsense(&reader);
-    lend_everything(&doors[0]);
+    lend_everything(&doors[0], &writer);
     // Both work after all that.
     for user in [&reader, &writer] {
         assert_eq!(user.volume.read(user.piece(0, 1)), Ok(()));
@@ -227,9 +227,12 @@ fn ask_for_nonsense(reader: &User) {
     assert_eq!(result.map(<[u8]>::len), Err(REFUSED));
 }
 
-/// What a client had lent when it goes is there again for the next one.
-fn lend_everything(door: &Owned) {
+/// What a client had lent when it goes is there again for the next one, also if the driver is so busy with somebody
+/// else that it sees the next one before it knows that the other has gone.
+fn lend_everything(door: &Owned, other: &User) {
     let memory = create_memory(PAGE).map(Owned::new).expect("there is room");
+    let mut letter = Letter::EMPTY;
+    Request::Read(other.piece(0, (LENT / SECTOR) as u32)).write(&mut letter);
     for round in 0..20 {
         let volume = Volume::behind(door.get()).expect("there is room for another one");
         // The program has one for itself, and two are of others.
@@ -237,6 +240,8 @@ fn lend_everything(door: &Owned) {
             assert!(volume.lend(memory.get(), 1).is_ok(), "round {round}");
         }
         assert_eq!(volume.lend(memory.get(), 1), Err(REFUSED), "round {round}");
+        // Nobody waits for what these say.
+        (0..3).for_each(|_| send(other.volume.channel(), &letter).expect("there is room for them"));
     }
     log!("self-test: what a client leaves behind is for the next one");
 }
