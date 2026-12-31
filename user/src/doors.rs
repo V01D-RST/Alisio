@@ -37,6 +37,8 @@ pub enum Failure {
     Lost,
     /// There is no service any more.
     Gone,
+    /// The service does not do that, or not for this program.
+    Refused,
     /// It is something else. If that is the limit, nobody knows either.
     Kernel(Error),
 }
@@ -51,6 +53,11 @@ pub struct Service {
 impl Service {
     pub fn new(door: Handle) -> Self {
         Self { door, connection: None }
+    }
+
+    /// Whatever this was waiting for is not wanted any more.
+    pub fn disconnect(&mut self) {
+        self.connection = None;
     }
 
     /// Sends the letter and waits for the answer, which takes its place.

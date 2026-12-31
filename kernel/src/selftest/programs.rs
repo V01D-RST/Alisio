@@ -38,6 +38,8 @@ pub fn run(test: &str, file: &'static [u8], others: &'static [u8]) {
         "services" => return services(file, others, 0),
         "deaf-service" => return services(file, others, 1),
         "absent-services" => return services(file, others, 2),
+        "console" => return services(file, others, 3),
+        "console-that-fails" => return services(file, others, 4),
         "devices" => return devices(file, others),
         "device-services" => return drivers(file, others, 2),
         "device-mistakes" => return drivers(file, others, 4),

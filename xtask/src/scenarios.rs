@@ -117,7 +117,7 @@ const BOOT: Scenario = Scenario {
         "protection: ",
         "measured: firmware ",
         "init: hello from outside the kernel",
-        "init: starting log partner measure",
+        "init: starting log console keyboard partner measure",
         "measure: measured: call ",
         " ns, guest call ",
         "measure: measured: clone ",
@@ -207,6 +207,64 @@ const SCREEN_AND_KEYBOARD: Scenario = Scenario {
     ..DRIVERS
 };
 
+const TYPING: Scenario = Scenario {
+    name: "somebody types with a Spanish keyboard, and programs read it",
+    cmdline: "test=program-console",
+    typed: &[
+        ("self-test: waiting for answer 1", "¿El pingüino añora a su cigüeña, según José?{ret}"),
+        ("self-test: waiting for answer 2", "ÁÉÍÓÚÑÇ ÀÖî {alt_r-4}o a@b.es 5€ #1 [x] º·ª \\|{ret}"),
+        (
+            "self-test: waiting for answer 3",
+            "mundo{home}hola {end}!x{backspace}{left}{left}{delete}O{end}.{ret}",
+        ),
+        (
+            "self-test: waiting for answer 4",
+            "{caps_lock}ñandú{caps_lock} {kp_1}{kp_decimal}{kp_5}{num_lock}{kp_4}{num_lock}0{kp_enter}",
+        ),
+        ("self-test: waiting for half a line", "a medias"),
+    ],
+    output: &[
+        "keyboard: ready",
+        "liar: self-test: the console did not believe a liar",
+        "reader: self-test: answer 1 is «¿El pingüino añora a su cigüeña, según José?»",
+        "reader: self-test: answer 2 is «ÁÉÍÓÚÑÇ ÀÖî õ a@b.es 5€ #1 [x] º·ª \\|»",
+        "reader: self-test: answer 3 is «hola mundO!.»",
+        "reader: self-test: answer 4 is «ÑANDÚ 1.05»",
+        "probe: self-test: nothing was left of the services",
+        "self-test: services left nothing behind",
+        "boot complete",
+    ],
+    seen: &[
+        "¿Qué es? ¿El pingüino añora a su cigüeña, según José?",
+        "¿Qué es? ÑANDÚ 1.05",
+        "missing: and here a medias",
+        PICTURE_REQUEST,
+    ],
+    ..PROGRAM
+};
+
+const CONSOLE_THAT_FAILS: Scenario = Scenario {
+    name: "a console and a keyboard that fail are replaced, and nobody has to do anything",
+    cmdline: "test=program-console-that-fails",
+    typed: &[
+        ("keyboard: ready", "s{ret}"),
+        ("self-test: waiting for answer 2", "{caps_lock}do{f12}"),
+        ("self-test: waiting for answer 3", "tres{ret}"),
+    ],
+    output: &[
+        "reader: self-test: answer 1 is «s»",
+        "probe: keyboard failed with exception 14, so it starts again",
+        "reader: self-test: answer 2 is «DOS»",
+        "probe: console failed with exception 14, so it starts again",
+        "reader: self-test: answer 3 is «tres»",
+        "self-test: services left nothing behind",
+        "boot complete",
+    ],
+    // The new console has all the log, but what programs wrote in the other one is lost.
+    seen: &["probe: console failed with exception 14", "again: tres", "the last one:", PICTURE_REQUEST],
+    ..PROGRAM
+};
+
 /// What the devices tried, in order.
 const MISTAKES: &[&str] = &[
     IOMMU,
@@ -252,7 +310,7 @@ const SAVED_REPORT: &[&str] = &[
 const SAVED_LOG: &[&str] = &[
     "Alisio kernel",
     "MiB usable",
-    "init: starting log partner measure",
+    "init: starting log console keyboard partner measure",
     "measure: measured: full switch ",
     "measured: thread lock ",
     "boot complete",
@@ -1202,6 +1260,14 @@ const SCENARIOS: &[Scenario] = &[
         cpus: "1",
         output: SERVICES_DONE,
         ..PROGRAM
+    },
+    TYPING,
+    Scenario { name: "somebody types and programs read it, with one CPU", cpus: "1", ..TYPING },
+    CONSOLE_THAT_FAILS,
+    Scenario {
+        name: "a console and a keyboard that fail are replaced, with one CPU",
+        cpus: "1",
+        ..CONSOLE_THAT_FAILS
     },
     Scenario {
         name: "drivers have what is of their device and nothing else, with the kernel hidden",

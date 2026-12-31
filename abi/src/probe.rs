@@ -66,6 +66,7 @@ pub const GROUPS: u64 = 19;
 
 /// Starts services that fail and clients that lie, and looks after them. With 1 as detail, those that fail
 /// are so many that another one has too much to look at. With 2, those that fail are not there at the end.
+/// With 3, they are those of the console, and somebody has to type. With 4, those fail too.
 pub const SERVICES: u64 = 20;
 
 /// Starts drivers that fail in every way, one after another, for the same devices. With 1 as detail, one

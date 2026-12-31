@@ -1,6 +1,10 @@
 //! What runs in this system: see [`crate::manager`].
 
+use alisio_abi::program::built_in;
+
 use crate::birth::LOG_SERVICE;
+use crate::console::{CONSOLE, KEYBOARD};
+use crate::devices::Which;
 use crate::manager::table::{Entry, Kind};
 use crate::names::Name;
 use crate::programs::Limits;
@@ -18,6 +22,26 @@ pub const TABLE: &[Entry] = &[
         uses: &[],
         writes_log: true,
         drives: None,
+        limits: Limits { memory: 4 << 20, threads: 4 },
+    },
+    Entry {
+        name: CONSOLE,
+        program: "console",
+        number: 0,
+        kind: Kind::Service,
+        uses: &[LOG_SERVICE],
+        writes_log: false,
+        drives: Some(Which::Model { vendor: built_in::VENDOR, model: built_in::SCREEN }),
+        limits: Limits { memory: 4 << 20, threads: 4 },
+    },
+    Entry {
+        name: KEYBOARD,
+        program: "keyboard",
+        number: 0,
+        kind: Kind::Service,
+        uses: &[LOG_SERVICE, CONSOLE],
+        writes_log: false,
+        drives: Some(Which::Model { vendor: built_in::VENDOR, model: built_in::KEYBOARD }),
         limits: Limits { memory: 4 << 20, threads: 4 },
     },
     // STUB: the last two are there in each boot until there is a way to ask for them. Nothing depends on them.

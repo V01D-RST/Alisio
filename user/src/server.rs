@@ -18,7 +18,9 @@ pub const MAX_DOORS: usize = 31;
 /// Of each client. If it wants more, they wait until it closes others.
 const CONNECTIONS_EACH: usize = 3;
 pub const MAX_CONNECTIONS: usize = MAX_DOORS * CONNECTIONS_EACH;
-const _: () = assert!(1 + MAX_DOORS + MAX_CONNECTIONS <= MAX_CONDITIONS, "it could not wait for all");
+/// That of who started it, and something else: see [`Server::wait_or`].
+const OTHERS: usize = 2;
+const _: () = assert!(OTHERS + MAX_DOORS + MAX_CONNECTIONS <= MAX_CONDITIONS, "it could not wait for all");
 
 /// What whoever started a program can tell it later.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -70,6 +72,8 @@ pub enum Event {
     /// It is in [`Server::letter`]. If somebody waits for the answer, there is something to answer with.
     Request(Connection, Option<Owned>),
     Closed(Connection),
+    /// Something else that the service was waiting for: see [`Server::wait_or`].
+    Own,
     /// See [`Order::Finish`].
     Finish,
 }
@@ -104,14 +108,15 @@ pub struct Server {
 }
 
 /// Who is looked at first, so that nobody waits for ever because another one always has something to do:
-/// neither a client, nor a connection of a client that has several.
+/// neither a client, nor a connection of a client that has several, nor the service itself.
 struct Turns {
+    is_own_first: bool,
     door: usize,
     connections: [usize; MAX_DOORS],
 }
 
 impl Turns {
-    const START: Self = Self { door: 0, connections: [0; MAX_DOORS] };
+    const START: Self = Self { is_own_first: true, door: 0, connections: [0; MAX_DOORS] };
 
     fn doors(&self) -> impl Iterator<Item = usize> + use<> {
         (self.door..MAX_DOORS).chain(0..self.door)
@@ -122,20 +127,27 @@ impl Turns {
         (first..CONNECTIONS_EACH).chain(0..first)
     }
 
-    /// Something of this door was attended to, so the next time it is the last one.
-    fn door_had_one(&mut self, door: usize) {
-        self.door = (door + 1) % MAX_DOORS;
+    /// What of the service itself goes before the rest, and what goes after it.
+    fn split<T>(&self, own: Option<T>) -> (Option<T>, Option<T>) {
+        if self.is_own_first { (own, None) } else { (None, own) }
     }
 
-    fn connection_had_one(&mut self, Connection { door, index }: Connection) {
-        self.door_had_one(door);
-        self.connections[door] = (index + 1) % CONNECTIONS_EACH;
+    /// That one was attended to, so the next time it is the last one.
+    fn had_one(&mut self, place: Place) {
+        self.is_own_first = !matches!(place, Place::Own);
+        if let Place::Door(door) | Place::Connection(Connection { door, .. }) = place {
+            self.door = (door + 1) % MAX_DOORS;
+        }
+        if let Place::Connection(Connection { door, index }) = place {
+            self.connections[door] = (index + 1) % CONNECTIONS_EACH;
+        }
     }
 }
 
 /// What a condition is about.
 #[derive(Clone, Copy)]
 enum Place {
+    Own,
     Starter,
     Door(usize),
     Connection(Connection),
@@ -160,16 +172,24 @@ impl Server {
 
     /// Waits until there is something to do.
     pub fn wait(&mut self) -> Event {
+        self.wait_or(None)
+    }
+
+    /// The same, or until that is ready, and then this gives [`Event::Own`].
+    pub fn wait_or(&mut self, own: Option<Condition>) -> Event {
         loop {
             self.close_what_is_left();
             let mut list = [Condition::default(); MAX_CONDITIONS];
             let mut places = [Place::Starter; MAX_CONDITIONS];
             let mut count = 0;
-            self.for_each_place(|place, channel| {
-                list[count] = on(ConditionKind::MESSAGE, channel);
-                places[count] = place;
+            let mut add = |place, condition| {
+                (places[count], list[count]) = (place, condition);
                 count += 1;
-            });
+            };
+            let (first, last) = self.turns.split(own);
+            first.into_iter().for_each(|own| add(Place::Own, own));
+            self.for_each_place(|place, channel| add(place, on(ConditionKind::MESSAGE, channel)));
+            last.into_iter().for_each(|own| add(Place::Own, own));
             let event = match wait_any(&list[..count], NEVER) {
                 Ok(index) => self.attend(places[index]),
                 Err(error) => Err(error),
@@ -198,16 +218,12 @@ impl Server {
     }
 
     fn attend(&mut self, place: Place) -> Result<Option<Event>, Error> {
+        self.turns.had_one(place);
         match place {
+            Place::Own => Ok(Some(Event::Own)),
             Place::Starter => self.obey(),
-            Place::Door(number) => {
-                self.turns.door_had_one(number);
-                self.open(number)
-            }
-            Place::Connection(connection) => {
-                self.turns.connection_had_one(connection);
-                self.read(connection)
-            }
+            Place::Door(number) => self.open(number),
+            Place::Connection(connection) => self.read(connection),
         }
     }
 
@@ -324,12 +340,24 @@ mod tests {
             let index = turns.connections(door).next().expect("they are there");
             let connection = Connection { door, index };
             attended[connection.number()] += 1;
-            turns.connection_had_one(connection);
+            turns.had_one(Place::Connection(connection));
         }
         for door in CLIENTS {
             let each = (0..CONNECTIONS_EACH).map(|index| attended[Connection { door, index }.number()]);
             assert_eq!(each.collect::<Vec<_>>(), [10; CONNECTIONS_EACH], "client {door}");
         }
+    }
+
+    #[test]
+    fn a_service_that_always_has_something_of_its_own_and_its_clients_take_turns() {
+        let mut turns = Turns::START;
+        let attended = array::from_fn::<_, 6, _>(|_| {
+            let is_own = turns.split(Some(())).0.is_some();
+            turns.had_one(if is_own { Place::Own } else { Place::Door(3) });
+            is_own
+        });
+        assert_eq!(attended, [true, false, true, false, true, false]);
+        assert_eq!(turns.split(None::<()>), (None, None));
     }
 
     #[test]

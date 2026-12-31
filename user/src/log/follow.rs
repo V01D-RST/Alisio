@@ -59,6 +59,12 @@ fn read_piece(letter: &Letter) -> Option<(u64, &[u8])> {
     letter.bytes().split_first_chunk().map(|(start, text)| (u64::from_le_bytes(*start), text))
 }
 
+/// Without the line at the end that is cut, which comes later, all of it.
+fn whole_lines(text: &[u8]) -> &[u8] {
+    let end = text.iter().rposition(|byte| *byte == b'\n').map_or(text.len(), |last| last + 1);
+    &text[..end]
+}
+
 /// Gives the text to `tell`, except the last character if it is cut, and returns how many bytes that is. There
 /// is a `?` in the place of anything else that is not text.
 fn tell_whole_characters(text: &[u8], mut tell: impl FnMut(&str)) -> usize {
@@ -116,7 +122,8 @@ impl Follower {
         match receive(connection.get(), &mut letter, NOW) {
             Ok(_) => {
                 if let Some((start, text)) = read_piece(&letter) {
-                    self.next = start.saturating_add(tell_whole_characters(text, tell) as u64);
+                    let told = tell_whole_characters(whole_lines(text), tell);
+                    self.next = start.saturating_add(told as u64);
                 }
                 self.ask();
             }
@@ -130,6 +137,15 @@ impl Follower {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_line_that_is_cut_waits_for_the_rest() {
+        assert_eq!(whole_lines(b"one\ntwo\nthr"), b"one\ntwo\n");
+        assert_eq!(whole_lines(b"one\n"), b"one\n");
+        // It does not fit in a piece, or it is the start of one that somebody writes little by little.
+        assert_eq!(whole_lines(b"one"), b"one");
+        assert_eq!(whole_lines(b""), b"");
+    }
 
     #[test]
     fn a_character_that_is_cut_waits_for_the_rest() {

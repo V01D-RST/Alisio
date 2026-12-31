@@ -20,6 +20,7 @@ use system::{call, exit, log};
 
 mod built_in;
 mod clones;
+mod console;
 mod devices;
 mod drivers;
 mod edu;

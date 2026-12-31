@@ -29,7 +29,7 @@ fn main(_: u64, channel: Handle) -> u32 {
                 };
                 server.answer(reply, if is_right { &[] } else { REFUSED });
             }
-            Event::Opened(_) | Event::Closed(_) => (),
+            Event::Opened(_) | Event::Closed(_) | Event::Own => (),
             Event::Finish => return 0,
         }
         followed.send(&server, machine);

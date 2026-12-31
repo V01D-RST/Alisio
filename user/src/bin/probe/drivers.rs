@@ -105,7 +105,7 @@ fn serve(own: &Own, channel: Handle) {
                 };
                 server.answer(reply, &[is_right.into()]);
             }
-            Event::Opened(_) | Event::Closed(_) => (),
+            Event::Opened(_) | Event::Closed(_) | Event::Own => (),
             Event::Finish => return,
         }
     }

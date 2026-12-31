@@ -3,6 +3,7 @@
 
 pub mod codes;
 pub mod controller;
+pub mod driver;
 
 /// One of the keys of a keyboard, as USB numbers them, so that it does not matter where it is connected: the
 /// usages of the page 07h of the HID Usage Tables 1.5, section 10. They have the names of the keys of the
@@ -51,4 +52,14 @@ pub struct Change {
 pub struct Lights {
     pub caps: bool,
     pub num: bool,
+}
+
+impl Lights {
+    pub fn to_byte(self) -> u8 {
+        u8::from(self.num) | u8::from(self.caps) << 1
+    }
+
+    pub fn from_byte(byte: u8) -> Self {
+        Self { num: byte & 1 != 0, caps: byte & 2 != 0 }
+    }
 }

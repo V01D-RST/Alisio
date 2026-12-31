@@ -17,6 +17,7 @@ use system::server::{Event, Server};
 use system::waits::*;
 use system::{exit, log, manager};
 
+use crate::console::{FRAGILE, TYPING};
 use crate::failures::{ARCHIVE, PLACE, open_handles};
 use crate::objects::PAGE;
 use crate::team::{MS, SECOND, soon};
@@ -136,7 +137,7 @@ pub fn manage_them(detail: u64, first: First) {
     let starter = Starter::new(&first, ARCHIVE, PLACE).expect("the kernel gives it");
     let before = open_handles();
     let start = now();
-    let table = [ALL_KINDS, TOO_MANY_DOORS, NOBODY_THERE][detail as usize];
+    let table = [ALL_KINDS, TOO_MANY_DOORS, NOBODY_THERE, TYPING, FRAGILE][detail as usize];
     manager::run(table, starter, first.machine);
     let time = now() - start;
     assert!(detail != 2 || time < 10 * SECOND, "it waited for those that were not there: {} ms", time / MS);
@@ -231,7 +232,7 @@ fn count(channel: Handle, before_the_end: impl FnOnce(&mut Server)) {
                     None => server.answer(reply, REFUSED),
                 }
             }
-            Event::Opened(_) | Event::Closed(_) => (),
+            Event::Opened(_) | Event::Closed(_) | Event::Own => (),
             Event::Finish => return before_the_end(&mut server),
         }
     }
@@ -258,7 +259,7 @@ fn write_a_little(own: Own, channel: Handle) {
                 }
                 server.answer(reply, &[]);
             }
-            Event::Opened(_) | Event::Closed(_) => (),
+            Event::Opened(_) | Event::Closed(_) | Event::Own => (),
             Event::Finish => return,
         }
         followed.send(&server, machine);

@@ -1,0 +1,216 @@
+//! Programs that read what somebody types, and others that make it difficult.
+
+use alisio_abi::probe::*;
+use alisio_abi::program::*;
+use system::birth::{DEVICE, LOG_SERVICE, Own, receive_own};
+use system::console::desk::Memory;
+use system::console::service::Waiting;
+use system::console::{CONSOLE, Console, KEYBOARD, LONGEST_PROMPT, REFUSED, service};
+use system::devices::{Device, Which};
+use system::doors::{Failure, connect};
+use system::keyboard::controller::Ports;
+use system::keyboard::driver::{self, Pc};
+use system::keyboard::{Change, Key};
+use system::log;
+use system::log::follow::Follower;
+use system::manager::table::Entry;
+use system::messages::send;
+use system::names::Name;
+use system::server::{Event, Server};
+use system::waits::{after, now, on};
+
+use crate::services::{self, BY_MISTAKE, fail, once, service, service_of};
+use crate::team::{MS, SECOND, soon};
+
+/// Reads several lines, and leaves something on the screen for a picture.
+pub const READS_LINES: u64 = CHILDREN + 33;
+/// Sends what it should not to the console.
+pub const LIES_TO_THE_CONSOLE: u64 = CHILDREN + 34;
+/// A console that fails if somebody writes [`FAIL`].
+pub const FRAGILE_CONSOLE: u64 = CHILDREN + 35;
+/// The driver of a keyboard that fails with one of the keys, and leaves an order half done.
+pub const FRAGILE_KEYBOARD: u64 = CHILDREN + 36;
+/// Reads lines, although all the others fail.
+pub const READS_AFTER_FAILURES: u64 = CHILDREN + 37;
+
+const READER: Name = Name::new("reader");
+const LIAR: Name = Name::new("liar");
+
+const SCREEN: Which = Which::Model { vendor: built_in::VENDOR, model: built_in::SCREEN };
+const PC_KEYBOARD: Which = Which::Model { vendor: built_in::VENDOR, model: built_in::KEYBOARD };
+
+/// The same services as in the published system.
+pub const TYPING: &[Entry] = &[
+    services::LOG,
+    Entry { program: "console", drives: Some(SCREEN), ..service(CONSOLE, 0, &[LOG_SERVICE]) },
+    Entry { program: "keyboard", drives: Some(PC_KEYBOARD), ..service(KEYBOARD, 0, &[LOG_SERVICE, CONSOLE]) },
+    once(READER, READS_LINES, &[LOG_SERVICE, CONSOLE]),
+    once(LIAR, LIES_TO_THE_CONSOLE, &[LOG_SERVICE, CONSOLE]),
+];
+
+pub const FRAGILE: &[Entry] = &[
+    services::LOG,
+    Entry { drives: Some(SCREEN), ..service(CONSOLE, FRAGILE_CONSOLE, &[LOG_SERVICE]) },
+    Entry { drives: Some(PC_KEYBOARD), ..service(KEYBOARD, FRAGILE_KEYBOARD, &[LOG_SERVICE, CONSOLE]) },
+    once(READER, READS_AFTER_FAILURES, &[LOG_SERVICE, CONSOLE]),
+];
+
+pub fn be_one(what: u64, channel: Handle) {
+    let own = receive_own(channel).expect("whoever started this left them there");
+    match what {
+        READS_LINES => read_lines(&own),
+        LIES_TO_THE_CONSOLE => lie(&own),
+        FRAGILE_CONSOLE => serve_until_it_fails(&own, channel),
+        FRAGILE_KEYBOARD => drive_until_it_fails(&own, channel),
+        _ => read_after_failures(&own),
+    }
+}
+
+fn console_of(own: &Own) -> Console {
+    Console::new(own.find(CONSOLE).expect("it is in the table"))
+}
+
+/// Whoever types does it when this says so, and then the line is in the log for whoever looks.
+fn read_and_tell(console: &mut Console, prompt: &str, number: u64) {
+    log!("self-test: waiting for answer {number}");
+    let mut letter = Letter::EMPTY;
+    let line = console.read(prompt, &mut letter, soon()).expect("somebody types");
+    log!("self-test: answer {number} is «{line}»");
+}
+
+const PICTURE: &str = "self-test: waiting for a picture of the screen";
+
+fn read_lines(own: &Own) {
+    let mut console = console_of(own);
+    console.write("What is this?\n", soon()).expect("there is a console");
+    (1..=4).for_each(|number| read_and_tell(&mut console, "¿Qué es? ", number));
+    // Nobody ends this one, and it is still there afterwards.
+    log!("self-test: waiting for half a line");
+    let mut letter = Letter::EMPTY;
+    let half = console.read("a part: ", &mut letter, after(3 * SECOND));
+    assert_eq!(half, Err(Failure::Kernel(Error::TIMED_OUT)));
+    log!("{PICTURE}");
+    console.write("The end is\nmissing: ", soon()).expect("there is a console");
+    let half = console.read("and here ", &mut letter, after(3 * SECOND));
+    assert_eq!(half, Err(Failure::Kernel(Error::TIMED_OUT)));
+}
+
+fn lie(own: &Own) {
+    let door = own.find(CONSOLE).expect("it is in the table");
+    let mut console = console_of(own);
+    let enter = [true, false].map(|is_down| Change { key: Key::ENTER, is_down });
+    let mut service = service_of(own, CONSOLE);
+    let mut refuse = |bytes: &[u8]| {
+        let mut letter = Letter::EMPTY;
+        letter.write(bytes, &[]);
+        service.ask(&mut letter, soon()).map(|()| letter.bytes() == [REFUSED])
+    };
+    for _ in 0..50 {
+        assert_eq!(console.press(&enter, soon()), Err(Failure::Refused), "it is not a keyboard");
+        for wrong in [&[][..], &[0], &[1, 0xff], &[3, 4], &[9; 100], &[2; LONGEST_PROMPT + 2]] {
+            assert_eq!(refuse(wrong), Ok(true), "{wrong:?}");
+        }
+    }
+    // While this one waits, it cannot ask for another line in the same connection. And if it goes away, the
+    // line is for the others.
+    let connections = [(); 3].map(|()| connect(door, soon()).expect("there is a console"));
+    let mut letter = Letter::EMPTY;
+    letter.write(&[2, b'?'], &[]);
+    let limit = after(SECOND);
+    let mut sent = 0;
+    while now() < limit {
+        // Nobody waits for the answers to these.
+        for connection in &connections {
+            sent += u32::from(send(connection.get(), &letter).is_ok());
+        }
+    }
+    drop(connections);
+    assert!(sent > 200, "only {sent}");
+    for _ in 0..3 {
+        let result = console.read("a liar: ", &mut letter, after(MS));
+        assert_eq!(result, Err(Failure::Kernel(Error::TIMED_OUT)));
+    }
+    let mut long = [b'l'; 5000];
+    long[4999] = b'\n';
+    let long = str::from_utf8(&long).expect("they are letters");
+    console.write(long, soon()).expect("it goes in several messages");
+    log!("self-test: the console did not believe a liar");
+}
+
+/// What the console that fails is asked for, besides the rest.
+const FAIL: &[u8] = b"fail";
+
+fn serve_until_it_fails(own: &Own, channel: Handle) {
+    static mut MEMORY: Memory<Waiting> = Memory::EMPTY;
+    let memory = &raw mut MEMORY;
+    // SAFETY: this runs once, so there is no other reference.
+    let mut desk = service::open(own, unsafe { &mut *memory }).expect("there is a screen");
+    let mut log = Follower::new(own.find(LOG_SERVICE).expect("it is in the table"));
+    let mut server = Server::new(channel);
+    loop {
+        desk.show();
+        let more = log.channel().map(|channel| on(ConditionKind::MESSAGE, channel));
+        match server.wait_or(more) {
+            Event::Own => log.read(|text| desk.write_log(text)),
+            Event::Request(..) if server.letter.bytes() == FAIL => fail(BY_MISTAKE),
+            Event::Request(client, reply) => service::attend(&mut desk, &mut server, client, reply),
+            Event::Closed(client) => desk.close(client.number()),
+            Event::Opened(_) => (),
+            Event::Finish => return,
+        }
+    }
+}
+
+/// Those of the keyboard, until somebody presses F12.
+struct Fragile<'a>(Pc<'a>);
+
+impl Ports for Fragile<'_> {
+    fn status(&mut self) -> Result<u8, Error> {
+        self.0.status()
+    }
+
+    fn read(&mut self) -> Result<u8, Error> {
+        const F12: u8 = 0x58;
+        /// The keyboard waits for what comes after this order.
+        const SET_LIGHTS: u8 = 0xed;
+        let code = self.0.read()?;
+        if code == F12 {
+            self.0.write(SET_LIGHTS)?;
+            fail(BY_MISTAKE);
+        }
+        Ok(code)
+    }
+
+    fn write(&mut self, byte: u8) -> Result<(), Error> {
+        self.0.write(byte)
+    }
+
+    fn order(&mut self, command: u8) -> Result<(), Error> {
+        self.0.order(command)
+    }
+
+    fn rest(&mut self) {
+        self.0.rest();
+    }
+}
+
+fn drive_until_it_fails(own: &Own, channel: Handle) {
+    let [device, console] = [DEVICE, CONSOLE].map(|name| own.find(name).expect("it is in the table"));
+    let device = Device::drive(device).expect("nobody else has it");
+    driver::run(Fragile(Pc(&device)), &device, console, channel).expect("the keyboard works");
+}
+
+fn read_after_failures(own: &Own) {
+    let mut console = console_of(own);
+    read_and_tell(&mut console, "before: ", 1);
+    // The keyboard fails, and the next one knows about Caps Lock. The console does not lose what there was.
+    read_and_tell(&mut console, "after: ", 2);
+    let mut letter = Letter::EMPTY;
+    letter.write(FAIL, &[]);
+    assert_eq!(service_of(own, CONSOLE).ask(&mut letter, soon()), Err(Failure::Lost));
+    // The keyboard has to find the new console.
+    read_and_tell(&mut console, "again: ", 3);
+    log!("{PICTURE}");
+    let half = console.read("the last one: ", &mut letter, after(3 * SECOND));
+    assert_eq!(half, Err(Failure::Kernel(Error::TIMED_OUT)));
+}
