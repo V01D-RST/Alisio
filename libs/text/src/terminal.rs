@@ -524,6 +524,18 @@ mod tests {
         assert_eq!([0, 1, 2].map(|row| picture.line(row)), ["five", "six", ""]);
     }
 
+    #[test]
+    fn what_was_already_there_is_drawn_again_when_it_is_shown() {
+        let mut picture = small();
+        let mut cells = [Cell::UNUSED; 60];
+        let mut terminal = Terminal::new(&mut picture, &mut cells).unwrap();
+        terminal.write_str("one\ntwo").unwrap();
+        terminal.hide();
+        terminal.canvas.pixels.fill(Color(0xabc));
+        terminal.show();
+        assert_eq!([0, 1, 2].map(|row| picture.line(row)), ["one", "two", ""]);
+    }
+
     /// Text with the cursor where there is a `|`, which is not a part of it.
     fn draft(text: &str) -> Vec<(char, Style)> {
         let cursor = text.find('|');
@@ -602,7 +614,12 @@ mod tests {
         terminal.start_line();
         terminal.add("d");
         terminal.flush();
-        assert_eq!([0, 1, 2].map(|row| picture.line(row)), ["a", "b", "d"]);
+        assert_eq!([0, 1, 2].map(|row| terminal.canvas.line(row)), ["a", "b", "d"]);
+        terminal.set_draft(draft("e|"));
+        terminal.start_line();
+        terminal.add("f");
+        terminal.flush();
+        assert_eq!([0, 1, 2].map(|row| picture.line(row)), ["b", "d", "f"]);
     }
 
     #[test]

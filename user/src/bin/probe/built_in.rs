@@ -84,6 +84,13 @@ pub fn drive(what: u64, channel: Handle) {
     let handle = own.find(DEVICE).expect("its parent gives it");
     if what == SECOND {
         let error = Device::drive(handle).expect_err("somebody else has it");
+        // It has the same rights as the driver, but it is not the driver.
+        ask(handle, Error::NO_PERMISSION);
+        for (number, value) in [(READ_PORT, 0), (WRITE_PORT, 0xae), (LISTEN, 0)] {
+            // SAFETY: it must do nothing.
+            let result = unsafe { call(number, [handle.0.into(), built_in::DATA, value]) };
+            assert_eq!(result, Err(Error::NO_PERMISSION), "call {number}");
+        }
         system::exit(error.0 as u32);
     }
     ask(handle, Error::NO_PERMISSION);

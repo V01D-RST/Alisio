@@ -354,18 +354,20 @@ fn several_connections(door: Handle) {
 
 /// Although there always is something to do in one connection, the others of the same client have a turn.
 fn share_the_turns(busy: Handle, other: Handle) {
+    /// Many more than those that fit in a channel, which are attended to sooner or later in any case.
+    const MESSAGES: u32 = 1000;
     let mut letter = Letter::EMPTY;
     letter.write(&[ADD], &[]);
     let limit = soon();
-    while send(other, &letter) != Err(Error::FULL) {
-        assert!(now() < limit, "it cannot be so fast");
-        _ = send(busy, &letter);
+    let mut sent = [0; 2];
+    while sent[0] + sent[1] < MESSAGES {
+        assert!(now() < limit, "nobody attends to these");
+        for (count, channel) in sent.iter_mut().zip([busy, other]) {
+            *count += u32::from(send(channel, &letter).is_ok());
+        }
     }
-    let limit = after(2 * SECOND);
-    while wait_for(ConditionKind::ROOM, other, NOW).is_err() {
-        assert!(now() < limit, "nobody looks at a connection because another one is busy");
-        while send(busy, &letter).is_ok() {}
-    }
+    let [busy, other] = sent;
+    assert!(2 * other > busy, "{busy} of a connection were attended to, and only {other} of another one");
 }
 
 /// All of it, from what the kernel said at the start to what others are saying now.

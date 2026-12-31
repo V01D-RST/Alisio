@@ -17,6 +17,7 @@
 | [0013](0013-servicios.md) | Servicios: puertas que se dan al nacer, conexiones y anillos | Aceptada |
 | [0014](0014-drivers.md) | Drivers: qué recibe cada uno, IOMMU y quién puede escribir en un disco | Aceptada |
 | [0015](0015-archivos.md) | Archivos: carpetas que se dan, mayúsculas, caché y qué se garantiza | Aceptada |
+| [0016](0016-consola-y-teclado.md) | Consola y teclado: quién convierte teclas en texto y quién dibuja | Aceptada |
 
 Cada una recoge opciones, elección, motivo y qué nos haría cambiar de idea. Una decisión no se borra: se marca
 como sustituida y se enlaza la nueva.

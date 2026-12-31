@@ -63,3 +63,19 @@ impl Lights {
         Self { num: byte & 1 != 0, caps: byte & 2 != 0 }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_lights_are_the_same_at_the_other_side() {
+        let all = [(false, false), (false, true), (true, false), (true, true)];
+        let bytes = all.map(|(caps, num)| {
+            let lights = Lights { caps, num };
+            assert_eq!(Lights::from_byte(lights.to_byte()), lights);
+            lights.to_byte()
+        });
+        assert_eq!(bytes, [0, 1, 2, 3]);
+    }
+}

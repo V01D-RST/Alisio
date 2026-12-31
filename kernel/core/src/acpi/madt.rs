@@ -255,6 +255,7 @@ mod tests {
             &[2, 10, 1, 6, 9, 0, 0, 0, 0, 0],         // on another bus
             &[2, 10, 0, 3, 99, 0, 0, 0, 0, 0],        // only the first one counts
             &[2, 10, 0, 5, 30, 0, 0, 0, 0, 0],
+            &[2, 10, 0, 7, 24, 0, 0, 0, 0, 0], // the first one of a controller
         ];
         let whole = table(1, &entries);
         let controllers = InterruptControllers::parse(&whole);
@@ -271,6 +272,7 @@ mod tests {
             (4, Some((8, 4, false))),
             (5, Some((7, 6, false))),
             (6, Some((8, 6, false))),
+            (7, Some((7, 0, false))),
             (9, None),
         ];
         for (line, found) in expected {

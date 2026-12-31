@@ -115,7 +115,8 @@ impl Ports for &mut Pc {
         assert_eq!(self.command, None, "it waits for a byte");
         match command {
             READ_SETTINGS => {
-                assert_ne!(self.settings & KEYBOARD_IS_OFF, 0, "a key could come first");
+                const OFF: u8 = KEYBOARD_IS_OFF | MOUSE_IS_OFF;
+                assert_eq!(self.settings & OFF, OFF, "something else could come first");
                 assert!(self.output.is_empty(), "it would be lost");
                 self.output.push_back((self.settings, 0));
             }
@@ -141,15 +142,16 @@ fn read_all(controller: &mut Controller<&mut Pc>) -> Vec<u8> {
 
 #[test]
 fn it_sends_keys_with_an_interrupt_whatever_there_was() {
-    for delay in [0, 1, 7] {
+    for (delay, before, after) in [(0, 0x17, 0x65), (1, 0x17, 0x65), (7, 0x17, 0x65), (0, 0x00, 0x61)] {
         let mut pc = Pc::new(Manners { delay, ..Manners::default() });
+        pc.settings = before;
         let mut controller = Controller::start(&mut pc).unwrap();
         assert_eq!(controller.start_keyboard(CAPS), Ok(true));
         assert_eq!(read_all(&mut controller), [], "that was from before");
         controller.ports.press(&[0x1e, 0x9e]);
         assert_eq!(read_all(&mut controller), [0x1e, 0x9e]);
         assert_eq!(controller.set_lights(Lights { caps: true, num: true }), Ok(true));
-        assert_eq!((pc.settings, pc.lights, pc.sends_keys), (0x65, 0x06, true));
+        assert_eq!((pc.settings, pc.lights, pc.sends_keys), (after, 0x06, true));
     }
 }
 
@@ -161,7 +163,8 @@ fn a_keyboard_that_does_not_answer_can_be_used() {
         assert_eq!(controller.start_keyboard(CAPS), Ok(false));
         controller.ports.press(&[0x1e]);
         assert_eq!(read_all(&mut controller), [0x1e]);
-        assert!(pc.time < 1_000_000_000, "{} ns", pc.time);
+        // It has time to answer, but nobody notices.
+        assert!((PATIENCE..1_000_000_000).contains(&pc.time), "{} ns", pc.time);
         assert_eq!(pc.lights, 0xff);
     }
 }
@@ -197,6 +200,10 @@ fn what_is_of_the_mouse_or_damaged_is_not_a_key() {
     let all = [(0x1e, 0), (0x1f, IS_OF_MOUSE), (0x20, WAS_DAMAGED), (0x21, WAS_LATE), (0x22, 0)];
     controller.ports.output.extend(all);
     assert_eq!(read_all(&mut controller), [0x1e, LOST, LOST, 0x22]);
+    // If there is always something of the mouse, it does not wait for ever for a key.
+    controller.ports.output.extend([(0x1f, IS_OF_MOUSE); 16]);
+    controller.ports.press(&[0x1e]);
+    assert_eq!([(); 3].map(|()| controller.read()), [Ok(None), Ok(Some(0x1e)), Ok(None)]);
 }
 
 #[test]

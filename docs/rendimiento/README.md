@@ -40,6 +40,9 @@ medio milisegundo, y de 20 grupos, el más rápido: a los otros los ha molestado
 | `full switch` | Como `switch`, con todas las CPU haciéndolo a la vez. Si es mucho mayor que `switch`, es que esperan unas por otras. |
 | `thread lock`, `wait lock` | Cuánto han esperado en total las CPU durante el arranque por los candados de las colas de hilos, y por los de las esperas. |
 
+Desde la tarea 8 de la fase 2, la consola y el driver del teclado también están en marcha mientras se mide. Solo trabajan cuando alguien
+escribe en el registro, y `measure` lo hace entre una medida y otra.
+
 Las unidades son microsegundos (`us`) y nanosegundos (`ns`). Una casilla vacía es algo que esa versión no medía.
 
 ## Qué dicen hasta ahora

@@ -131,6 +131,9 @@ En la tarea 5: los nombres al nacer, las puertas y las conexiones, la biblioteca
 con su tabla, el cierre en orden y el servicio `log`. Está en `user/src/`, y probado en QEMU con servicios que fallan, no terminan o no
 miran sus puertas, y con clientes que mienten. **Sin probar en hardware real.**
 
+En la tarea 8: la [consola y el driver del teclado](0016-consola-y-teclado.md), y seguir el registro en directo a través de `log`. Un servicio
+puede esperar además a algo suyo, como un aviso de su dispositivo, y se turna con sus clientes.
+
 Lo demás llega con lo primero que lo use, para poder probarlo de verdad. No cambia lo decidido, solo cuándo:
 
 | Qué | Cuándo |

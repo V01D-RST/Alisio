@@ -129,12 +129,13 @@ otros, de préstamos que ya han terminado, de solo lectura o fuera de su sitio, 
 casos se bloquea, el registro lo dice y el driver se cierra. La lógica se prueba además con una IOMMU simulada que recuerda todo lo que el
 manual le permite recordar.
 
-**Nada de esto se ha probado en hardware real.** La imagen publicada no lleva ningún driver todavía, pero sí activa la IOMMU.
+En la tarea 8: la pantalla y el teclado PS/2, con sus puertos y con su interrupción, que también pasa por la IOMMU. Lo explica la
+[0016](0016-consola-y-teclado.md). Son los primeros drivers de la imagen publicada.
+
+**Nada de esto se ha probado en hardware real.**
 
 | Qué falta | Cuándo |
 |---|---|
-| El teclado PS/2 y la pantalla como `Device`, y los puertos | Tarea 8 |
-| Que la interrupción del teclado PS/2, que no llega como mensaje, pase también por la IOMMU | Tarea 8 |
 | Que un cliente use el segundo dispositivo de un mismo tipo | Tarea 12 |
 
 Se ha concretado así:
@@ -169,8 +170,9 @@ Se ha concretado así:
 - La gráfica ve toda la memoria hasta que tenga driver.
 - Una página con la tabla de interrupciones y otros registros se da entera al driver, si la IOMMU las comprueba. Con ella podría volver a
   activar un aviso que el kernel ha silenciado. Solo le llegaría a él, pero gastaría CPU.
-- **QEMU no comprueba todo lo que hace una IOMMU de verdad:** deja pasar las interrupciones con el formato antiguo, y no dice de qué
-  dispositivo viene una que `edu` escribe como si fuera memoria. Lo primero está programado como dice el manual, pero no se ha visto funcionar.
+- **QEMU no comprueba todo lo que hace una IOMMU de verdad:** deja pasar las interrupciones con el formato antiguo, también la del teclado,
+  y no dice de qué dispositivo viene una que `edu` escribe como si fuera memoria. Lo primero está programado como dice el manual, pero no se
+  ha visto funcionar.
 - **Cuánto cuesta la IOMMU está sin medir.** En QEMU, con el equipo de pruebas saturado, los hilos tardan algo más en despertar con ella.
   Con el equipo libre no hay diferencia, así que parece cosa del emulador. Lo dirá la prueba 2.
 - Lo que un dispositivo puede hacerse a sí mismo depende de su driver: la IOMMU no impide escribir en un disco. Por eso las reglas de los

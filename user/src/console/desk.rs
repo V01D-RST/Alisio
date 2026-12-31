@@ -350,6 +350,19 @@ mod tests {
     }
 
     #[test]
+    fn the_log_is_less_bright_than_what_programs_say() {
+        let brightest = |write: fn(&mut Desk<'static, _, _>, &str)| {
+            let mut room = Room::new();
+            write(&mut room.desk, "text\n");
+            // Without the cursor.
+            room.desk.terminal.flush();
+            let brightness = |&Color(color): &Color| color.to_le_bytes().map(u32::from).iter().sum::<u32>();
+            room.picture.0.borrow().iter().map(brightness).max()
+        };
+        assert!(brightest(Desk::write) > brightest(Desk::write_log));
+    }
+
+    #[test]
     fn lines_go_in_order_to_those_that_ask_in_order() {
         let mut room = Room::new();
         assert!(room.read(7, "seven "));
@@ -362,6 +375,9 @@ mod tests {
         assert!(room.read(7, "seven "));
         assert_eq!(room.given(), [to(7, "c")]);
         assert_eq!(room.seen(), ["seven a", "two b", "seven c", "d"]);
+        room.type_text("<x\ny\n");
+        assert!(room.read(5, "") && room.read(6, ""));
+        assert_eq!(room.given(), [to(5, "x"), to(6, "y")]);
         assert!(!room.read(3, &"p".repeat(LONGEST_PROMPT + 1)));
         assert!(room.read(3, &"p".repeat(LONGEST_PROMPT)));
     }
@@ -398,6 +414,13 @@ mod tests {
         assert_eq!(room.given(), []);
         room.type_text("\n");
         assert_eq!(room.given(), [to(1, "bc")]);
+        // The same if only the end does not fit.
+        room.type_text(&long[1..]);
+        room.type_text("\nb\nc\n");
+        assert!(room.read(1, "") && room.read(2, ""));
+        assert_eq!(room.given(), [to(1, &long[1..])]);
+        room.type_text("<\n");
+        assert_eq!(room.given(), [to(2, "b")]);
     }
 
     #[test]
@@ -425,5 +448,12 @@ mod tests {
         press(&mut room, 80, Key::A);
         press(&mut room, 80, Key::ENTER);
         assert_eq!(room.given(), [to(1, "A")], "only that of the capitals");
+        // A program that has the same number now is not a keyboard.
+        press(&mut room, 80, Key::LEFT_SHIFT);
+        room.desk.close(81);
+        assert!(room.read(1, ""));
+        press(&mut room, 80, Key::A);
+        press(&mut room, 80, Key::ENTER);
+        assert_eq!(room.given(), [to(1, "a")]);
     }
 }

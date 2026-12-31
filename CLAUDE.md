@@ -52,14 +52,23 @@ pwsh -NoProfile -File tools/hwinfo/tests/Test-HardwareInventory.ps1
   comprueba `libs/elf/src/image.rs`.
 - Servicios (ADR 0013): `user/src/services.rs` es la tabla de `init`, y `manager.rs`, quien los arranca, vigila y cierra. Un programa sabe
   qué puede usar por los nombres de `birth.rs`. Para pedir algo, `doors.rs`; para atender, `server.rs`, que no se fía de los clientes. Se
-  escribe con `log!`, que en las pruebas también funciona sin permiso. Se prueban con `probe/services.rs`.
+  escribe con `log!`, que en las pruebas también funciona sin permiso; quien lo enseña lo sigue con `log/follow.rs`. Se prueban con
+  `probe/services.rs`.
 - Drivers (ADR 0014): `kernel/src/devices.rs` da un dispositivo a un programa y lo para cuando termina; `devices/interrupts.rs`, sus avisos.
   Lo que dice la especificación de PCIe está en `kernel/core/src/pci/`, y se prueba allí con dispositivos simulados. Desde un programa,
   `user/src/devices.rs`, que explica **en qué orden arranca un driver**. Quién lleva cada dispositivo lo dice el campo `drives` de la tabla
-  de `init` (`manager/drivers.rs`). Ejemplo: `probe/edu.rs` y `probe/drivers.rs`. Escenarios: `cargo xtask boot device`.
-- IOMMU (ADR 0014): `kernel/src/iommu.rs` dice qué ve cada dispositivo; cómo se le ordena, en `kernel/core/src/iommu/`, que se prueba con
-  la unidad simulada de `tests/model.rs`. Es más estricta que QEMU: lo que el manual exija y QEMU no compruebe, añadirlo allí. `iommu=off` en la
-  línea de órdenes la desactiva.
+  de `init` (`manager/drivers.rs`). Ejemplo: `probe/edu.rs`, `probe/drivers.rs` y `user/src/keyboard/driver.rs`. Escenarios:
+  `cargo xtask boot device`.
+- Pantalla y teclado PS/2 (ADR 0016): el kernel los da como un `Device` más, `kernel/src/devices/built_in.rs` (los de PCIe, en `on_pci.rs`).
+  Qué puede pedir el driver al controlador, en `kernel/core/src/keyboard_controller.rs`: una lista cerrada, porque otras órdenes reinician el
+  equipo. Mientras un programa tiene la pantalla, el kernel no la toca, salvo si falla (`console.rs`).
+- Consola: `user/src/console.rs` es lo que se le puede pedir; `console/desk.rs`, quién recibe cada línea, y `spanish.rs`, `typing.rs` y
+  `line.rs`, de las teclas al texto. El driver, en `user/src/keyboard/`, probado con un controlador simulado más estricto que QEMU.
+  Escenarios que teclean, con `typed`: `cargo xtask boot keyboard`; qué teclas pulsa QEMU para cada letra, en `xtask/src/keyboard.rs`.
+- La pila de un programa es de 64 KiB y no hay montón: lo grande va en un `static`, como `desk::Memory`.
+- IOMMU (ADR 0014): `kernel/src/iommu.rs` dice qué ve cada dispositivo; cómo se le ordena, en `kernel/core/src/iommu/`, que se prueba con la
+  unidad simulada de `tests/model.rs`. Es más estricta que QEMU: lo que el manual exija y QEMU no compruebe, añadirlo allí. `iommu=off` en
+  la línea de órdenes la desactiva.
 - `abi/src/archive.rs`: `PROGRAMS.BIN`, con los programas que arranca `init`. Los arranca `user/src/programs.rs`: el kernel solo
   carga el primero. Un programa nuevo se añade en `user/Cargo.toml` y en `xtask/src/build.rs`.
 - `kernel/arch/x86_64/src/gateway.rs`: entrada y salida de los programas. Lo que haya en `Gateway`, en la sección `.entry` y en la
@@ -76,9 +85,9 @@ pwsh -NoProfile -File tools/hwinfo/tests/Test-HardwareInventory.ps1
   viene de un programa nunca se usa directamente: `Space::read`. Al quitar memoria, avisar a las demás CPU antes de liberarla.
 - Lo que se reserva por cuenta de un programa va con un `memory::Room`, para que al kernel siempre le quede memoria. Se suelta
   antes de esperar a nada.
-- `kernel/src/groups.rs`: los grupos de programas (ADR 0012). Cada uno tiene su montón y su cuenta (`kernel/core/src/accounts.rs`), y cada página,
-  un dueño. Lo que se reserva mientras se atiende a un hilo lo paga su grupo: si debe pagarlo otro, o el kernel, `accounts::under`. Desde un
-  programa, `user/src/groups.rs`.
+- `kernel/src/groups.rs`: los grupos de programas (ADR 0012). Cada uno tiene su montón y su cuenta (`kernel/core/src/accounts.rs`), y cada
+  página, un dueño. Lo que se reserva mientras se atiende a un hilo lo paga su grupo: si debe pagarlo otro, o el kernel, `accounts::under`.
+  Desde un programa, `user/src/groups.rs`.
 - `kernel/core/src/waits.rs`: quién espera a qué y quién presta su importancia a quién, para eventos, canales, respuestas y futex. Se
   prueba con una simulación y con `waits/tests/concurrent.rs`: reproducir allí cualquier aviso perdido. Ninguna operación puede ser
   cuadrática. Cada cosa tiene su candado, y se cogen en el orden que explica el módulo (ADR 0009), antes que los de hilos, montón y
@@ -101,8 +110,8 @@ pwsh -NoProfile -File tools/hwinfo/tests/Test-HardwareInventory.ps1
 - `kernel/core/src/cpu.rs`: funciones y vulnerabilidades de la CPU. Antes de usar una función nueva, añadirla ahí. Qué se activa
   contra cada vulnerabilidad lo decide `protection.rs`.
 - `kernel/core/`: lógica sin hardware, con pruebas. `kernel/arch/x86_64/`: instrucciones y puertos.
-- `kernel/core/src/font.txt`: la fuente del kernel, dibujada a mano. `xtask` la usa para leer las capturas de pantalla, que
-  quedan en `target/alisio/*.ppm`.
+- `libs/text/`: la fuente, dibujada a mano en `font.txt`, y la terminal, que solo dibuja lo que cambia. Los usan el kernel, la consola y
+  `xtask`, que lee así las capturas de pantalla. Quedan en `target/alisio/*.ppm`.
 - `user/src/bin/measure` y `xtask/src/measure.rs`: las medidas. Una nueva se explica en `docs/rendimiento/README.md`.
 - `xtask/src/scenarios.rs`: qué debe pasar en cada arranque. Un fallo corregido añade aquí su escenario. Lo que QEMU no
   sabe emular se exige con `output_with_kvm`, que solo se comprueba en CI.

@@ -249,13 +249,19 @@ const CONSOLE_THAT_FAILS: Scenario = Scenario {
     typed: &[
         ("keyboard: ready", "s{ret}"),
         ("self-test: waiting for answer 2", "{caps_lock}do{f12}"),
-        ("self-test: waiting for answer 3", "tres{ret}"),
+        ("self-test: waiting for answer 3", "{num_lock}tres{ret}"),
     ],
     output: &[
+        // Num Lock, and then Caps Lock too.
+        "keyboard: self-test: the lights are 010",
         "reader: self-test: answer 1 is «s»",
+        "keyboard: self-test: the lights are 110",
         "probe: keyboard failed with exception 14, so it starts again",
+        "keyboard: self-test: the lights are 110",
         "reader: self-test: answer 2 is «DOS»",
         "probe: console failed with exception 14, so it starts again",
+        // The new console does not know about the lights of the last one.
+        "keyboard: self-test: the lights are 000",
         "reader: self-test: answer 3 is «tres»",
         "self-test: services left nothing behind",
         "boot complete",

@@ -5,7 +5,7 @@ use alisio_abi::program::*;
 use system::birth::{DEVICE, LOG_SERVICE, Own, receive_own};
 use system::console::desk::Memory;
 use system::console::service::Waiting;
-use system::console::{CONSOLE, Console, KEYBOARD, LONGEST_PROMPT, REFUSED, service};
+use system::console::{CONSOLE, Console, DONE, KEYBOARD, LONGEST_PROMPT, REFUSED, service};
 use system::devices::{Device, Which};
 use system::doors::{Failure, connect};
 use system::keyboard::controller::Ports;
@@ -14,9 +14,11 @@ use system::keyboard::{Change, Key};
 use system::log;
 use system::log::follow::Follower;
 use system::manager::table::Entry;
-use system::messages::send;
+use system::messages::{answer, create_channel, receive, send};
 use system::names::Name;
+use system::objects::Owned;
 use system::server::{Event, Server};
+use system::threads::{self, Team};
 use system::waits::{after, now, on};
 
 use crate::services::{self, BY_MISTAKE, fail, once, service, service_of};
@@ -161,46 +163,103 @@ fn serve_until_it_fails(own: &Own, channel: Handle) {
     }
 }
 
-/// Those of the keyboard, until somebody presses F12.
-struct Fragile<'a>(Pc<'a>);
+/// Those of the keyboard, until somebody presses F12. Tells what the keyboard has to do with its lights.
+struct Fragile<'a> {
+    ports: Pc<'a>,
+    is_about_lights: bool,
+}
+
+/// The keyboard waits for what comes after this order.
+const SET_LIGHTS: u8 = 0xed;
 
 impl Ports for Fragile<'_> {
     fn status(&mut self) -> Result<u8, Error> {
-        self.0.status()
+        self.ports.status()
     }
 
     fn read(&mut self) -> Result<u8, Error> {
         const F12: u8 = 0x58;
-        /// The keyboard waits for what comes after this order.
-        const SET_LIGHTS: u8 = 0xed;
-        let code = self.0.read()?;
+        let code = self.ports.read()?;
         if code == F12 {
-            self.0.write(SET_LIGHTS)?;
+            self.ports.write(SET_LIGHTS)?;
             fail(BY_MISTAKE);
         }
         Ok(code)
     }
 
     fn write(&mut self, byte: u8) -> Result<(), Error> {
-        self.0.write(byte)
+        if core::mem::replace(&mut self.is_about_lights, byte == SET_LIGHTS) {
+            log!("self-test: the lights are {byte:03b}");
+        }
+        self.ports.write(byte)
     }
 
     fn order(&mut self, command: u8) -> Result<(), Error> {
-        self.0.order(command)
+        self.ports.order(command)
     }
 
     fn rest(&mut self) {
-        self.0.rest();
+        self.ports.rest();
     }
 }
 
 fn drive_until_it_fails(own: &Own, channel: Handle) {
     let [device, console] = [DEVICE, CONSOLE].map(|name| own.find(name).expect("it is in the table"));
     let device = Device::drive(device).expect("nobody else has it");
-    driver::run(Fragile(Pc(&device)), &device, console, channel).expect("the keyboard works");
+    let ports = Fragile { ports: Pc(&device), is_about_lights: false };
+    driver::run(ports, &device, console, channel).expect("the keyboard works");
+}
+
+/// What a program does if its console fails each time that it asks for something. Here, this is the console.
+fn insist(own: &Own) {
+    let [door, side] = create_channel().expect("there is memory").map(Owned::new);
+    let ask_for_everything = |own: threads::Own| {
+        let mut console = Console::new(Handle(own.number as u32));
+        let mut letter = Letter::EMPTY;
+        assert_eq!(console.read("", &mut letter, soon()), Ok("a line"));
+        // It could be this what makes it fail, so it only tries twice.
+        assert_eq!(console.write("text", soon()), Err(Failure::Lost));
+        let late = console.read("", &mut letter, after(100 * MS));
+        assert_eq!(late, Err(Failure::Kernel(Error::TIMED_OUT)));
+        assert_eq!(console.write("text", soon()), Ok(()));
+    };
+    let mut team = Team::new(own.process, own.space, 1);
+    team.start(ask_for_everything, door.get().0.into());
+
+    let mut letter = Letter::EMPTY;
+    let mut open = || {
+        receive(side.get(), &mut letter, soon()).expect("there is another connection");
+        Owned::new(letter.handles()[0])
+    };
+    let mut request = Letter::EMPTY;
+    let mut take = |connection: &Owned, expected: &[u8]| {
+        let reply = receive(connection.get(), &mut request, soon()).expect("it asks for something");
+        assert_eq!(request.bytes(), expected);
+        Owned::new(reply.expect("it waits for the answer"))
+    };
+    let finish = |reply: Owned, bytes: &[u8]| {
+        let mut letter = Letter::EMPTY;
+        letter.write(bytes, &[]);
+        answer(reply.release(), &letter).expect("it is waiting");
+    };
+    let (read, write) = (&[2][..], &b"\x01text"[..]);
+    for _ in 0..5 {
+        take(&open(), read);
+    }
+    let connection = open();
+    finish(take(&connection, read), b"\0a line");
+    take(&connection, write);
+    drop(connection);
+    take(&open(), write);
+    // Nobody wants that line any more, and the console has to know.
+    let connection = open();
+    let _reply = take(&connection, read);
+    assert_eq!(receive(connection.get(), &mut Letter::EMPTY.clone(), soon()), Err(Error::CLOSED));
+    finish(take(&open(), write), &[DONE]);
 }
 
 fn read_after_failures(own: &Own) {
+    insist(own);
     let mut console = console_of(own);
     read_and_tell(&mut console, "before: ", 1);
     // The keyboard fails, and the next one knows about Caps Lock. The console does not lose what there was.

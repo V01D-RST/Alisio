@@ -161,6 +161,8 @@ mod tests {
         // The start of the first one is lost.
         assert_eq!(told(b"\xb1o"), ("?o".into(), 2));
         assert_eq!(told(b"a\xffo\xc3"), ("a?o".into(), 3));
+        // It is cut, but not at the end: the rest will never come.
+        assert_eq!(told(b"a\xe2\x82o"), ("a?o".into(), 4));
         // There will not be anything else.
         assert_eq!(told(b"\xe2\x82"), ("?".into(), 2));
     }

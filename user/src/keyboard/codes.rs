@@ -51,8 +51,6 @@ const EXTENDED: u8 = 0xe0;
 const PAUSE: u8 = 0xe1;
 /// In a code, when the key goes up.
 const UP: u8 = 0x80;
-/// From here on they are not keys, but what the keyboard answers to its orders.
-const ANSWERS: u8 = 0xfa;
 /// The keyboard has more to say than what it can remember, or what came was not right.
 const LOST: [u8; 2] = [0x00, 0xff];
 
@@ -83,7 +81,7 @@ impl Decoder {
             _ => {
                 let number = code & !UP;
                 let usage = match before {
-                    Before::Nothing if code >= ANSWERS => None,
+                    // What the keyboard answers to its orders is not there.
                     Before::Nothing => PLAIN.get(usize::from(number)).copied(),
                     Before::Extended => LATER.iter().find(|(code, _)| *code == number).map(|(_, key)| *key),
                     // Its codes are those that Ctrl and Num Lock have together.
@@ -166,7 +164,7 @@ mod tests {
     #[test]
     fn what_is_not_a_key_does_not_change_the_next_one() {
         let a = (0x04, true);
-        for codes in [&[0xfa][..], &[0xfe], &[0x55], &[0x7f], &[0xe0, 0x1e], &[0xe1, 0x1d, 0x1e]] {
+        for codes in [&[0xfa][..], &[0xfc], &[0xfe], &[0x55], &[0x7f], &[0xe0, 0x1e], &[0xe1, 0x1d, 0x1e]] {
             assert_eq!(all(&[codes, &[0x1e]].concat()), [a], "{codes:x?}");
         }
         for lost in LOST {

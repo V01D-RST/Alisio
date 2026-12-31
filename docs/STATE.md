@@ -1,6 +1,6 @@
 # Estado del proyecto
 
-Las fases 0 y **1, kernel**, están cerradas. La **2, sistema base**, va por la tarea 8 de [23](fase-2-tareas.md). Las de la fase 1:
+Las fases 0 y **1, kernel**, están cerradas. La **2, sistema base**, va por la tarea 9 de [23](fase-2-tareas.md). Las de la fase 1:
 
 | Tarea | Estado |
 |---|---|
@@ -29,15 +29,17 @@ hilos de CPU con los P y los E distinguidos, las protecciones de esa CPU, los pr
 demás, el modo restringido y la copia de espacios en las medidas, y el reinicio.
 
 Solo en QEMU, y **sin probar en hardware real**: el panel rojo de fallo, los códigos QR, escribir en el USB, los errores de hardware, los
-servicios, los dispositivos PCIe con sus drivers, la IOMMU y las pruebas de carga. En el HP y el MSI no se ha probado nada.
+servicios, los dispositivos PCIe con sus drivers, la IOMMU, la consola, el teclado y las pruebas de carga. En el HP y el MSI no se ha
+probado nada.
 
 - `cargo xtask test` compila, crea la imagen y la arranca desde un USB emulado. Sale con error si algo falla.
 - **Cargador UEFI:** lee el kernel, comprueba que es válido, lo mapea con los permisos de cada sección, mapea la RAM y
   cede el control. Explica en pantalla por qué no puede arrancar.
 - **Kernel:** valida lo que recibe, informa por el puerto serie y en pantalla, y termina con código de éxito. Un `panic`
   termina con código de error.
-- **Pantalla:** texto con fuente propia, en la resolución que deja el firmware, sin cambiar de modo. Los fallos salen en un
-  panel rojo. Las pruebas leen el texto de una captura de QEMU, a 1280x800 y a 1920x1080, sin puerto serie.
+- **Pantalla:** texto con fuente propia, con `ñ`, tildes y las letras de Europa occidental, en la resolución que deja el firmware, sin
+  cambiar de modo. Hasta que arranca la consola, la dibuja el kernel. Los fallos salen en un panel rojo. Las pruebas leen el texto de una
+  captura de QEMU, a 1280x800 y a 1920x1080, sin puerto serie.
 - **Informe de fallos:** cualquier excepción de CPU termina con la causa, la dirección y los registros, en vez de reiniciar.
   Funciona también con la pila agotada o inservible, porque los fallos más graves usan pilas de emergencia propias.
 - **El registro entero en la pantalla:** tras un fallo, y al terminar un arranque con `report=always`, salen códigos QR con todo el
@@ -89,8 +91,8 @@ servicios, los dispositivos PCIe con sus drivers, la IOMMU y las pruebas de carg
   un minuto en QEMU, con más hilos que CPU, y con simulaciones de los tres portátiles. Los hilos normales prefieren los núcleos P;
   los de segundo plano, los E.
 - **Programas:** el kernel ejecuta el primero, `\ALISIO\INIT.ELF`. Los demás los arranca un programa con llamadas, desde
-  `\ALISIO\PROGRAMS.BIN`, que trae el cargador. Cada uno tiene su memoria y uno o varios hilos, que pueden cambiar de CPU. Sus registros, también los SSE y AVX, se conservan. Probado con 12 programas a la vez en 4 CPU, y sin memoria
-  suficiente para otro.
+  `\ALISIO\PROGRAMS.BIN`, que trae el cargador. Cada uno tiene su memoria y uno o varios hilos, que pueden cambiar de CPU. Sus registros,
+  también los SSE y AVX, se conservan. Probado con 12 programas a la vez en 4 CPU, y sin memoria suficiente para otro.
 - **Grupos:** cada programa que arranca `init` está en un grupo, con un límite de memoria y de hilos, y todo lo del grupo se cierra junto
   ([decisión 0012](adr/0012-grupos.md)). Se cuenta también lo que el kernel usa por cada programa. Probado con programas que piden
   sin parar memoria, objetos, hilos, procesos y mensajes: los demás siguen, y al cerrar el grupo vuelve todo.
@@ -106,6 +108,14 @@ servicios, los dispositivos PCIe con sus drivers, la IOMMU y las pruebas de carg
   envía basura sin parar: los demás reciben sus respuestas y no queda nada sin devolver.
 - **Registro:** los programas escriben en él a través del servicio `log`, que pone el nombre de cada uno. En la imagen publicada, solo
   `init` y `log` tienen permiso para usar el del kernel. Si `log` falla, el siguiente recibe la línea que estaba a medias.
+- **Consola** ([decisión 0016](adr/0016-consola-y-teclado.md)): un servicio dibuja en la pantalla lo que dicen los programas y, en directo y
+  más apagado, el registro. Un programa puede pedir una línea, que se puede corregir mientras se escribe. Si la quieren varios, van por
+  turnos.
+- **Teclado PS/2 con distribución española:** tildes, `ñ`, AltGr, Bloq Mayús y bloque numérico. Lo maneja su propio programa, que solo puede
+  dar al controlador seis órdenes: ninguna de las que reinician el equipo. Probado en QEMU tecleando frases enteras, con un programa que
+  intenta molestar mientras tanto.
+- **Si la consola o el teclado fallan, vuelven solos** y nadie tiene que hacer nada: se sigue escribiendo, y Bloq Mayús sigue como estaba. **Si
+  falla el kernel, recupera la pantalla** aunque un programa esté dibujando sin parar.
 - **Dispositivos:** el kernel recorre PCIe al arrancar y pone en el registro qué hay, sin números de serie y sin cambiar nada. En QEMU
   encuentra también lo que está detrás de un puente.
 - **Drivers en su propio proceso** ([decisión 0014](adr/0014-drivers.md)): `init` da cada dispositivo al programa que su tabla dice, uno por
@@ -123,7 +133,7 @@ servicios, los dispositivos PCIe con sus drivers, la IOMMU y las pruebas de carg
 - **Un dispositivo que interrumpe sin parar** no quita CPU a nadie: de 80 000 avisos, el kernel atiende menos de 1000. También probado con
   seis hilos que usan un dispositivo a la vez, sin orden, mientras interrumpe.
 - **Si `init` falla**, el sistema se detiene como con un fallo del kernel: pantalla, códigos QR, registro guardado y reinicio.
-- **Llamadas al sistema:** con `SYSCALL`, como dice la decisión 0007. Hay 37. Un número desconocido, una dirección que no es del programa o
+- **Llamadas al sistema:** con `SYSCALL`, como dice la decisión 0007. Hay 40. Un número desconocido, una dirección que no es del programa o
   un argumento erróneo devuelven un error.
 - **Objetos con permisos:** proceso, hilo, memoria, espacio de memoria, evento, canal, respuesta, grupo, dispositivo, interrupción y
   préstamo. Un programa solo puede usar los que le han dado, y cada identificador dice para qué. Los permisos se quitan, nunca se añaden.
@@ -182,8 +192,14 @@ servicios, los dispositivos PCIe con sus drivers, la IOMMU y las pruebas de carg
     [0014](adr/0014-drivers.md) dice cuáles, y qué dispositivos no pueden tener driver con ella. **Sin probar en hardware real.**
   - Un dispositivo que no se puede reiniciar guarda lo que su driver dejó a medias. El siguiente driver debe esperar a que acabe antes de
     dejarle usar la memoria; si no, y sin IOMMU, escribe donde ya hay otra cosa.
-  - La imagen publicada no lleva ninguno todavía: activa la IOMMU y muestra la lista de dispositivos.
-  - No se usan las líneas de interrupción antiguas ni se detecta lo que se conecta en marcha.
+  - La imagen publicada solo lleva los de la pantalla y el teclado PS/2.
+  - De las líneas de interrupción antiguas solo se usa la del teclado, y tampoco se detecta lo que se conecta en marcha.
+- **Consola y teclado:**
+  - En la imagen publicada nadie lee todavía lo que se teclea: se ve, y nada más. Lo hará el intérprete de órdenes (tarea 9).
+  - Lo que el kernel escribe sin que hable ningún programa sale en la consola con la siguiente línea de alguno.
+  - No se puede volver hacia arriba, ni hay historial. Solo hay distribución española.
+  - Si el firmware dice que el teclado PS/2 avisa de otra forma que en los primeros PC, no se usa, y el registro lo dice.
+  - Sin medir lo que tarda en dibujar en una pantalla de verdad.
 - x2APIC y TSC-deadline solo se pueden probar en GitHub Actions, que tiene KVM. Los escenarios exigen allí que se usen.
 - QEMU no imita la caché, así que no se nota si los registros de un dispositivo se mapean mal. Solo se comprueba que las
   tablas de páginas son correctas.
@@ -245,7 +261,8 @@ servicios, los dispositivos PCIe con sus drivers, la IOMMU y las pruebas de carg
   del kernel, y sin el aviso el equipo se quedaría colgado sin explicación.
 - Si las tablas nuevas del kernel fueran erróneas, el equipo se reiniciaría sin informe: durante el cambio no hay forma de
   avisar. En QEMU lo cubren los arranques de prueba.
-- La fuente solo tiene caracteres ASCII: el resto sale como un recuadro. Los mensajes del kernel están en inglés.
+- La fuente tiene ASCII, las letras de Europa occidental, `€` y `…`. El resto sale como un recuadro. Los mensajes del sistema están en
+  inglés.
 - Las pantallas con un formato de color poco habitual, o a las que el firmware no da acceso directo, no se usan. El cargador
   lo avisa.
 - El modo de escritura rápida en pantalla (*write-combining*) no se nota en QEMU: su efecto solo se verá en los portátiles.
@@ -262,17 +279,17 @@ servicios, los dispositivos PCIe con sus drivers, la IOMMU y las pruebas de carg
 - Si el equipo se reinicia sin que el kernel detecte el fallo, no hay informe.
 - No hay bloques contiguos de más de 2 MiB, así que una lista del kernel no puede pasar de ese tamaño.
 - **Sustitutos temporales (`STUB`):** el programa `measure`, con el servicio `partner` que le responde, se ejecuta en cada arranque, y lo
-  retrasa menos de un segundo. En cuanto termina, los servicios se cierran, porque nadie puede pedir otra cosa. Con la consola (tareas 8 y
-  9), `measure` será una orden y los servicios seguirán en marcha.
+  retrasa menos de un segundo. En cuanto termina, los servicios se cierran, también la consola, porque nadie puede pedir otra cosa. Con el
+  intérprete de órdenes (tarea 9), `measure` será una orden y los servicios seguirán en marcha.
 
 ## Siguiente paso
 
-La octava de las [tareas de la fase 2](fase-2-tareas.md), [#46](https://github.com/V01D-RST/Alisio/issues/46): el teclado PS/2 y la consola
-fuera del kernel, como dice la decisión [0014](adr/0014-drivers.md). Las siete primeras están hechas, a falta de lo que diga el Lenovo en la
-prueba 2 (tarea 13) sobre los candados, el registro ([#38](https://github.com/V01D-RST/Alisio/issues/38)) y la IOMMU.
+La novena de las [tareas de la fase 2](fase-2-tareas.md), [#47](https://github.com/V01D-RST/Alisio/issues/47): el intérprete de órdenes. Las
+ocho primeras están hechas, a falta de lo que diga el Lenovo en la prueba 2 (tarea 13) sobre los candados, el registro
+([#38](https://github.com/V01D-RST/Alisio/issues/38)), la IOMMU y el teclado.
 
-El teclado avisa a través del I/O APIC, no con un mensaje. Si la IOMMU comprueba las interrupciones, ese aviso también tiene que pasar por
-ella: necesita su entrada en la tabla, con el identificador que la tabla ACPI DMAR da al I/O APIC (ámbito de tipo 3), que hoy se ignora.
+Necesita tres cosas que la decisión [0013](adr/0013-servicios.md) dejó para esta tarea: reiniciar el equipo con `Machine`, que un programa
+arranque otros con parte de lo suyo, y preguntar qué hay en marcha.
 
 Las siguientes versiones las publica el usuario con un [flujo de GitHub Actions](pruebas/README.md). Su último paso, crear la versión,
 está sin probar hasta que lo lance por primera vez.
