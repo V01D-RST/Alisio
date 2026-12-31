@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["abi", "boot", "kernel", "kernel/arch/x86_64", "kernel/core", "kernel/heap", "libs/elf", "libs/paging", "libs/text", "user", "xtask"]
+members = ["abi", "boot", "kernel", "kernel/arch/x86_64", "kernel/core", "kernel/heap", "libs/elf", "libs/fat", "libs/paging", "libs/text", "user", "xtask"]
 # The kernel and the loader only build for their own targets; use `cargo xtask`.
 default-members = ["xtask"]
 
@@ -14,6 +14,7 @@ publish = false
 alisio-abi = { path = "abi" }
 alisio-arch = { path = "kernel/arch/x86_64" }
 alisio-elf = { path = "libs/elf" }
+alisio-fat = { path = "libs/fat" }
 alisio-heap = { path = "kernel/heap" }
 alisio-kcore = { path = "kernel/core" }
 alisio-paging = { path = "libs/paging" }
@@ -36,6 +37,10 @@ opt-level = 1
 
 [profile.test.package.alisio-user]
 # The same for its simulated USB controller.
+opt-level = 1
+
+[profile.test.package.alisio-fat]
+# The same: the power goes away thousands of times.
 opt-level = 1
 
 [profile.release]

@@ -30,6 +30,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "alisio-fat"
+version = "0.0.1"
+
+[[package]]
 name = "alisio-heap"
 version = "0.0.1"
 

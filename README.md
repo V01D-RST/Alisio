@@ -24,7 +24,7 @@ cargo xtask measure   # mide el rendimiento y lo guarda en docs/rendimiento
 | `abi/` | Tipos compartidos: contratos de arranque y con los programas |
 | `boot/` | Cargador UEFI |
 | `kernel/` | Kernel. `core/`: lógica sin hardware. `heap/`: montón. `arch/x86_64/`: acceso a la CPU y sus puertos |
-| `libs/` | Bibliotecas propias: lector de ELF y tablas de páginas |
+| `libs/` | Bibliotecas propias: lector de ELF, tablas de páginas, texto en pantalla y archivos en FAT32 |
 | `user/` | Los programas y la biblioteca que usan para hablar con el kernel |
 | `xtask/` | Compilación, imagen de disco y pruebas en QEMU |
 | `tools/hwinfo/` | Inventario de hardware de los portátiles |
