@@ -37,6 +37,8 @@ pub enum Wrong {
     /// Only a half of the data comes, and it says so, or it does not.
     Half,
     HalfAndLies,
+    /// Only a half of the data is right, and it says so, but all of it moves (BOT, sections 6.7.2 and 6.7.3).
+    HalfAndPads,
     /// The status is like this. The rest is as it should.
     StallsAtStatus(u8),
     OtherTag,
@@ -61,7 +63,7 @@ pub enum Wrong {
 
 impl Wrong {
     /// Those after which it still can be used, and nothing is lost.
-    pub const HARMLESS: [Self; 26] = [
+    pub const HARMLESS: [Self; 27] = [
         Self::RefusesCommand,
         Self::Says(6, 0x29, 0),
         Self::Says(6, 0x2a, 1),
@@ -74,6 +76,7 @@ impl Wrong {
         Self::SaysAfterHalf(1, 0x17, 1),
         Self::Recovered,
         Self::Half,
+        Self::HalfAndPads,
         Self::StallsAtStatus(1),
         Self::StallsAtStatus(2),
         Self::OtherTag,
@@ -283,7 +286,7 @@ impl State {
                 match status.wrong {
                     Some(Wrong::SilentAtData) => self.is_stuck(Fault::Silent),
                     Some(Wrong::NoiseAtData) => self.is_stuck(Fault::Broken),
-                    _ if kept < len => Err(Fault::Unable),
+                    _ if kept < len && status.wrong != Some(Wrong::HalfAndPads) => Err(Fault::Unable),
                     _ => Ok(()),
                 }
             }
@@ -499,7 +502,7 @@ impl State {
         let fine = Status { wrong, ..FINE };
         let left = (len - half) as u32;
         match wrong {
-            Some(Wrong::Half) => (half, Status { left, ..fine }),
+            Some(Wrong::Half | Wrong::HalfAndPads) => (half, Status { left, ..fine }),
             Some(Wrong::HalfAndLies) => (half, fine),
             Some(Wrong::SaysAfterHalf(key, code, more)) => {
                 self.sense = Some((0x70, key, code, more));
@@ -520,6 +523,9 @@ impl State {
             None => Step::Status(status),
             Some(mut answer) => {
                 answer.truncate(count);
+                if wrong == Some(Wrong::HalfAndPads) {
+                    answer.resize(len, 0xee);
+                }
                 Step::Gives(answer, len, status)
             }
         };

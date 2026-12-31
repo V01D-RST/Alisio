@@ -147,7 +147,7 @@ fn what_always_goes_wrong_is_a_failure() {
             Wrong::Says(key @ (0 | 2 | 0xb), code, more) | Wrong::SaysAfterHalf(key, code, more) => {
                 assert_eq!(problem, Problem::Disk(Sense { is_late: false, key, code, more }));
             }
-            Wrong::Half | Wrong::HalfAndLies => assert_eq!(problem, Problem::Short),
+            Wrong::Half | Wrong::HalfAndLies | Wrong::HalfAndPads => assert_eq!(problem, Problem::Short),
             _ => assert!(matches!(problem, Problem::Wire(Failure::Device(_))), "{one:?}: {problem:?}"),
         }
         if one != Wrong::Dies {
