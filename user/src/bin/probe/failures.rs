@@ -32,8 +32,8 @@ pub const ARCHIVE: u64 = 0x1_0000_0000;
 pub const PLACE: u64 = 0x2_0000_0000;
 
 pub fn start_them(seed: u64, first: First) {
-    let starter = Starter::new(&first, ARCHIVE, PLACE).expect("the kernel gives it");
-    let (memory, _) = first.archive.expect("it is there");
+    let starter = Starter::new(&first.own, ARCHIVE, PLACE).expect("the kernel gives it");
+    let (memory, _) = first.own.archive.expect("it is there");
     for right in [Rights::WRITE, Rights::EXECUTE] {
         assert_eq!(copy(memory, right), Err(Error::NO_PERMISSION), "it is only to read");
     }

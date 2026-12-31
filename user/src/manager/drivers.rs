@@ -3,7 +3,6 @@
 use super::table::{Entry, Kind, MAX_ENTRIES};
 use crate::devices::Identity;
 use crate::names::Name;
-use crate::programs::Limits;
 
 /// A table with as many entries as devices for each program that drives them. `D` is what the program needs.
 pub struct Drivers<D> {
@@ -13,16 +12,7 @@ pub struct Drivers<D> {
     pub devices: [Option<D>; MAX_ENTRIES],
 }
 
-const NOTHING: Entry = Entry {
-    name: Name::new("nothing"),
-    program: "",
-    number: 0,
-    kind: Kind::Once,
-    uses: &[],
-    writes_log: false,
-    drives: None,
-    limits: Limits { memory: 0, threads: 0 },
-};
+const NOTHING: Entry = Entry { kind: Kind::Once, ..Entry::service(Name::new("nothing"), "", &[]) };
 
 impl<D> Drivers<D> {
     /// The table must be right.

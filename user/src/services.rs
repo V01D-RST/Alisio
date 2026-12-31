@@ -12,58 +12,23 @@ use crate::programs::Limits;
 /// Answers `measure`, so that it can measure how long that takes.
 pub const PARTNER: Name = Name::new("partner");
 
-/// The limits are more than what each one needs, and much less than what there is.
 pub const TABLE: &[Entry] = &[
+    Entry { writes_log: true, ..Entry::service(LOG_SERVICE, "log", &[]) },
     Entry {
-        name: LOG_SERVICE,
-        program: "log",
-        number: 0,
-        kind: Kind::Service,
-        uses: &[],
-        writes_log: true,
-        drives: None,
-        limits: Limits { memory: 4 << 20, threads: 4 },
-    },
-    Entry {
-        name: CONSOLE,
-        program: "console",
-        number: 0,
-        kind: Kind::Service,
-        uses: &[LOG_SERVICE],
-        writes_log: false,
         drives: Some(Which::Model { vendor: built_in::VENDOR, model: built_in::SCREEN }),
-        limits: Limits { memory: 4 << 20, threads: 4 },
+        ..Entry::service(CONSOLE, "console", &[LOG_SERVICE])
     },
     Entry {
-        name: KEYBOARD,
-        program: "keyboard",
-        number: 0,
-        kind: Kind::Service,
-        uses: &[LOG_SERVICE, CONSOLE],
-        writes_log: false,
         drives: Some(Which::Model { vendor: built_in::VENDOR, model: built_in::KEYBOARD }),
-        limits: Limits { memory: 4 << 20, threads: 4 },
+        ..Entry::service(KEYBOARD, "keyboard", &[LOG_SERVICE, CONSOLE])
     },
     // STUB: the last two are there in each boot until there is a way to ask for them. Nothing depends on them.
+    Entry::service(PARTNER, "measure", &[LOG_SERVICE]),
     Entry {
-        name: PARTNER,
-        program: "measure",
-        number: 0,
-        kind: Kind::Service,
-        uses: &[LOG_SERVICE],
-        writes_log: false,
-        drives: None,
-        limits: Limits { memory: 4 << 20, threads: 4 },
-    },
-    Entry {
-        name: Name::new("measure"),
-        program: "measure",
         number: 1,
         kind: Kind::Once,
-        uses: &[LOG_SERVICE, PARTNER],
-        writes_log: false,
-        drives: None,
         limits: Limits { memory: 64 << 20, threads: 200 },
+        ..Entry::service(Name::new("measure"), "measure", &[LOG_SERVICE, PARTNER])
     },
 ];
 

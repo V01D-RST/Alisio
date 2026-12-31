@@ -24,10 +24,36 @@ pub struct Entry {
     pub uses: &'static [Name],
     /// Whether it gets what is needed to write in the log of the kernel, and to read it.
     pub writes_log: bool,
+    /// Whether it can start others, with a part of what it has: see [`children`](crate::children).
+    pub starts_programs: bool,
     /// The devices that it drives: there is one program for each, and none if there are not any. If several
     /// know the same device, it is for the first one in the table. See [`super::drivers`].
     pub drives: Option<Which>,
     pub limits: Limits,
+}
+
+impl Entry {
+    /// One that others can use, and that only can use those services. Its limits are more than what most need,
+    /// and much less than what there is.
+    pub const fn service(name: Name, program: &'static str, uses: &'static [Name]) -> Self {
+        Self {
+            name,
+            program,
+            number: 0,
+            kind: Kind::Service,
+            uses,
+            writes_log: false,
+            starts_programs: false,
+            drives: None,
+            limits: Limits { memory: 4 << 20, threads: 4 },
+        }
+    }
+
+    /// How many things it gets, besides what every program has. A device or the archive may be missing.
+    fn given(&self) -> usize {
+        let others = [self.writes_log, self.starts_programs, self.drives.is_some()];
+        self.uses.len() + others.into_iter().filter(|is_given| *is_given).count()
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -60,9 +86,8 @@ pub fn check(table: &[Entry]) -> Result<(), TableError> {
         if table[..index].iter().any(|other| other.name == entry.name) {
             return Err(TableError::Repeated(entry.name));
         }
-        let given = entry.uses.len() + usize::from(entry.writes_log) + usize::from(entry.drives.is_some());
         let is_repeated = |index: usize| entry.uses[..index].contains(&entry.uses[index]);
-        if given > Given::MAX || (0..entry.uses.len()).any(is_repeated) {
+        if entry.given() > Given::MAX || (0..entry.uses.len()).any(is_repeated) {
             return Err(TableError::TooManyUses(entry.name));
         }
         let is_service = |name: &Name| table.iter().any(|e| e.name == *name && e.kind == Kind::Service);
@@ -89,14 +114,12 @@ pub fn is_needed(table: &[Entry], index: usize, is_over: &[bool; MAX_ENTRIES]) -
 mod tests {
     use super::*;
 
-    const LIMITS: Limits = Limits { memory: 0, threads: 0 };
     const A: Name = Name::new("a");
     const B: Name = Name::new("b");
     const C: Name = Name::new("c");
 
     const fn service(name: Name, uses: &'static [Name]) -> Entry {
-        let (program, number, kind) = ("x", 0, Kind::Service);
-        Entry { name, program, number, kind, uses, writes_log: false, drives: None, limits: LIMITS }
+        Entry::service(name, "x", uses)
     }
 
     const fn once(name: Name, uses: &'static [Name]) -> Entry {
@@ -145,14 +168,14 @@ mod tests {
         let with = |entry: Entry| check(&services.clone().chain([entry]).collect::<Vec<_>>());
         assert_eq!(with(once(X, THOSE_THAT_FIT)), Ok(()));
         assert_eq!(with(once(X, ALL)), Err(TableError::TooManyUses(X)));
-        assert_eq!(
-            with(Entry { writes_log: true, ..once(X, THOSE_THAT_FIT) }),
-            Err(TableError::TooManyUses(X))
-        );
-        assert_eq!(
-            with(Entry { drives: Some(Which::Class(0)), ..once(X, THOSE_THAT_FIT) }),
-            Err(TableError::TooManyUses(X))
-        );
+        let full = once(X, THOSE_THAT_FIT);
+        for entry in [
+            Entry { writes_log: true, ..full },
+            Entry { starts_programs: true, ..full },
+            Entry { drives: Some(Which::Class(0)), ..full },
+        ] {
+            assert_eq!(with(entry), Err(TableError::TooManyUses(X)));
+        }
     }
 
     #[test]

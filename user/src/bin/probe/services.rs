@@ -19,6 +19,7 @@ use system::{exit, log, manager};
 
 use crate::console::{FRAGILE, TYPING};
 use crate::failures::{ARCHIVE, PLACE, open_handles};
+use crate::family;
 use crate::objects::PAGE;
 use crate::team::{MS, SECOND, soon};
 
@@ -57,8 +58,7 @@ const MISSING: Name = Name::new("missing");
 const VICTIM: Name = Name::new("victim");
 
 pub const fn service(name: Name, number: u64, uses: &'static [Name]) -> Entry {
-    let (program, kind) = ("probe", Kind::Service);
-    Entry { name, program, number, kind, uses, writes_log: false, drives: None, limits: LIMITS }
+    Entry { number, limits: LIMITS, ..Entry::service(name, "probe", uses) }
 }
 
 pub const fn once(name: Name, number: u64, uses: &'static [Name]) -> Entry {
@@ -134,11 +134,11 @@ const NOBODY_THERE: &[Entry] = &[
 ];
 
 pub fn manage_them(detail: u64, first: First) {
-    let starter = Starter::new(&first, ARCHIVE, PLACE).expect("the kernel gives it");
+    let starter = Starter::new(&first.own, ARCHIVE, PLACE).expect("the kernel gives it");
     let before = open_handles();
     let start = now();
-    let table = [ALL_KINDS, TOO_MANY_DOORS, NOBODY_THERE, TYPING, FRAGILE][detail as usize];
-    manager::run(table, starter, first.machine);
+    let table = [ALL_KINDS, TOO_MANY_DOORS, NOBODY_THERE, TYPING, FRAGILE, family::TABLE][detail as usize];
+    manager::run(table, starter, &first);
     let time = now() - start;
     assert!(detail != 2 || time < 10 * SECOND, "it waited for those that were not there: {} ms", time / MS);
     assert_eq!(open_handles(), before);
@@ -192,7 +192,7 @@ pub const ADD: u8 = 1;
 /// How many handles it has.
 const HANDLES: u8 = 2;
 /// It needs another byte, for how.
-const FAIL: u8 = 3;
+pub const FAIL: u8 = 3;
 /// Its answer to anything else.
 const REFUSED: &[u8] = b"what?";
 
@@ -223,7 +223,7 @@ fn count(channel: Handle, before_the_end: impl FnOnce(&mut Server)) {
                     _ => None,
                 };
                 let mut answer = [0; 8 + Name::SIZE];
-                answer[8..].copy_from_slice(server.client(client).bytes());
+                answer[8..].copy_from_slice(server.client(client).name.bytes());
                 match number {
                     Some(number) => {
                         answer[..8].copy_from_slice(&u64::to_le_bytes(number));

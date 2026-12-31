@@ -21,8 +21,9 @@ use crate::waits::after;
 
 pub mod follow;
 
-/// The longest line, in bytes: with the name of who writes it, all of it fits in one of the kernel.
-pub const LONGEST: usize = LOG_LIMIT as usize - Name::SIZE - SEPARATOR.len();
+/// The longest line, in bytes: with who writes it, which can be two names and what goes between them, all of it
+/// fits in one of the kernel.
+pub const LONGEST: usize = LOG_LIMIT as usize - (2 * Name::SIZE + 1) - SEPARATOR.len();
 const SEPARATOR: &str = ": ";
 /// The answer to what is not a line.
 pub const REFUSED: &[u8] = &[1];
@@ -86,7 +87,7 @@ fn write_in_kernel(text: &str) -> Result<(), Error> {
 }
 
 /// Writes a line of somebody. `machine` is what is needed for that.
-pub fn write(machine: Handle, who: &Name, text: &str) -> Result<(), Error> {
+pub fn write(machine: Handle, who: &impl fmt::Display, text: &str) -> Result<(), Error> {
     let mut line = Line::<{ LOG_LIMIT as usize }>::EMPTY;
     _ = fmt::write(&mut line, format_args!("{who}{SEPARATOR}{text}"));
     write_as_it_is(machine, line.as_str())
@@ -206,6 +207,7 @@ impl<const SIZE: usize> fmt::Write for Line<SIZE> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::server::Client;
     use core::fmt::Write;
 
     #[test]
@@ -224,7 +226,8 @@ mod tests {
     fn the_longest_line_fits_with_the_longest_name() {
         let mut line = Line::<{ LOG_LIMIT as usize }>::EMPTY;
         let (name, text) = (Name::new("exactly-16-chars"), "a".repeat(LONGEST));
-        assert!(write!(line, "{name}{SEPARATOR}{text}").is_ok());
+        let who = Client { name, introduced_by: Some(name) };
+        assert!(write!(line, "{who}{SEPARATOR}{text}").is_ok());
     }
 
     #[test]

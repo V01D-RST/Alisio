@@ -22,7 +22,7 @@ pub struct Followed(Option<(Connection, u64)>);
 impl Followed {
     /// Somebody has asked for that. Returns whether they can.
     pub fn add(&mut self, server: &Server, who: Connection, from: u64) -> bool {
-        let can = server.client(who) == FOLLOWER;
+        let can = server.client(who).is(FOLLOWER);
         if can {
             self.0 = Some((who, from));
         }

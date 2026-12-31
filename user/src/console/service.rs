@@ -49,7 +49,7 @@ pub fn attend<C: Canvas>(
             }
             return;
         }
-        Some(Request::Keys(keys)) if KEYBOARDS.contains(&server.client(client)) => {
+        Some(Request::Keys(keys)) if KEYBOARDS.iter().any(|name| server.client(client).is(*name)) => {
             lights = [DONE, desk.press(client.number(), keys.changes()).to_byte()];
             &lights
         }

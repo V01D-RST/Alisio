@@ -364,6 +364,21 @@ const FAILURES_DONE: &[&str] = &[
     ENDED_WELL,
 ];
 
+const FAMILY: Scenario = Scenario {
+    cmdline: "test=program-family",
+    output: &[
+        // Nobody can write there as if it were another one.
+        "parent/child: self-test: another service took the place of the one that failed",
+        "parent: self-test: a program had a part of what its parent has, also after a failure of the service",
+        "parent: self-test: a program noticed that a service of its parent will not be there any more",
+        "parent/last: self-test: this one was one too many",
+        "parent: self-test: nothing was left of those that a program had started",
+        "self-test: services left nothing behind",
+        ENDED_WELL,
+    ],
+    ..PROGRAM
+};
+
 const SERVICES_DONE: &[&str] = &[
     "client: self-test: those that failed were replaced, behind the same door",
     "probe: counter ended with code 0, so it starts again in 0.1 s",
@@ -1266,6 +1281,12 @@ const SCENARIOS: &[Scenario] = &[
         cpus: "1",
         output: SERVICES_DONE,
         ..PROGRAM
+    },
+    Scenario { name: "a program starts others with a part of what it has", ..FAMILY },
+    Scenario {
+        name: "a program starts others with a part of what it has, with one CPU",
+        cpus: "1",
+        ..FAMILY
     },
     TYPING,
     Scenario { name: "somebody types and programs read it, with one CPU", cpus: "1", ..TYPING },

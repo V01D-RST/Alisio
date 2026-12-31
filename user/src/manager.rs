@@ -9,7 +9,7 @@ use core::{array, fmt, mem};
 
 use alisio_abi::program::*;
 
-use crate::birth::{DEVICE, Given, MACHINE};
+use crate::birth::{DEVICE, First, Given, MACHINE};
 use crate::devices::{self, Identity};
 use crate::log;
 use crate::messages::create_channel;
@@ -48,6 +48,7 @@ struct Manager<'a> {
     starter: Starter<'a>,
     /// See [`LOG`].
     machine: Handle,
+    archive: Option<(Handle, u64)>,
     states: [State; MAX_ENTRIES],
     failures: [Failures; MAX_ENTRIES],
     /// For each program that is running and each service that it uses, the side of the service.
@@ -57,8 +58,9 @@ struct Manager<'a> {
 
 /// Runs all that there is in the table until those that have to do something once have done it. Then, the
 /// services end in order, each one before those that it uses.
-pub fn run(table: &[Entry], starter: Starter, machine: Handle) {
+pub fn run(table: &[Entry], starter: Starter, first: &First) {
     check(table).expect("the table must be right");
+    let machine = first.machine;
     let drivers = find_devices(table, machine);
     let table = drivers.table();
     let can_start = |index: usize| index < table.len() && drivers.can_start(index);
@@ -67,6 +69,7 @@ pub fn run(table: &[Entry], starter: Starter, machine: Handle) {
         devices: &drivers.devices,
         starter,
         machine,
+        archive: first.own.archive,
         states: array::from_fn(|index| if can_start(index) { State::Waiting(0) } else { State::Over }),
         failures: [Failures::default(); MAX_ENTRIES],
         doors: array::from_fn(|_| [const { None }; _]),
@@ -178,6 +181,9 @@ impl Manager<'_> {
         if entry.writes_log {
             let rights = Rights::WRITE.and(Rights::READ).and(Rights::SEND);
             given.add(MACHINE, Owned::new(copy(self.machine, rights)?));
+        }
+        if let Some(archive) = self.archive.filter(|_| entry.starts_programs) {
+            given.add_archive(archive)?;
         }
         if let Some(device) = &self.devices[index] {
             let rights = Rights::READ.and(Rights::CONTROL).and(Rights::SEND);

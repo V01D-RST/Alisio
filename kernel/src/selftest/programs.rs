@@ -40,6 +40,7 @@ pub fn run(test: &str, file: &'static [u8], others: &'static [u8]) {
         "absent-services" => return services(file, others, 2),
         "console" => return services(file, others, 3),
         "console-that-fails" => return services(file, others, 4),
+        "family" => return services(file, others, 5),
         "devices" => return devices(file, others),
         "device-services" => return drivers(file, others, 2),
         "device-mistakes" => return drivers(file, others, 4),

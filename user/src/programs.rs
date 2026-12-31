@@ -8,7 +8,7 @@ use alisio_abi::program::*;
 use alisio_elf::image::{self, ImageError, Part};
 use alisio_elf::{Elf, ElfError};
 
-use crate::birth::{First, Given};
+use crate::birth::{Given, Own};
 use crate::groups::{OWN, create_group, set_limit};
 use crate::messages::{create_channel, send};
 use crate::objects::*;
@@ -94,12 +94,12 @@ pub struct Starter<'a> {
 }
 
 impl Starter<'static> {
-    /// With what the first program gets. The archive will be at `archive` for ever. If a part of it is
-    /// missing, there is nothing to start.
-    pub fn new(first: &First, archive: u64, place: u64) -> Result<Self, StartError> {
-        let (space, cpus) = (first.own.space, first.own.cpus);
+    /// With what this program has got. The archive will be at `archive` for ever. If a part of it is missing,
+    /// there is nothing to start.
+    pub fn new(own: &Own, archive: u64, place: u64) -> Result<Self, StartError> {
+        let (space, cpus) = (own.space, own.cpus);
         let damaged = StartError::Archive(ArchiveError::Damaged);
-        let (memory, len) = first.archive.filter(|(_, len)| *len > 0).ok_or(damaged)?;
+        let (memory, len) = own.archive.filter(|(_, len)| *len > 0).ok_or(damaged)?;
         map(space, archive, memory, 0, len.next_multiple_of(PAGE_SIZE), Rights::READ)?;
         // SAFETY: that much has just been put there, and nobody can write in it, nor take it away
         // without a promise that nothing uses it.

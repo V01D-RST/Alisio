@@ -52,9 +52,9 @@ const fn table(are_checked: bool) -> [Entry; 7] {
 }
 
 pub fn manage_them(are_checked: bool, first: First) {
-    let starter = Starter::new(&first, ARCHIVE, PLACE).expect("the kernel gives it");
+    let starter = Starter::new(&first.own, ARCHIVE, PLACE).expect("the kernel gives it");
     let before = open_handles();
-    manager::run(&table(are_checked), starter, first.machine);
+    manager::run(&table(are_checked), starter, &first);
     assert_eq!(open_handles(), before);
     log!("self-test: nothing was left of the drivers");
 }

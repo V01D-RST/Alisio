@@ -1,15 +1,16 @@
 //! What a program finds in its channel when it starts.
 //!
 //! The first program gets it from the kernel: see `alisio_abi::program`. The others, from whoever
-//! starts them, and it is a message with the number of CPUs, and then a [`Name`] for each handle after
-//! its process and its space. What does not come there does not exist for that program.
+//! starts them, and it is a message with the number of CPUs and the length of the archive, and then a
+//! [`Name`] for each handle after its process and its space. What does not come there does not exist for that
+//! program.
 
 use alisio_abi::program::*;
 
 use crate::log::{self, Destination};
 use crate::messages::receive;
 use crate::names::Name;
-use crate::objects::Owned;
+use crate::objects::{Owned, copy};
 
 /// The name of the [`doors`](crate::doors) to the service that writes the log.
 pub const LOG_SERVICE: Name = Name::new("log");
@@ -17,6 +18,8 @@ pub const LOG_SERVICE: Name = Name::new("log");
 pub const MACHINE: Name = Name::new("machine");
 /// The name of the [`devices`](crate::devices) that it has to drive.
 pub const DEVICE: Name = Name::new("device");
+/// The name of the file with all the programs, for those that can start others.
+pub const ARCHIVE: Name = Name::new("archive");
 
 /// The size of a number in a message.
 const NUMBER: usize = size_of::<u64>();
@@ -28,6 +31,8 @@ pub struct Own {
     pub space: Handle,
     /// How many CPUs there are.
     pub cpus: u64,
+    /// The programs that this one can start, and how long that is.
+    pub archive: Option<(Handle, u64)>,
     given: [(Name, Handle); Given::MAX],
 }
 
@@ -39,7 +44,8 @@ impl Own {
 
     fn read(letter: &Letter) -> Option<Self> {
         let (&[process, space], rest) = letter.handles().split_first_chunk()?;
-        let (cpus, names) = letter.bytes().split_first_chunk()?;
+        let (numbers, names) = letter.bytes().split_first_chunk::<{ 2 * NUMBER }>()?;
+        let [cpus, len] = read_numbers(numbers)?;
         let (names, []) = names.as_chunks::<{ Name::SIZE }>() else { return None };
         if names.len() != rest.len() {
             return None;
@@ -48,8 +54,14 @@ impl Own {
         for ((place, name), handle) in given.iter_mut().zip(names).zip(rest) {
             *place = (Name::read(name)?, *handle);
         }
-        Some(Self { process, space, cpus: u64::from_le_bytes(*cpus), given })
+        let own = Self { process, space, cpus, archive: None, given };
+        Some(Self { archive: own.find(ARCHIVE).map(|archive| (archive, len)), ..own })
     }
+}
+
+fn read_numbers(bytes: &[u8]) -> Option<[u64; 2]> {
+    let (&[first, second], []) = bytes.as_chunks::<NUMBER>() else { return None };
+    Some([first, second].map(u64::from_le_bytes))
 }
 
 /// What the first program has.
@@ -58,17 +70,15 @@ pub struct First {
     pub own: Own,
     /// See [`LOG`].
     pub machine: Handle,
-    /// The other programs, and how long that is.
-    pub archive: Option<(Handle, u64)>,
 }
 
 impl First {
     fn read(letter: &Letter) -> Option<Self> {
         let (&[process, space, machine], rest) = letter.handles().split_first_chunk()?;
-        let (&[cpus, len], []) = letter.bytes().as_chunks::<NUMBER>() else { return None };
+        let [cpus, len] = read_numbers(letter.bytes())?;
+        let archive = rest.first().map(|archive| (*archive, len));
         let given = [(Name::default(), Handle(0)); Given::MAX];
-        let own = Own { process, space, cpus: u64::from_le_bytes(cpus), given };
-        Some(Self { own, machine, archive: rest.first().map(|archive| (*archive, u64::from_le_bytes(len))) })
+        Some(Self { own: Own { process, space, cpus, archive, given }, machine })
     }
 }
 
@@ -99,6 +109,7 @@ fn receive_first_letter(channel: Handle) -> Result<Letter, Error> {
 pub struct Given {
     all: [Option<(Name, Owned)>; Self::MAX],
     count: usize,
+    len_of_archive: u64,
 }
 
 impl Given {
@@ -110,10 +121,18 @@ impl Given {
         self.count += 1;
     }
 
+    /// The program will be able to start others, those of the archive that this one has.
+    pub fn add_archive(&mut self, (memory, len): (Handle, u64)) -> Result<(), Error> {
+        let rights = Rights::READ.and(Rights::COPY).and(Rights::SEND);
+        self.add(ARCHIVE, Owned::new(copy(memory, rights)?));
+        self.len_of_archive = len;
+        Ok(())
+    }
+
     /// Writes the message for the program. All of it still is of this one.
     pub fn write(&self, letter: &mut Letter, [process, space]: [Handle; 2], cpus: u64) {
         let all = self.all.iter().flatten().map(|(name, handle)| (*name, handle.get()));
-        write(letter, [process, space], cpus, all);
+        write(letter, [process, space], [cpus, self.len_of_archive], all);
     }
 
     /// The message was sent.
@@ -122,8 +141,13 @@ impl Given {
     }
 }
 
-fn write(letter: &mut Letter, own: [Handle; 2], cpus: u64, given: impl Iterator<Item = (Name, Handle)>) {
-    letter.write(&cpus.to_le_bytes(), &own);
+fn write(
+    letter: &mut Letter,
+    own: [Handle; 2],
+    numbers: [u64; 2],
+    given: impl Iterator<Item = (Name, Handle)>,
+) {
+    letter.write(numbers.map(u64::to_le_bytes).as_flattened(), &own);
     for (name, handle) in given {
         let (len, count) = (letter.len as usize, letter.count as usize);
         letter.bytes[len..len + Name::SIZE].copy_from_slice(name.bytes());
@@ -142,7 +166,7 @@ mod tests {
 
     fn letter(given: &[(Name, Handle)]) -> Letter {
         let mut letter = Letter::EMPTY;
-        write(&mut letter, OWN, 4, given.iter().copied());
+        write(&mut letter, OWN, [4, 1000], given.iter().copied());
         letter
     }
 
@@ -152,7 +176,9 @@ mod tests {
         assert_eq!((own.process, own.space, own.cpus), (Handle(11), Handle(13), 4));
         assert_eq!(own.find(DISK), Some(Handle(7)));
         assert_eq!(own.find(LOG_SERVICE), Some(Handle(5)));
-        assert_eq!(own.find(MACHINE), None);
+        assert_eq!((own.find(MACHINE), own.archive), (None, None));
+        let own = Own::read(&letter(&[(DISK, Handle(7)), (ARCHIVE, Handle(9))])).expect("it is right");
+        assert_eq!(own.archive, Some((Handle(9), 1000)));
     }
 
     #[test]
@@ -178,7 +204,8 @@ mod tests {
         assert!(!with(|letter| letter.count = 4), "a handle without a name");
         assert!(!with(|letter| letter.len -= 1));
         assert!(!with(|letter| letter.len = 0));
-        assert!(!with(|letter| letter.bytes[NUMBER] = b' '));
+        assert!(!with(|letter| (letter.len, letter.count) = (NUMBER as u32, 2)));
+        assert!(!with(|letter| letter.bytes[2 * NUMBER] = b' '));
     }
 
     #[test]
@@ -188,9 +215,9 @@ mod tests {
         letter.write(&numbers, &[1, 3, 5, 7].map(Handle));
         let first = First::read(&letter).expect("it is right");
         assert_eq!((first.own.process, first.own.space, first.own.cpus), (Handle(1), Handle(3), 4));
-        assert_eq!((first.machine, first.archive), (Handle(5), Some((Handle(7), 1000))));
+        assert_eq!((first.machine, first.own.archive), (Handle(5), Some((Handle(7), 1000))));
         letter.write(&numbers, &[1, 3, 5].map(Handle));
-        assert_eq!(First::read(&letter).expect("it is right").archive, None);
+        assert_eq!(First::read(&letter).expect("it is right").own.archive, None);
         letter.write(&numbers, &[1, 3].map(Handle));
         assert!(First::read(&letter).is_none());
     }

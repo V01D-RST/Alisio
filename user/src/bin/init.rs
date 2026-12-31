@@ -19,8 +19,8 @@ fn main(_: u64, channel: Handle) -> u32 {
     static NAME: Name = Name::new("init");
     let first = receive_first(channel, &NAME).expect("the kernel left them there");
     log!("hello from outside the kernel");
-    match Starter::new(&first, ARCHIVE, PLACE) {
-        Ok(starter) => manager::run(services::TABLE, starter, first.machine),
+    match Starter::new(&first.own, ARCHIVE, PLACE) {
+        Ok(starter) => manager::run(services::TABLE, starter, &first),
         Err(error) => {
             log!("the other programs cannot start: {error}");
             return 1;

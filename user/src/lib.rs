@@ -9,6 +9,7 @@ use core::arch::asm;
 use alisio_abi::program::{self, Error};
 
 pub mod birth;
+pub mod children;
 pub mod console;
 pub mod devices;
 pub mod doors;
