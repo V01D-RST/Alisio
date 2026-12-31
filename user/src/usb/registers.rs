@@ -245,11 +245,11 @@ mod tests {
     use super::*;
 
     /// Registers that nobody changes.
-    struct Fixed(HashMap<u64, u32>);
+    struct Fixed(HashMap<u64, u32>, u64);
 
     impl Machine for Fixed {
         fn size(&self) -> u64 {
-            0x1_0000
+            self.1
         }
 
         fn read(&self, offset: u64) -> u32 {
@@ -300,7 +300,7 @@ mod tests {
     fn with(changes: &[(u64, u32)]) -> (Fixed, Option<Capabilities>) {
         let mut registers = usual();
         registers.extend(changes.iter().copied());
-        let machine = Fixed(registers);
+        let machine = Fixed(registers, 0x1_0000);
         let capabilities = Capabilities::read(&machine);
         (machine, capabilities)
     }
@@ -351,6 +351,14 @@ mod tests {
         // It has 64 doorbells, and the one of the controller.
         assert!(with(&[(0x14, 0xfefc)]).1.is_some() && with(&[(0x14, 0xff00)]).1.is_none());
         assert!(with(&[(0x18, 0xffe0)]).1.is_none(), "too far");
+        // The last of the ports is the last thing that there is.
+        let near = [(0x10, 0xfc1), (0x14, 0x100), (0x18, 0x200)];
+        let with_size = |size| {
+            let mut registers = usual();
+            registers.extend(near);
+            Capabilities::read(&Fixed(registers, size)).is_some()
+        };
+        assert_eq!([0x620, 0x61f, 0x610].map(with_size), [true, false, false]);
         // The list goes round, or out of what there is.
         for next in [0x0001_ff01, 0x0001_0001] {
             let (machine, capabilities) = with(&[(0x8000, next), (0x83fc, 0x0320_ff02), (0x87f8, 0)]);

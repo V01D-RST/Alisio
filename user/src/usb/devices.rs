@@ -632,20 +632,21 @@ impl<M: Machine> Bus<'_, M> {
         read(bytes)
     }
 
-    /// Waits for data to come from an endpoint of interrupt, as long as it takes.
+    /// Waits for data to come from an endpoint of interrupt, as long as it takes. It can fail this time, or
+    /// for ever, which is the outer result.
     pub(super) async fn read_pipe<T>(
         &self,
         slot: Slot,
         pipe: usize,
         read: impl FnOnce(&[u8]) -> T,
-    ) -> Result<T, Problem> {
+    ) -> Result<Result<T, Problem>, Problem> {
         let size = self.start_reading(slot, pipe).ok_or(Problem::Gone)?;
         let (code, left) = self.end(slot, pipe, u64::MAX).await?;
         if !has_worked(code) {
             self.revive(slot, pipe).await?;
-            return Err(Problem::of(code));
+            return Ok(Err(Problem::of(code)));
         }
-        Ok(self.read_data(slot, pipe, size.saturating_sub(left as usize), read))
+        Ok(Ok(self.read_data(slot, pipe, size.saturating_sub(left as usize), read)))
     }
 
     /// Asks for one packet, and gives its size. It can be shorter.

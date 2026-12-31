@@ -254,7 +254,9 @@ mod tests {
 
     #[test]
     fn a_configuration_says_what_the_device_can_do() {
-        let new = read(&[&START, &KEYBOARD, &HID, &KEYS, &DISK, &FROM_DISK, &TO_DISK], Speed::Full);
+        // The shortest thing that there can be, and that nobody knows.
+        let other = [2, 0x77];
+        let new = read(&[&START, &KEYBOARD, &HID, &other, &KEYS, &DISK, &FROM_DISK, &TO_DISK], Speed::Full);
         assert_eq!(new.value, 7);
         let keyboard = Interface { number: 0, class: 0x03_0101 };
         let disk = Interface { number: 1, class: 0x08_0650 };

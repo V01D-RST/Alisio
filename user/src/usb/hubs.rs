@@ -114,6 +114,9 @@ impl<M: Machine> Bus<'_, M> {
     /// Takes care of a hub until it is not there. `context` is what the controller knows of it, and `pipe`,
     /// its only endpoint.
     pub(super) async fn be_hub(&self, slot: Slot, context: SlotContext, pipe: usize) -> Result<(), Problem> {
+        /// After as many failures in a row, it is better to start again, even if all that is behind it has to
+        /// do it too.
+        const MOST_FAILURES: u32 = 3;
         let (path, speed) = self.device(slot, |device| (device.path, device.speed)).ok_or(Problem::Gone)?;
         let is_super = speed == Speed::Super;
         if path.hubs() == Path::MOST_HUBS {
@@ -139,12 +142,26 @@ impl<M: Machine> Bus<'_, M> {
         for port in ports.clone() {
             self.look_at_hub_port(slot, port, is_super).await?;
         }
+        let mut failures = 0;
         loop {
             // A bit for each port, and the first one for the hub.
             let changed = self.read_pipe(slot, pipe, |bytes| {
                 bytes.iter().take(4).rev().fold(0, |all, byte| all << 8 | u32::from(*byte))
             });
-            let changed = changed.await?;
+            let changed = match changed.await? {
+                Ok(changed) => {
+                    failures = 0;
+                    changed
+                }
+                Err(problem) => {
+                    failures += 1;
+                    if failures == MOST_FAILURES {
+                        return Err(problem);
+                    }
+                    // Nobody knows what it wanted to say, so it could be anything.
+                    !0
+                }
+            };
             if changed & 1 != 0 {
                 self.look_at_hub(slot).await?;
             }

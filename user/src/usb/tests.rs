@@ -405,6 +405,32 @@ fn a_hub_can_say_something_of_itself() {
     }
 }
 
+#[test]
+fn what_is_behind_a_hub_does_not_notice_that_it_fails_once() {
+    let scene = |stage: &mut Stage| {
+        let world = stage.world;
+        let hub = world.plug((0, 1), Gadget::hub(Speed::High, 4), false);
+        stage.pass(SECOND);
+        let (node, keyboard) = plug_one(stage, (hub, 1), Gadget::keyboard(Speed::Low));
+        for (index, fault) in
+            [Answer::Stall, Answer::Broken, Answer::Data(vec![0; 9])].into_iter().enumerate()
+        {
+            world.send(hub, 0x81, fault);
+            // This is what it wanted to say.
+            world.plug((hub, index as u8 + 2), Gadget::stick(Speed::Full), false);
+            stage.pass(2 * SECOND);
+            assert_eq!(stage.models().len(), index + 2);
+        }
+        assert!(stage.bus.has_interface(keyboard));
+        assert_eq!([hub, node].map(|node| world.resets(node)), [1, 1]);
+        // If it always fails, it is better to start again, and then to leave it.
+        (0..100).for_each(|_| world.send(hub, 0x81, Answer::Broken));
+        stage.pass(60 * SECOND);
+        assert_eq!((stage.models(), world.slots(), world.resets(hub)), (vec![], 0, 3));
+    };
+    play_often(5, |_| (), scene);
+}
+
 /// The keyboard of a scene, as its driver sees it.
 fn plug_one(stage: &mut Stage, place: (usize, u8), gadget: Gadget) -> (usize, Interface) {
     let count = stage.found.len();
@@ -616,26 +642,32 @@ fn what_comes_from_several_places_does_not_mix() {
 /// The controller and the driver do not agree, so nothing can be right any more.
 #[test]
 fn a_controller_that_makes_mistakes_is_not_used_any_more() {
-    let fails = |kind, code, slot| {
-        let world: &World = Box::leak(Box::new(World::new(Traits::default(), 3)));
-        world.plug((0, 1), Gadget::keyboard(Speed::Low), false);
-        world.mistake(kind, code, slot);
+    let play = |traits, gadget, mistake: Option<(u32, u32, u32)>| {
+        let world: &World = Box::leak(Box::new(World::new(traits, 3)));
+        world.plug((0, 1), gadget, false);
+        mistake.into_iter().for_each(|(kind, code, slot)| world.mistake(kind, code, slot));
         let bus = begin(world, FAR).expect("it starts");
         let mut tasks = pin!([(); TASKS].map(|()| bus.work()));
-        while bus.failure().is_none() && world.now() < 10 * SECOND {
+        while bus.failure().is_none() && world.now() < 20 * SECOND {
             bus.turn(tasks.as_mut());
-            if world.now() > 5 * SECOND {
+            if world.now() > 15 * SECOND {
                 world.unplug((0, 1));
             }
             world.sleep(bus.limit().min(world.now() + 100 * MS));
         }
         bus.failure()
     };
+    let fails =
+        |kind, code, slot| play(Traits::default(), Gadget::keyboard(Speed::Low), Some((kind, code, slot)));
     const ENABLE: u32 = 9;
     const DISABLE: u32 = 10;
     assert_eq!([0, 33, 255].map(|slot| fails(ENABLE, 1, slot)), [Some(Failure::Strange); 3]);
     assert_eq!(fails(DISABLE, 11, 1), Some(Failure::Refused("forget a device", Code(11))));
     assert_eq!(fails(ENABLE, 9, 0), None, "that one is not a mistake");
+    let silent = Gadget { at_address: [Answer::Silence].into(), ..Gadget::keyboard(Speed::Low) };
+    let stuck = Traits { never_aborts: true, ..Traits::default() };
+    assert_eq!(play(stuck, silent.clone(), None), Some(Failure::Stuck("end a command")));
+    assert_eq!(play(Traits::default(), silent, None), None);
 }
 
 #[test]
@@ -660,6 +692,8 @@ fn a_controller_that_cannot_be_used_is_refused() {
     let near = Traits { reaches_all: false, ..usual };
     assert_eq!([start(usual, FAR), start(near, NEAR)], [None; 2]);
     assert_eq!(start(near, FAR), Some(Failure::TooFar));
+    assert_eq!(start(Traits { page_sizes: 0b101, ..usual }, FAR), None);
+    assert_eq!(start(Traits { page_sizes: 0b10, ..usual }, FAR), Some(Failure::OtherPages));
     assert_eq!(start(Traits { spares: 512, ..usual }, FAR), None);
     assert_eq!(start(Traits { spares: 513, ..usual }, FAR), Some(Failure::Strange));
 }

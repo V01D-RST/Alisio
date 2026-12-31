@@ -31,6 +31,10 @@ pub struct Traits {
     pub has_big_contexts: bool,
     pub controls_power: bool,
     pub reaches_all: bool,
+    /// Which sizes of pages it knows, as it says it (section 5.4.3).
+    pub page_sizes: u32,
+    /// It cannot end a command that takes too long.
+    pub never_aborts: bool,
     pub firmware: Firmware,
     /// It has its own numbers for the speeds.
     pub names_speeds: bool,
@@ -56,6 +60,8 @@ impl Default for Traits {
             has_big_contexts: false,
             controls_power: false,
             reaches_all: true,
+            page_sizes: 1,
+            never_aborts: false,
             firmware: Firmware::Leaves,
             names_speeds: false,
             old_ports: 4,
@@ -557,7 +563,7 @@ impl Inner {
             }
             _ if offset == OPERATIONAL => self.command,
             _ if offset == OPERATIONAL + 0x04 => self.status | u32::from(!self.is_awake) << 11,
-            _ if offset == OPERATIONAL + 0x08 => 1,
+            _ if offset == OPERATIONAL + 0x08 => traits.page_sizes,
             _ if offset == OPERATIONAL + 0x18 => u32::from(self.command_runs) << 3,
             _ if offset == OPERATIONAL + 0x1c => 0,
             _ if offset == RUNTIME + 0x20 => self.interrupter,
@@ -1074,6 +1080,9 @@ impl Inner {
             assert!(self.doing.as_ref().is_some_and(is_late), "it can still end");
             assert!(!self.is_stopping);
             self.is_stopping = true;
+            if self.traits.never_aborts {
+                return;
+            }
             match self.doing.take_if(|doing| doing.never_ends) {
                 Some(Doing { block, words, .. }) => {
                     self.say_command(block, 25, words[3] >> 24);
@@ -1601,13 +1610,10 @@ impl Inner {
             return [(block, 6, len)].into();
         }
         let endpoint = endpoint_address(index);
-        let answer = if self.nodes[node].sockets.is_empty() {
-            let data = &mut self.nodes[node].gadget.data;
-            let place = data.iter().position(|(address, _)| *address == endpoint);
-            place.and_then(|place| data.remove(place)).map(|(_, answer)| answer)
-        } else {
-            self.hub_report(node)
-        };
+        let data = &mut self.nodes[node].gadget.data;
+        let place = data.iter().position(|(address, _)| *address == endpoint);
+        let answer = place.and_then(|place| data.remove(place)).map(|(_, answer)| answer);
+        let answer = answer.or_else(|| self.hub_report(node));
         match answer {
             Some(Answer::Data(data)) => {
                 assert_eq!(self.nodes[node].toggles & 1 << index != 0, toggle, "they do not count the same");
