@@ -93,9 +93,9 @@ pub struct Memory {
     /// for itself in a region that is [`WhenCloned::Copied`]. Then nobody else has it, and they change
     /// with the lock of the space. The list itself never moves.
     pages: Vec<AtomicU64>,
-    /// They are not RAM, but the registers of a device. The kernel does not see them, and there can be a 0,
-    /// where there is nothing.
-    is_of_device: bool,
+    /// If it is not the normal one, they are not RAM, but of a device. Other calls cannot use them, and there
+    /// can be a 0, where there is nothing.
+    caching: Caching,
 }
 
 impl Memory {
@@ -120,29 +120,38 @@ impl Memory {
         static LAST: AtomicU64 = AtomicU64::new(0);
         let mut pages = Vec::new();
         pages.try_reserve_exact(count as usize).map_err(|_| Error::OUT_OF_MEMORY)?;
-        Ok(Self { id: LAST.fetch_add(1, Ordering::Relaxed) + 1, pages, is_of_device: false })
+        Ok(Self { id: LAST.fetch_add(1, Ordering::Relaxed) + 1, pages, caching: Caching::Normal })
     }
 
     /// The registers of a device, which are not used in any other way. Some of the pages can be missing. The
     /// current account pays for the list.
-    pub fn of_device(pages: impl Iterator<Item = Option<u64>> + Clone) -> Result<Self, Error> {
+    pub fn of_registers(pages: impl Iterator<Item = Option<u64>> + Clone) -> Result<Self, Error> {
+        Self::of_device(pages, Caching::Uncached)
+    }
+
+    /// As [`Self::of_registers`], but what is written there can arrive later, in any order.
+    pub fn of_screen(pages: impl Iterator<Item = Option<u64>> + Clone) -> Result<Self, Error> {
+        Self::of_device(pages, Caching::WriteCombining)
+    }
+
+    fn of_device(pages: impl Iterator<Item = Option<u64>> + Clone, caching: Caching) -> Result<Self, Error> {
         let count = pages.clone().count() as u64;
         if count > Self::MAX_SIZE / PAGE_SIZE {
             return Err(Error::OUT_OF_MEMORY);
         }
         let mut new = Self::with_room(count)?;
-        new.is_of_device = true;
+        new.caching = caching;
         new.pages.extend(pages.map(|page| AtomicU64::new(page.unwrap_or(0))));
         Ok(new)
     }
 
     pub fn is_of_device(&self) -> bool {
-        self.is_of_device
+        self.caching != Caching::Normal
     }
 
     /// Where the pages of a part of it are, which must be right.
     pub fn addresses(&self, offset: u64, size: u64) -> impl Iterator<Item = u64> {
-        assert!(!self.is_of_device);
+        assert!(!self.is_of_device());
         self.part(offset, size).iter().map(|page| page.load(Ordering::Relaxed))
     }
 
@@ -184,7 +193,7 @@ impl Memory {
 
 impl Drop for Memory {
     fn drop(&mut self) {
-        if self.is_of_device {
+        if self.is_of_device() {
             return;
         }
         // No space has it, and no CPU remembers that one had: see `Space::unmap`.
@@ -306,11 +315,10 @@ impl Space {
             return Err(Error::BAD_ARGUMENT);
         }
         // The rest of the spaces must not see them.
-        if memory.is_of_device && when_cloned != WhenCloned::Omitted {
+        if memory.is_of_device() && when_cloned != WhenCloned::Omitted {
             return Err(Error::BAD_ARGUMENT);
         }
-        let caching = if memory.is_of_device { Caching::Uncached } else { Caching::Normal };
-        let access = Access { user: true, writable, executable, caching };
+        let access = Access { user: true, writable, executable, caching: memory.caching };
         accounts::under(self.account, || {
             let _room = Self::find_room(&addresses)?;
             let (memory, offset) = if when_cloned == WhenCloned::Copied {
@@ -402,7 +410,7 @@ impl Space {
         loop {
             let Some(region) = self.regions.lock().next_from(next) else { return };
             next = region.addresses.end;
-            if region.object.memory.is_of_device {
+            if region.object.memory.is_of_device() {
                 self.unmap(region.addresses).expect("a whole region can always be removed");
             }
         }
@@ -577,7 +585,7 @@ impl Space {
             return Err(Error::BAD_ADDRESS);
         }
         let regions = self.regions.lock();
-        let region = regions.find(address).filter(|region| !region.object.memory.is_of_device);
+        let region = regions.find(address).filter(|region| !region.object.memory.is_of_device());
         let region = region.ok_or(Error::BAD_ADDRESS)?;
         // As in `for_each_part`.
         cpu::wait_for_checks();
@@ -604,7 +612,7 @@ impl Space {
             let address = address + done as u64;
             // Until the lock is released, nobody can free it.
             let regions = self.regions.lock();
-            let region = regions.find(address).filter(|region| !region.object.memory.is_of_device);
+            let region = regions.find(address).filter(|region| !region.object.memory.is_of_device());
             let region = region.ok_or(Error::BAD_ADDRESS)?;
             if needed.include(Rights::WRITE) && !region.object.access.writable {
                 return Err(Error::BAD_ADDRESS);

@@ -1,8 +1,10 @@
 //! The log: how a program writes in it, and what the service that takes care of it understands.
 //!
-//! Each line is a message with its text, and the service answers when it is written. That way, what a
-//! program said before failing is not lost, and the lines are in order. An answer with something in it is
-//! a refusal.
+//! Each line is a message, and the service answers when it is written. That way, what a program said before
+//! failing is not lost, and the lines are in order. An answer with something in it is a refusal.
+//!
+//! The console can also ask for what there is after some position, and it gets it when there is something: see
+//! [`follow`].
 
 use core::fmt;
 use core::ptr::null_mut;
@@ -16,6 +18,8 @@ use crate::messages::ask;
 use crate::names::Name;
 use crate::objects::close;
 use crate::waits::after;
+
+pub mod follow;
 
 /// The longest line, in bytes: with the name of who writes it, all of it fits in one of the kernel.
 pub const LONGEST: usize = LOG_LIMIT as usize - Name::SIZE - SEPARATOR.len();
@@ -88,6 +92,15 @@ pub fn write(machine: Handle, who: &Name, text: &str) -> Result<(), Error> {
     write_as_it_is(machine, line.as_str())
 }
 
+/// Copies what the kernel has written since some position, as much as fits. Gives where that starts, which is
+/// later if a part is lost, and how long it is.
+pub fn read_from(machine: Handle, position: u64, place: &mut [u8]) -> Result<(u64, usize), Error> {
+    let size = place.len().min(LOG_PIECE as usize) as u64;
+    // SAFETY: the kernel only writes there.
+    let value = unsafe { call(READ_LOG, [machine.0.into(), position, place.as_mut_ptr() as u64, size]) }?;
+    Ok((value & ((1 << 48) - 1), (value >> 48) as usize))
+}
+
 fn write_as_it_is(machine: Handle, text: &str) -> Result<(), Error> {
     // SAFETY: the kernel only reads the text.
     unsafe { call(LOG, [machine.0.into(), text.as_ptr() as u64, text.len() as u64]) }.map(drop)
@@ -104,7 +117,7 @@ fn tell(door: Handle, text: &str) -> Result<(), Error> {
     // one that is not there.
     for _ in 0..2 {
         let connection = connection(door, limit)?;
-        letter.write(text.as_bytes(), &[]);
+        Request::Line(text).write(&mut letter);
         result = ask(connection, &mut letter, limit);
         if !matches!(result, Err(Error::CLOSED | Error::BAD_HANDLE)) {
             break;
@@ -131,10 +144,41 @@ fn connection(door: Handle, limit: u64) -> Result<Handle, Error> {
     }
 }
 
-/// For the service: the line that somebody wants to write, if it is one.
-pub fn read(letter: &Letter) -> Option<&str> {
-    let is_right = letter.handles().is_empty() && letter.bytes().len() <= LONGEST;
-    str::from_utf8(letter.bytes()).ok().filter(|_| is_right)
+/// What the service can be asked for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Request<'a> {
+    /// Write that, of [`LONGEST`] at most.
+    Line(&'a str),
+    /// Send what there is from that position on, when there is something.
+    Follow(u64),
+}
+
+impl<'a> Request<'a> {
+    const LINE: u8 = 1;
+    const FOLLOW: u8 = 2;
+
+    pub fn write(self, letter: &mut Letter) {
+        let position;
+        let (kind, rest) = match self {
+            Self::Line(text) => (Self::LINE, text.as_bytes()),
+            Self::Follow(from) => {
+                position = from.to_le_bytes();
+                (Self::FOLLOW, &position[..])
+            }
+        };
+        letter.write(&[kind], &[]);
+        letter.bytes[1..=rest.len()].copy_from_slice(rest);
+        letter.len += rest.len() as u32;
+    }
+
+    pub fn read(letter: &'a Letter) -> Option<Self> {
+        let (kind, rest) = letter.bytes().split_first().filter(|_| letter.handles().is_empty())?;
+        match *kind {
+            Self::LINE if rest.len() <= LONGEST => str::from_utf8(rest).ok().map(Self::Line),
+            Self::FOLLOW => Some(Self::Follow(u64::from_le_bytes(rest.try_into().ok()?))),
+            _ => None,
+        }
+    }
 }
 
 struct Line<const SIZE: usize> {
@@ -187,8 +231,11 @@ mod tests {
     fn the_service_only_accepts_lines() {
         let with = |bytes: &[u8], handles: &[Handle]| {
             let mut letter = Letter::EMPTY;
-            letter.write(bytes, handles);
-            read(&letter).map(str::to_owned)
+            letter.write(&[&[Request::LINE], bytes].concat(), handles);
+            match Request::read(&letter)? {
+                Request::Line(text) => Some(text.to_owned()),
+                Request::Follow(_) => panic!("it is a line"),
+            }
         };
         assert_eq!(with("ñandú".as_bytes(), &[]).as_deref(), Some("ñandú"));
         assert_eq!(with(b"", &[]).as_deref(), Some(""));
@@ -196,5 +243,24 @@ mod tests {
         assert_eq!(with(&[b'a'; LONGEST + 1], &[]), None, "too long");
         assert_eq!(with(&[b'a', 0xff], &[]), None, "it is not text");
         assert_eq!(with(b"a", &[Handle(1)]), None, "nobody wants that object");
+    }
+
+    #[test]
+    fn a_request_is_understood_at_the_other_side() {
+        let longest = "a".repeat(LONGEST);
+        for request in [Request::Line(""), Request::Line(&longest), Request::Follow(0), Request::Follow(!7)] {
+            let mut letter = Letter::EMPTY;
+            request.write(&mut letter);
+            assert_eq!(Request::read(&letter), Some(request));
+        }
+        let with = |bytes: &[u8]| {
+            let mut letter = Letter::EMPTY;
+            letter.write(bytes, &[]);
+            Request::read(&letter).is_some()
+        };
+        assert!(with(&[2, 0, 0, 0, 0, 0, 0, 0, 0]));
+        for wrong in [&[][..], &[0], &[3], &[2], &[2; 8], &[2; 10]] {
+            assert!(!with(wrong), "{wrong:?}");
+        }
     }
 }

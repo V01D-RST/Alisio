@@ -22,7 +22,7 @@ pub struct Entry {
     pub kind: Kind,
     /// The services that it can use. For any other, it does not even know that they exist.
     pub uses: &'static [Name],
-    /// Whether it gets what is needed to write in the log of the kernel.
+    /// Whether it gets what is needed to write in the log of the kernel, and to read it.
     pub writes_log: bool,
     /// The devices that it drives: there is one program for each, and none if there are not any. If several
     /// know the same device, it is for the first one in the table. See [`super::drivers`].

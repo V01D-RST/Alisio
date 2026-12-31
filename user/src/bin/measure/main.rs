@@ -69,7 +69,7 @@ fn serve(channel: Handle) -> u32 {
     loop {
         match server.wait() {
             Event::Opened(client) => answer_everything(server.channel(client).expect("it has just come")),
-            Event::Request(..) | Event::Closed(_) => (),
+            Event::Request(..) | Event::Closed(_) | Event::Own => (),
             Event::Finish => return 0,
         }
     }

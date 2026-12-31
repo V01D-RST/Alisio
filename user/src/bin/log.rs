@@ -1,11 +1,12 @@
 //! The service of the log: writes in that of the kernel what the other programs say, with the name of who
-//! says it. It is not saved anywhere else yet.
+//! says it, and gives it to the console. It is not saved anywhere else yet.
 #![no_std]
 #![no_main]
 
 use alisio_abi::program::Handle;
 use system::birth::{LOG_SERVICE, MACHINE, receive_own};
-use system::log::{self, Destination, REFUSED};
+use system::log::follow::Followed;
+use system::log::{self, Destination, REFUSED, Request};
 use system::names::Name;
 use system::server::{Event, Server};
 
@@ -17,15 +18,20 @@ fn main(_: u64, channel: Handle) -> u32 {
     let machine = own.find(MACHINE).expect("without it there is nothing to do");
     log::write_to(Destination::Machine(machine, &NAME));
     let mut server = Server::new(channel);
+    let mut followed = Followed::default();
     loop {
         match server.wait() {
             Event::Request(client, reply) => {
-                let is_written = log::read(&server.letter)
-                    .is_some_and(|line| log::write(machine, &server.client(client), line).is_ok());
-                server.answer(reply, if is_written { &[] } else { REFUSED });
+                let is_right = match Request::read(&server.letter) {
+                    Some(Request::Line(line)) => log::write(machine, &server.client(client), line).is_ok(),
+                    Some(Request::Follow(from)) => followed.add(&server, client, from),
+                    None => false,
+                };
+                server.answer(reply, if is_right { &[] } else { REFUSED });
             }
-            Event::Opened(_) | Event::Closed(_) => (),
+            Event::Opened(_) | Event::Closed(_) | Event::Own => (),
             Event::Finish => return 0,
         }
+        followed.send(&server, machine);
     }
 }

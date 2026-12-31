@@ -9,7 +9,7 @@ const LOADER: [&str; 4] = ["--package=alisio-boot", "--target=x86_64-unknown-uef
 const KERNEL: [&str; 3] = ["--package=alisio-kernel", "--target=x86_64-unknown-none", "--release"];
 const PROGRAMS: [&str; 4] = ["--package=alisio-user", "--target=x86_64-unknown-none", "--release", "--bins"];
 /// Crates whose logic is tested on the development machine.
-const TESTABLE: [&str; 8] = [
+const TESTABLE: [&str; 9] = [
     "alisio-abi",
     "alisio-arch",
     "alisio-boot",
@@ -17,6 +17,7 @@ const TESTABLE: [&str; 8] = [
     "alisio-heap",
     "alisio-kcore",
     "alisio-paging",
+    "alisio-text",
     "alisio-user",
 ];
 
@@ -28,6 +29,8 @@ pub struct Artifacts {
     pub init: Vec<u8>,
     /// Those that it starts.
     pub log: Vec<u8>,
+    pub console: Vec<u8>,
+    pub keyboard: Vec<u8>,
     pub measure: Vec<u8>,
     /// What the tests of the kernel run instead, and something for it to start.
     pub probe: Vec<u8>,
@@ -37,12 +40,23 @@ pub struct Artifacts {
 impl Artifacts {
     /// The file with what the first program can start.
     pub fn others(&self) -> Vec<u8> {
-        pack(&[("log", &self.log), ("measure", &self.measure)])
+        pack(&[
+            ("log", &self.log),
+            ("console", &self.console),
+            ("keyboard", &self.keyboard),
+            ("measure", &self.measure),
+        ])
     }
 
     /// The same for [`Self::probe`], which also starts itself.
     pub fn others_for_probe(&self) -> Vec<u8> {
-        pack(&[("adder", &self.adder), ("log", &self.log), ("probe", &self.probe)])
+        pack(&[
+            ("adder", &self.adder),
+            ("log", &self.log),
+            ("console", &self.console),
+            ("keyboard", &self.keyboard),
+            ("probe", &self.probe),
+        ])
     }
 }
 
@@ -78,6 +92,8 @@ pub fn artifacts(for_qemu: bool) -> Result<Artifacts, String> {
         kernel: read("target/x86_64-unknown-none/release/kernel")?,
         init: read("target/x86_64-unknown-none/release/init")?,
         log: read("target/x86_64-unknown-none/release/log")?,
+        console: read("target/x86_64-unknown-none/release/console")?,
+        keyboard: read("target/x86_64-unknown-none/release/keyboard")?,
         measure: read("target/x86_64-unknown-none/release/measure")?,
         adder: read("target/x86_64-unknown-none/release/adder")?,
         probe: read("target/x86_64-unknown-none/release/probe")?,

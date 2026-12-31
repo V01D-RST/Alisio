@@ -774,3 +774,16 @@ fn what_devices_say_to_each_other_goes_through_the_unit() {
         assert_eq!(*model.words.borrow(), before);
     }
 }
+
+#[test]
+fn a_line_can_send_the_same_as_a_device() {
+    // To the CPU in the highest bits.
+    assert_eq!(Message::to(0x12, 0x51).from_line(false), 0x1200_0000_0000_0051);
+    assert_eq!(Message::to(0xfe, 0xef).from_line(true), 0xfe00_0000_0000_20ef);
+    // Through an IOMMU: the number of the entry from bit 49, what tells that it is one, and the highest bit
+    // of the number.
+    let through = |index: u32| Message { address: 0xfee0_0010 | index << 5 | index >> 15 << 2, data: 0 };
+    assert_eq!(through(0x51).from_line(false), 0x00a3_0000_0000_0000);
+    assert_eq!(through(0x7fff).from_line(true), 0xffff_0000_0000_2000);
+    assert_eq!(Message { address: 0xfee0_0014, data: 0 }.from_line(false), 0x0001_0000_0000_0800);
+}

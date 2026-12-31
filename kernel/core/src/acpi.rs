@@ -7,7 +7,7 @@ mod madt;
 mod mcfg;
 
 pub use dmar::{Remapping, Reserved, Scope, UnitPlace};
-pub use madt::{InterruptControllers, NmiInput, Processor};
+pub use madt::{Input, InterruptControllers, IoApicPlace, NmiInput, Processor};
 pub use mcfg::ConfigurationSpace;
 
 #[cfg(test)]
@@ -61,6 +61,9 @@ impl Timer {
 pub struct FixedDescription {
     pub reset: Option<ResetRegister>,
     pub timer: Option<Timer>,
+    /// There is a controller for a keyboard, and maybe a mouse, as that of the first PCs: see
+    /// [`crate::keyboard_controller`].
+    pub has_keyboard_controller: bool,
 }
 
 /// Reads the fixed description table, starting from the root pointer at physical address
@@ -108,6 +111,8 @@ impl FixedDescription {
         const TMR_VAL_EXT: u32 = 1 << 8;
         const RESET_REG_SUP: u32 = 1 << 10;
         const HW_REDUCED_ACPI: u32 = 1 << 20;
+        /// Of the flags about the first PCs (table 5.11).
+        const KEYBOARD_CONTROLLER: u16 = 1 << 1;
         let flags = u32_at(table, 112);
         let reset = port_register(table, 116, 8)
             .filter(|_| flags & RESET_REG_SUP != 0 && table.len() > 128)
@@ -120,7 +125,8 @@ impl FixedDescription {
             .or_else(legacy_port)
             .filter(|_| flags & HW_REDUCED_ACPI == 0)
             .map(|port| Timer { port, wide: flags & TMR_VAL_EXT != 0 });
-        Self { reset, timer }
+        let has_keyboard_controller = u16_at(table, 109) & KEYBOARD_CONTROLLER != 0;
+        Self { reset, timer, has_keyboard_controller }
     }
 }
 
@@ -273,7 +279,7 @@ mod tests {
     fn finds_the_interrupt_controllers() {
         let mut ram = computer(|_| ());
         let controllers = interrupt_controllers(ROOT as u64, reader(&ram)).unwrap();
-        assert_eq!(controllers.io_apics().collect::<Vec<_>>(), [0xfec0_0000]);
+        assert_eq!(controllers.io_apics().map(|place| place.address).collect::<Vec<_>>(), [0xfec0_0000]);
         ram[OTHER + 50] ^= 1;
         assert!(interrupt_controllers(ROOT as u64, reader(&ram)).is_none());
     }
@@ -294,8 +300,18 @@ mod tests {
         let expected = FixedDescription {
             reset: Some(ResetRegister { port: 0xcf9, value: 0x0f }),
             timer: Some(Timer { port: 0x608, wide: false }),
+            has_keyboard_controller: false,
         };
         assert_eq!(parse(&computer(|_| ())), Some(expected));
+    }
+
+    #[test]
+    fn says_whether_there_is_a_keyboard_controller() {
+        let has_it = |flags: [u8; 2]| {
+            let ram = computer(|t| t[109..111].copy_from_slice(&flags));
+            fixed_description(ROOT as u64, reader(&ram)).unwrap().has_keyboard_controller
+        };
+        assert_eq!([[0, 0], [2, 0], [0xfd, 0xff], [0xff, 0xff]].map(has_it), [false, true, false, true]);
     }
 
     #[test]

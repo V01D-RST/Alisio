@@ -103,6 +103,18 @@ impl Device {
         unsafe { call(LISTEN, [self.0.0.into(), number]) }.map(|handle| Owned::new(to_handle(handle)))
     }
 
+    /// What there is in one of its ports: see [`built_in`].
+    pub fn read_port(&self, port: u64) -> Result<u8, Error> {
+        // SAFETY: at most, the device believes that this program has seen what there was.
+        unsafe { call(READ_PORT, [self.0.0.into(), port]) }.map(|value| value as u8)
+    }
+
+    pub fn write_port(&self, port: u64, value: u8) -> Result<(), Error> {
+        // SAFETY: those that have ports cannot change any memory, and the kernel does not let this program
+        // change anything else.
+        unsafe { call(WRITE_PORT, [self.0.0.into(), port, value.into()]) }.map(|_| ())
+    }
+
     /// Lets the device use a part of a memory until what this gives is closed. Leaves in `addresses` where
     /// the device has to look for each page: there must be as many as pages.
     ///

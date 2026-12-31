@@ -208,9 +208,49 @@ pub const LISTEN: u64 = 36;
 /// in the next loan of the same page. Gives a `Loan`: until it is closed, the memory exists even if nobody has
 /// it. Afterwards, those addresses are of nobody.
 pub const LEND: u64 = 37;
+/// Device [CONTROL], and which of its ports, as [`built_in::DATA`]. Gives the byte that is there.
+pub const READ_PORT: u64 = 38;
+/// Device [CONTROL], and which of its ports, byte. With [`Error::NO_PERMISSION`], that would change something
+/// that is not of this device.
+pub const WRITE_PORT: u64 = 39;
+
+/// Machine [READ], position, address, size up to [`LOG_PIECE`]. Reads the log of the kernel, which only
+/// remembers the last part. A position is how many bytes were written before. Gives in the lower 48 bits the
+/// position of the first byte that is there now, which is another one if that part is lost, and in the
+/// others, how many bytes there are. A character can be cut.
+pub const READ_LOG: u64 = 40;
+
+/// The most that [`READ_LOG`] gives, in bytes.
+pub const LOG_PIECE: u64 = 1024;
 
 /// The highest number.
-pub const LAST_CALL: u64 = LEND;
+pub const LAST_CALL: u64 = READ_LOG;
+
+/// Devices that are not on PCI Express, after all the others. They cannot use the memory.
+pub mod built_in {
+    /// What [`LOOK_AT_DEVICE`](super::LOOK_AT_DEVICE) gives as the one who made them, as in the
+    /// configuration of the others. There, nobody has this.
+    pub const VENDOR: u16 = 0xffff;
+    /// As the model: the screen as the firmware left it. Its first zone of registers has the colors, 4 bytes
+    /// for each point. What is written there can be seen, but reading it is very slow. While it has no
+    /// driver, and when the kernel fails, the kernel writes there.
+    pub const SCREEN: u16 = 1;
+    /// The controller of the keyboard that the first PCs had, if there is one. It has two ports and one
+    /// interrupt, and it only accepts the commands that are about its two connectors.
+    pub const KEYBOARD: u16 = 2;
+
+    /// Where the configuration of the screen says how it is, in points: how many can be seen, and how many
+    /// there are from one row to the next one. The last one is a [`PixelFormat`](crate::boot::PixelFormat).
+    pub const WIDTH: u64 = 0x40;
+    pub const HEIGHT: u64 = 0x44;
+    pub const STRIDE: u64 = 0x48;
+    pub const FORMAT: u64 = 0x4c;
+
+    /// The ports of the keyboard controller: what comes from the keyboard, and what it is told.
+    pub const DATA: u64 = 0;
+    /// How the controller is, and what it has to do.
+    pub const COMMAND: u64 = 1;
+}
 
 /// How many interrupts of a device can be used.
 pub const MAX_INTERRUPTS: u64 = 64;
@@ -438,7 +478,7 @@ pub mod first_rights {
     pub const GROUP: Rights = ANY.and(Rights::CONTROL).and(Rights::WAIT);
     pub const EVENT: Rights = ANY.and(Rights::SIGNAL).and(Rights::WAIT);
     pub const CHANNEL: Rights = ANY.and(Rights::READ).and(Rights::WRITE).and(Rights::WAIT);
-    pub const MACHINE: Rights = ANY.and(Rights::WRITE).and(Rights::CONTROL);
+    pub const MACHINE: Rights = ANY.and(Rights::READ).and(Rights::WRITE).and(Rights::CONTROL);
     pub const DEVICE: Rights = ANY.and(Rights::READ).and(Rights::CONTROL);
     // What comes from a device is only for its driver.
     pub const REGISTERS: Rights = Rights::READ.and(Rights::WRITE);

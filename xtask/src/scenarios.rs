@@ -1,6 +1,7 @@
 //! What must happen when the system boots in different situations.
 
 use std::path::PathBuf;
+use std::slice;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
@@ -8,7 +9,7 @@ use std::time::{Duration, Instant};
 use crate::build::{self, Artifacts};
 use crate::qemu::{self, Display, Drive, End, Hardware, MonitorSocket, Watch};
 use crate::screen::Picture;
-use crate::{codes, image};
+use crate::{codes, image, keyboard, screen};
 
 /// Generous: software emulation on a busy CI machine is slow.
 const TIME_LIMIT: Duration = Duration::from_secs(120);
@@ -17,6 +18,8 @@ const TIME_LIMIT: Duration = Duration::from_secs(120);
 const KEY_REQUEST: &str = "Press any key";
 /// The kernel has written everything that it had to, also on the screen.
 const LAST_MESSAGE: &str = "and this will be saved there.";
+/// The machine waits until somebody presses a key after looking at it.
+const PICTURE_REQUEST: &str = "self-test: waiting for a picture of the screen";
 /// The kernel is ready for [`Scenario::monitor`].
 const MONITOR_REQUEST: &str = "self-test: waiting for the hardware";
 
@@ -27,6 +30,8 @@ struct Scenario {
     cpus: &'static str,
     /// Command to give QEMU when the kernel is ready for it.
     monitor: Option<&'static str>,
+    /// Keys to press every time a text appears: see [`crate::keyboard`].
+    typed: &'static [(&'static str, &'static str)],
     memory_mib: u32,
     display: Display,
     drive: Drive,
@@ -52,6 +57,8 @@ struct Scenario {
     output_with_kvm: &'static [&'static str],
     /// Must appear too if there is no real CPU: with one, it depends on which it is.
     output_when_emulated: &'static [&'static str],
+    /// Must be on the screen when it ends.
+    seen: &'static [&'static str],
     /// Files that must appear on the drive, and texts in them. Everything else on it must
     /// stay the same, byte by byte if there are no new files.
     new_files: &'static [(&'static str, &'static [&'static str])],
@@ -88,6 +95,7 @@ const BOOT: Scenario = Scenario {
     cpu: "max",
     cpus: "4",
     monitor: None,
+    typed: &[],
     memory_mib: 512,
     display: Display::Default,
     drive: Drive::Usb,
@@ -109,7 +117,7 @@ const BOOT: Scenario = Scenario {
         "protection: ",
         "measured: firmware ",
         "init: hello from outside the kernel",
-        "init: starting log partner measure",
+        "init: starting log console keyboard partner measure",
         "measure: measured: call ",
         " ns, guest call ",
         "measure: measured: clone ",
@@ -126,6 +134,7 @@ const BOOT: Scenario = Scenario {
     ],
     output_with_kvm: &[],
     output_when_emulated: &[],
+    seen: &[],
     new_files: &[],
 };
 
@@ -178,6 +187,92 @@ const WRONG_DRIVERS_REPLACED: &[&str] = &[
     "self-test: drivers left nothing behind",
 ];
 
+const SCREEN_AND_KEYBOARD: Scenario = Scenario {
+    cmdline: "test=program-devices-built-in",
+    devices: &[],
+    typed: &[
+        ("self-test: waiting for keys, 1", "aaaaaaaaaaaaaaaaaaaa"),
+        ("self-test: waiting for keys, 2", "aaaaaaaaaaaaaaaaaaaa"),
+    ],
+    output: &[
+        "  screen of 1280x800",
+        "  keyboard controller, with interrupt 1",
+        "self-test: a program had the screen, of 1280x800 and 1280",
+        "self-test: the screen and the keyboard only did what their drivers can ask for",
+        "self-test: drivers left nothing behind",
+        "boot complete",
+    ],
+    // The kernel had written this before, and while a program had the screen.
+    seen: &["while a program draws, 99", "self-test: a program had the screen", PICTURE_REQUEST],
+    ..DRIVERS
+};
+
+const TYPING: Scenario = Scenario {
+    name: "somebody types with a Spanish keyboard, and programs read it",
+    cmdline: "test=program-console",
+    typed: &[
+        ("self-test: waiting for answer 1", "¿El pingüino añora a su cigüeña, según José?{ret}"),
+        ("self-test: waiting for answer 2", "ÁÉÍÓÚÑÇ ÀÖî {alt_r-4}o a@b.es 5€ #1 [x] º·ª \\|{ret}"),
+        (
+            "self-test: waiting for answer 3",
+            "mundo{home}hola {end}!x{backspace}{left}{left}{delete}O{end}.{ret}",
+        ),
+        (
+            "self-test: waiting for answer 4",
+            "{caps_lock}ñandú{caps_lock} {kp_1}{kp_decimal}{kp_5}{num_lock}{kp_4}{num_lock}0{kp_enter}",
+        ),
+        ("self-test: waiting for half a line", "a medias"),
+    ],
+    output: &[
+        "keyboard: ready",
+        "liar: self-test: the console did not believe a liar",
+        "reader: self-test: answer 1 is «¿El pingüino añora a su cigüeña, según José?»",
+        "reader: self-test: answer 2 is «ÁÉÍÓÚÑÇ ÀÖî õ a@b.es 5€ #1 [x] º·ª \\|»",
+        "reader: self-test: answer 3 is «hola mundO!.»",
+        "reader: self-test: answer 4 is «ÑANDÚ 1.05»",
+        "probe: self-test: nothing was left of the services",
+        "self-test: services left nothing behind",
+        "boot complete",
+    ],
+    seen: &[
+        "¿Qué es? ¿El pingüino añora a su cigüeña, según José?",
+        "¿Qué es? ÑANDÚ 1.05",
+        // In the same line, unless something of the log arrives between both.
+        "missing:",
+        "and here a medias",
+        PICTURE_REQUEST,
+    ],
+    ..PROGRAM
+};
+
+const CONSOLE_THAT_FAILS: Scenario = Scenario {
+    name: "a console and a keyboard that fail are replaced, and nobody has to do anything",
+    cmdline: "test=program-console-that-fails",
+    typed: &[
+        ("keyboard: ready", "s{ret}"),
+        ("self-test: waiting for answer 2", "{caps_lock}do{f12}"),
+        ("self-test: waiting for answer 3", "{num_lock}tres{ret}"),
+    ],
+    output: &[
+        // Num Lock, and then Caps Lock too.
+        "keyboard: self-test: the lights are 010",
+        "reader: self-test: answer 1 is «s»",
+        "keyboard: self-test: the lights are 110",
+        "probe: keyboard failed with exception 14, so it starts again",
+        "keyboard: self-test: the lights are 110",
+        "reader: self-test: answer 2 is «DOS»",
+        "probe: console failed with exception 14, so it starts again",
+        // The new console does not know about the lights of the last one.
+        "keyboard: self-test: the lights are 000",
+        "reader: self-test: answer 3 is «tres»",
+        "self-test: services left nothing behind",
+        "boot complete",
+    ],
+    // The new console has all the log, but what programs wrote in the other one is lost.
+    seen: &["probe: console failed with exception 14", "again: tres", "the last one:", PICTURE_REQUEST],
+    ..PROGRAM
+};
+
 /// What the devices tried, in order.
 const MISTAKES: &[&str] = &[
     IOMMU,
@@ -196,7 +291,7 @@ const DRIVERS: Scenario = Scenario {
         "devices: 9, and 1 bridges",
         " 1234:11e8 00ff00",
         "  01:00.0 8086:10c9 020000",
-        "self-test: found 9 devices",
+        "self-test: found 11 devices",
         "self-test: no device wrote anything after its driver ended",
         "self-test: each of 10 interrupts was for whoever waited for it",
         "self-test: a driver can look at the table of its interrupts: true",
@@ -223,7 +318,7 @@ const SAVED_REPORT: &[&str] = &[
 const SAVED_LOG: &[&str] = &[
     "Alisio kernel",
     "MiB usable",
-    "init: starting log partner measure",
+    "init: starting log console keyboard partner measure",
     "measure: measured: full switch ",
     "measured: thread lock ",
     "boot complete",
@@ -275,6 +370,7 @@ const SERVICES_DONE: &[&str] = &[
     "probe: missing cannot start: it is not in the file with the programs, and it will not start again",
     "witness: self-test: a liar did not disturb another client",
     "liar: self-test: a long line: -",
+    "console: self-test: the console could follow the log, in ",
     "liar: self-test: a line client: that looks like two",
     "probe: liar ended with code 3",
     "middle: self-test: what this needs was there until the end",
@@ -1173,6 +1269,14 @@ const SCENARIOS: &[Scenario] = &[
         output: SERVICES_DONE,
         ..PROGRAM
     },
+    TYPING,
+    Scenario { name: "somebody types and programs read it, with one CPU", cpus: "1", ..TYPING },
+    CONSOLE_THAT_FAILS,
+    Scenario {
+        name: "a console and a keyboard that fail are replaced, with one CPU",
+        cpus: "1",
+        ..CONSOLE_THAT_FAILS
+    },
     Scenario {
         name: "drivers have what is of their device and nothing else, with the kernel hidden",
         cmdline: "test=program-devices protection=all",
@@ -1287,6 +1391,29 @@ const SCENARIOS: &[Scenario] = &[
         ..DRIVERS
     },
     Scenario {
+        name: "programs can drive the screen and the keyboard, with an IOMMU that checks interrupts",
+        ..SCREEN_AND_KEYBOARD
+    },
+    Scenario {
+        name: "a crash is shown even if a program has the screen",
+        cmdline: "test=program-device-screen-in-a-crash crash-delay=5",
+        monitor: Some("nmi"),
+        restarts: true,
+        codes: true,
+        end: End::TextSeen,
+        output: &["report is in \\ALISIO\\CRASH01.TXT"],
+        new_files: &[("/ALISIO/CRASH01.TXT", &["non-maskable interrupt"])],
+        typed: &[],
+        seen: &["KERNEL PANIC", "Take a photo of this screen"],
+        ..SCREEN_AND_KEYBOARD
+    },
+    Scenario {
+        name: "programs can drive the screen and the keyboard, without an IOMMU",
+        iommu: None,
+        cpus: "1",
+        ..SCREEN_AND_KEYBOARD
+    },
+    Scenario {
         name: "a device that the IOMMU cannot tell from others has no driver",
         cmdline: "test=program-device-behind-an-old-bridge",
         devices: &["pcie-pci-bridge,id=old", "edu,bus=old,addr=3"],
@@ -1330,6 +1457,7 @@ const SCENARIOS: &[Scenario] = &[
             "patient: self-test: message 4 of 9",
             "patient: self-test: message 7 of 9",
             "patient: self-test: message 9 of 9",
+            "console: self-test: the console could follow the log, in ",
             "probe: middle failed with exception 14, so it starts again in 10.0 s",
             "probe: broken failed with exception 14, so it starts again in 10.0 s",
             "probe: self-test: nothing was left of the services",
@@ -1442,6 +1570,12 @@ pub fn run_all(filter: &str) -> Result<(), String> {
     if failures.is_empty() { Ok(()) } else { Err(failures.join("\n")) }
 }
 
+/// The keyboard only remembers a few keys that nobody has read yet.
+fn press(key: &str) -> String {
+    const MILLISECONDS: u32 = 40;
+    format!("sendkey {key} {MILLISECONDS}")
+}
+
 fn run(scenario: &Scenario, artifacts: &Artifacts, release: &Artifacts) -> Result<(), String> {
     // QEMU gives a meaning to commas in file names.
     let id = scenario.name.replace(|c: char| !c.is_ascii_alphanumeric(), "-");
@@ -1500,23 +1634,40 @@ fn run(scenario: &Scenario, artifacts: &Artifacts, release: &Artifacts) -> Resul
         let monitor = MonitorSocket::new();
         let machine = qemu::with_serial(machine, &monitor);
         let machine = if scenario.restarts { machine } else { qemu::with_verdict(machine) };
-        let take_picture = format!("screendump {}", picture.display());
-        let (when, command) = match scenario.monitor {
-            Some(command) => (MONITOR_REQUEST, command),
-            None => (LAST_MESSAGE, &*take_picture),
-        };
         // If this fails, the kernel waits for nothing or there is no picture: it will be noticed.
-        let run_command = || {
+        let run = |commands: &[String]| {
             // The message comes before whoever asks has finished writing it, also on the screen.
             std::thread::sleep(Duration::from_millis(300));
-            let _ = monitor.connect().map(|mut m| m.run(command));
+            let _ = monitor.connect().map(|mut m| commands.iter().try_for_each(|command| m.run(command)));
         };
-        let watch = Watch {
-            stop_at,
-            press_key_at: Some(KEY_REQUEST),
-            call_at: Some((when, &run_command)),
-            echo: false,
+        let take_picture = format!("screendump {}", picture.display());
+        let look = || run(slice::from_ref(&take_picture));
+        let look_and_tell = || {
+            // What it asks for can take longer to be there. This is less than what the program waits.
+            const TIMES: usize = 8;
+            _ = (0..TIMES).find(|_| {
+                look();
+                check_picture(&picture, scenario.seen).is_ok()
+            });
+            run(&[press("esc")]);
         };
+        let command = scenario.monitor.map(String::from);
+        let run_command = || run(command.as_slice());
+        let typed = scenario
+            .typed
+            .iter()
+            .map(|(_, text)| keyboard::keys(text).map(|keys| keys.iter().map(|key| press(key)).collect()));
+        let typed = typed.collect::<Result<Vec<Vec<_>>, _>>()?;
+        let typists: Vec<_> = typed.iter().map(|commands| || run(commands)).collect();
+        let whens = scenario.typed.iter().map(|(when, _)| *when);
+        let mut calls: Vec<(&str, &dyn Fn())> =
+            whens.zip(typists.iter().map(|typist| typist as &dyn Fn())).collect();
+        calls.extend([
+            (MONITOR_REQUEST, &run_command as &dyn Fn()),
+            (LAST_MESSAGE, &look),
+            (PICTURE_REQUEST, &look_and_tell),
+        ]);
+        let watch = Watch { stop_at, press_key_at: Some(KEY_REQUEST), calls: &calls, echo: false };
         qemu::supervise(machine, watch, TIME_LIMIT)
     };
     let mut disks = image::check_changes(&disk, &before, scenario.new_files);
@@ -1538,22 +1689,34 @@ fn run(scenario: &Scenario, artifacts: &Artifacts, release: &Artifacts) -> Resul
     let too_many_reports = !scenario.restarts && output.matches("KERNEL PANIC").count() > 1;
     let mixed = output.lines().find(|line| is_mixed(line));
     let codes = if scenario.codes { check_codes(&picture, &output) } else { Ok(()) };
+    let seen = check_picture(&picture, scenario.seen);
     if end == scenario.end
         && missing.is_empty()
         && !too_many_reports
         && mixed.is_none()
         && disks.is_ok()
         && codes.is_ok()
+        && seen.is_ok()
     {
         return Ok(());
     }
     Err(format!(
         "ended with {end:?}, expected {:?}; missing output: {missing:?}; \
          too many reports: {too_many_reports}; mixed messages: {mixed:?}; disks: {disks:?}; \
-         codes: {codes:?}\n{}",
+         codes: {codes:?}; screen: {seen:?}\n{}",
         scenario.end,
         shorten(output.trim())
     ))
+}
+
+fn check_picture(picture: &std::path::Path, expected: &[&str]) -> Result<(), String> {
+    if expected.is_empty() {
+        return Ok(());
+    }
+    let file = std::fs::read(picture).map_err(|e| format!("no picture: {e}"))?;
+    let text = screen::read(&Picture::parse(&file).ok_or("the picture is not whole")?);
+    let missing: Vec<_> = expected.iter().filter(|part| !text.contains(**part)).collect();
+    if missing.is_empty() { Ok(()) } else { Err(format!("{missing:?} is not there:\n{text}")) }
 }
 
 /// The codes in a picture must have the same as the serial port, from the first message of the kernel to

@@ -8,11 +8,14 @@ use alloc::sync::Arc;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
 use alisio_abi::program::{Error, MAX_INTERRUPTS};
-use alisio_kcore::pci::{Attention, Function, Message, Messages, Reaction, Single};
+use alisio_kcore::acpi::Input;
+use alisio_kcore::pci::{Attention, Function, Message, Reaction, Single};
 
 use super::Device;
 use super::registers::{Configuration, Entry};
 use crate::cpus::{self, PerCpu};
+use crate::interrupts;
+use crate::iommu;
 use crate::lock::Lock;
 use crate::threads;
 use crate::waits::{self, Event};
@@ -55,6 +58,9 @@ struct Line {
 pub enum Signals {
     Entry(Entry),
     Single(Function<Configuration>, Single),
+    /// The one of an interrupt controller where its line arrives. What changes while it is silent is lost,
+    /// but then the driver looks before it waits: see [`Interrupt::prepare_to_wait`].
+    Line(Input),
 }
 
 impl Signals {
@@ -62,6 +68,7 @@ impl Signals {
         match self {
             Self::Entry(entry) => entry.start(message),
             Self::Single(function, single) => single.start(function, message),
+            Self::Line(input) => interrupts::start_line(input, message),
         }
     }
 
@@ -69,6 +76,7 @@ impl Signals {
         match self {
             Self::Entry(entry) => entry.silence(is_silent),
             Self::Single(function, single) => single.silence(function, is_silent),
+            Self::Line(input) => interrupts::silence_line(input, is_silent),
         }
     }
 }
@@ -87,8 +95,10 @@ impl Interrupt {
             is_free
         });
         let vector = vector.ok_or(Error::FULL)?;
-        let (cpu, sent) = (next_cpu(device.is_checked()), FIRST + vector as u8);
-        let message = device.guard.as_ref().and_then(|guard| guard.let_interrupt(sent, cpu));
+        let sender = device.sender();
+        let is_checked = sender.is_some() && iommu::checks_interrupts();
+        let (cpu, sent) = (next_cpu(is_checked), FIRST + vector as u8);
+        let message = sender.and_then(|sender| sender.let_interrupt(sent, cpu));
         line.signals.start(message.unwrap_or_else(|| Message::to(cpu as u8, sent)));
         Ok(Self { device, number, vector, event, line })
     }
@@ -110,8 +120,8 @@ impl Interrupt {
 impl Drop for Interrupt {
     fn drop(&mut self) {
         self.line.signals.silence(true);
-        if let Some(guard) = &self.device.guard {
-            guard.forget_interrupt(FIRST + self.vector as u8);
+        if let Some(sender) = self.device.sender() {
+            sender.forget_interrupt(FIRST + self.vector as u8);
         }
         // From here on, no CPU is using the line.
         let slot = core::mem::replace(&mut *VECTORS[self.vector].lock(), Slot::Left);
@@ -166,12 +176,9 @@ pub struct Numbers(u64);
 const _: () = assert!(MAX_INTERRUPTS as u32 == u64::BITS);
 
 impl Numbers {
-    pub fn take(&mut self, number: u64, messages: &Messages) -> Result<u16, Error> {
-        let count = match messages {
-            Messages::Table(table) => u64::from(table.count).min(MAX_INTERRUPTS),
-            Messages::Single(_) => 1,
-        };
-        if number >= count {
+    /// `count` is how many the device has.
+    pub fn take(&mut self, number: u64, count: u16) -> Result<u16, Error> {
+        if number >= u64::from(count).min(MAX_INTERRUPTS) {
             return Err(Error::BAD_ARGUMENT);
         }
         let bit = 1 << number;

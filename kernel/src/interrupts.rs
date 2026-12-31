@@ -6,7 +6,8 @@ use core::sync::atomic::{AtomicU32, Ordering};
 use alisio_abi::boot::PAGE_SIZE;
 use alisio_arch::apic::{self, IoApic, LocalApic};
 use alisio_arch::cpu;
-use alisio_kcore::acpi::{InterruptControllers, NmiInput};
+use alisio_kcore::acpi::{Input, InterruptControllers, IoApicPlace, NmiInput};
+use alisio_kcore::pci::Message;
 
 use crate::console::println;
 use crate::lock::Lock;
@@ -30,12 +31,14 @@ static LOCAL_APIC: Once<LocalApic> = Once::new();
 /// Whether the firmware attends to the thermal sensors by itself, as in some laptops.
 static FIRMWARE_HAS_SENSORS: Once<bool> = Once::new();
 
-/// Controllers that gather the interrupts of the devices. `None` until [`start`].
+/// Controllers that gather the interrupts of the devices. `None` until [`start`]. Whoever holds this lock does
+/// not take any other.
 pub static DEVICES: Lock<Option<DeviceControllers>> = Lock::new(None);
 
 pub struct DeviceControllers {
     has_legacy_pair: bool,
-    pub io_apics: Vec<IoApic>,
+    /// With their addresses.
+    pub io_apics: Vec<(u64, IoApic)>,
 }
 
 impl DeviceControllers {
@@ -44,13 +47,14 @@ impl DeviceControllers {
     /// # Safety
     /// It must be true, and nothing else may use them.
     unsafe fn find(controllers: &InterruptControllers) -> Self {
-        let registers = controllers.io_apics().filter_map(|address| {
+        let io_apics = controllers.io_apics().filter_map(|IoApicPlace { address, .. }| {
             let registers = memory::map_device(address, 0x20);
-            registers.inspect_err(|e| println!("interrupt controller at {address:#x} ignored: {e:?}")).ok()
+            let registers =
+                registers.inspect_err(|e| println!("interrupt controller at {address:#x} ignored: {e:?}"));
+            // SAFETY: promised by the caller.
+            Some((address, unsafe { IoApic::new(registers.ok()?) }))
         });
-        // SAFETY: promised by the caller.
-        let io_apics = registers.map(|registers| unsafe { IoApic::new(registers) }).collect();
-        Self { has_legacy_pair: controllers.has_legacy_pair, io_apics }
+        Self { has_legacy_pair: controllers.has_legacy_pair, io_apics: io_apics.collect() }
     }
 
     pub fn silence(&mut self) {
@@ -58,7 +62,28 @@ impl DeviceControllers {
             // SAFETY: they are there, and nothing else uses them, as promised to `find`.
             unsafe { apic::silence_legacy_pair() };
         }
-        self.io_apics.iter_mut().for_each(IoApic::silence);
+        self.io_apics.iter_mut().for_each(|(_, controller)| controller.silence_all());
+    }
+
+    fn at(&mut self, input: &Input) -> Option<&mut IoApic> {
+        self.io_apics.iter_mut().find(|(address, _)| *address == input.controller.address).map(|(_, it)| it)
+    }
+}
+
+/// From here on, each change of that line sends `message`, whose vector must have a handler.
+pub fn start_line(input: &Input, message: Message) {
+    let entry = message.from_line(input.is_active_low);
+    // SAFETY: promised by the caller.
+    let start = |controller: &mut IoApic| unsafe { controller.start(input.number, entry) };
+    if !DEVICES.lock().as_mut().and_then(|all| all.at(input)).is_some_and(start) {
+        println!("the interrupt controller {:#x} has no input {}", input.controller.address, input.number);
+    }
+}
+
+/// When this returns, that line does not send anything, or it does again. Something could still be on its way.
+pub fn silence_line(input: &Input, is_silent: bool) {
+    if let Some(controller) = DEVICES.lock().as_mut().and_then(|all| all.at(input)) {
+        controller.silence(input.number, is_silent);
     }
 }
 

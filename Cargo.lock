@@ -38,6 +38,7 @@ name = "alisio-kcore"
 version = "0.0.1"
 dependencies = [
  "alisio-abi",
+ "alisio-text",
 ]
 
 [[package]]
@@ -50,6 +51,7 @@ dependencies = [
  "alisio-heap",
  "alisio-kcore",
  "alisio-paging",
+ "alisio-text",
 ]
 
 [[package]]
@@ -60,11 +62,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "alisio-text"
+version = "0.0.1"
+
+[[package]]
 name = "alisio-user"
 version = "0.0.1"
 dependencies = [
  "alisio-abi",
  "alisio-elf",
+ "alisio-text",
 ]
 
 [[package]]
@@ -73,4 +80,5 @@ version = "0.0.1"
 dependencies = [
  "alisio-abi",
  "alisio-kcore",
+ "alisio-text",
 ]

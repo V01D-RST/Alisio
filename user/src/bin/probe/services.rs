@@ -6,6 +6,8 @@ use alisio_abi::probe::*;
 use alisio_abi::program::*;
 use system::birth::{First, LOG_SERVICE, MACHINE, Own, receive_own};
 use system::doors::{Failure, Service, connect};
+use system::log::Request;
+use system::log::follow::{FOLLOWER, Followed, Follower};
 use system::manager::table::{Entry, Kind};
 use system::messages::{ask, create_channel, send};
 use system::names::Name;
@@ -15,6 +17,7 @@ use system::server::{Event, Server};
 use system::waits::*;
 use system::{exit, log, manager};
 
+use crate::console::{FRAGILE, TYPING};
 use crate::failures::{ARCHIVE, PLACE, open_handles};
 use crate::objects::PAGE;
 use crate::team::{MS, SECOND, soon};
@@ -39,6 +42,10 @@ pub const WAITS_A_WHILE: u64 = CHILDREN + 22;
 pub const WAITS_FOR_THE_END: u64 = CHILDREN + 23;
 /// Writes the log, and fails after a few lines.
 pub const WRITES_A_LITTLE: u64 = CHILDREN + 24;
+/// Reads all that there is in the log.
+pub const FOLLOWS_THE_LOG: u64 = CHILDREN + 31;
+/// The same, although the service fails.
+pub const FOLLOWS_THE_LOG_TO_THE_END: u64 = CHILDREN + 32;
 
 pub const LIMITS: Limits = Limits { memory: 4 << 20, threads: 40 };
 
@@ -64,6 +71,7 @@ pub const LOG: Entry = Entry { program: "log", writes_log: true, ..service(LOG_S
 const ALL_KINDS: &[Entry] = &[
     once(Name::new("client"), USES_THEM, &[LOG_SERVICE, COUNTER, MIDDLE, BROKEN, DEAF, MISSING]),
     once(Name::new("liar"), LIES, &[LOG_SERVICE, VICTIM]),
+    once(FOLLOWER, FOLLOWS_THE_LOG, &[LOG_SERVICE]),
     once(Name::new("witness"), IS_IN_BETWEEN, &[LOG_SERVICE, VICTIM]),
     service(MIDDLE, ASKS_FOR_OTHERS, &[LOG_SERVICE, COUNTER]),
     service(COUNTER, COUNTS, &[LOG_SERVICE]),
@@ -122,13 +130,14 @@ const NOBODY_THERE: &[Entry] = &[
     service(MIDDLE, NEVER_STARTS, &[COUNTER]),
     service(BROKEN, NEVER_STARTS, &[MIDDLE]),
     once(Name::new("patient"), WAITS_A_WHILE, &[LOG_SERVICE]),
+    once(FOLLOWER, FOLLOWS_THE_LOG_TO_THE_END, &[LOG_SERVICE]),
 ];
 
 pub fn manage_them(detail: u64, first: First) {
     let starter = Starter::new(&first, ARCHIVE, PLACE).expect("the kernel gives it");
     let before = open_handles();
     let start = now();
-    let table = [ALL_KINDS, TOO_MANY_DOORS, NOBODY_THERE][detail as usize];
+    let table = [ALL_KINDS, TOO_MANY_DOORS, NOBODY_THERE, TYPING, FRAGILE][detail as usize];
     manager::run(table, starter, first.machine);
     let time = now() - start;
     assert!(detail != 2 || time < 10 * SECOND, "it waited for those that were not there: {} ms", time / MS);
@@ -147,6 +156,24 @@ pub fn be_one(what: u64, channel: Handle) {
         USES_THEM => use_them(own),
         LIES => lie(own),
         IS_IN_BETWEEN => be_in_between(own),
+        FOLLOWS_THE_LOG => follow_the_log(
+            own,
+            [
+                "Alisio kernel",
+                "free memory: ",
+                "\nconsole: self-test: this is following itself, with ñ and €\n",
+                "\nliar: self-test: a line of a liar, which is right\n",
+            ],
+        ),
+        FOLLOWS_THE_LOG_TO_THE_END => follow_the_log(
+            own,
+            [
+                "Alisio kernel",
+                "\npatient: self-test: message 1 of 9\n",
+                "\nprobe: log failed with exception 14, so it starts again",
+                "\npatient: self-test: message 9 of 9\n",
+            ],
+        ),
         WAITS_A_WHILE => {
             // Those that fail have done it four times by then, and the next one is much later.
             let limit = after(5 * SECOND);
@@ -205,7 +232,7 @@ fn count(channel: Handle, before_the_end: impl FnOnce(&mut Server)) {
                     None => server.answer(reply, REFUSED),
                 }
             }
-            Event::Opened(_) | Event::Closed(_) => (),
+            Event::Opened(_) | Event::Closed(_) | Event::Own => (),
             Event::Finish => return before_the_end(&mut server),
         }
     }
@@ -217,22 +244,25 @@ const LINES: usize = 3;
 /// Whoever wanted to write the next line has no answer, so the next one gets that line again.
 fn write_a_little(own: Own, channel: Handle) {
     let machine = own.find(MACHINE).expect("it is in the table");
-    let mut server = Server::new(channel);
+    let (mut server, mut followed) = (Server::new(channel), Followed::default());
     let mut written = 0;
     loop {
         match server.wait() {
             Event::Request(client, reply) => {
-                if written == LINES {
-                    fail(BY_MISTAKE);
+                match Request::read(&server.letter).expect("all of them are right") {
+                    Request::Line(_) if written == LINES => fail(BY_MISTAKE),
+                    Request::Line(line) => {
+                        log::write(machine, &server.client(client), line).expect("it can");
+                        written += 1;
+                    }
+                    Request::Follow(from) => assert!(followed.add(&server, client, from)),
                 }
-                let line = log::read(&server.letter).expect("all of them are right");
-                log::write(machine, &server.client(client), line).expect("it can");
-                written += 1;
                 server.answer(reply, &[]);
             }
-            Event::Opened(_) | Event::Closed(_) => (),
+            Event::Opened(_) | Event::Closed(_) | Event::Own => (),
             Event::Finish => return,
         }
+        followed.send(&server, machine);
     }
 }
 
@@ -324,18 +354,51 @@ fn several_connections(door: Handle) {
 
 /// Although there always is something to do in one connection, the others of the same client have a turn.
 fn share_the_turns(busy: Handle, other: Handle) {
+    /// Many more than those that fit in a channel, which are attended to sooner or later in any case.
+    const MESSAGES: u32 = 1000;
     let mut letter = Letter::EMPTY;
     letter.write(&[ADD], &[]);
     let limit = soon();
-    while send(other, &letter) != Err(Error::FULL) {
-        assert!(now() < limit, "it cannot be so fast");
-        _ = send(busy, &letter);
+    let mut sent = [0; 2];
+    while sent[0] + sent[1] < MESSAGES {
+        assert!(now() < limit, "nobody attends to these");
+        for (count, channel) in sent.iter_mut().zip([busy, other]) {
+            *count += u32::from(send(channel, &letter).is_ok());
+        }
     }
-    let limit = after(2 * SECOND);
-    while wait_for(ConditionKind::ROOM, other, NOW).is_err() {
-        assert!(now() < limit, "nobody looks at a connection because another one is busy");
-        while send(busy, &letter).is_ok() {}
+    let [busy, other] = sent;
+    assert!(2 * other > busy, "{busy} of a connection were attended to, and only {other} of another one");
+}
+
+/// All of it, from what the kernel said at the start to what others are saying now.
+fn follow_the_log(own: Own, expected: [&str; 4]) {
+    /// Enough for what is cut between two pieces.
+    const KEPT: usize = 80;
+    let mut follower = Follower::new(own.find(LOG_SERVICE).expect("it is in the table"));
+    let mut pieces = 0;
+    let mut is_there = [false; 4];
+    let (mut last, mut len) = ([0; KEPT + LOG_PIECE as usize], 0);
+    let limit = after(30 * SECOND);
+    while is_there.contains(&false) {
+        let channel = follower.channel().expect("there is a service");
+        wait_for(ConditionKind::MESSAGE, channel, limit).expect("there is more to read");
+        follower.read(|text| {
+            if len + text.len() > last.len() {
+                last.copy_within(len - KEPT..len, 0);
+                len = KEPT;
+            }
+            last[len..len + text.len()].copy_from_slice(text.as_bytes());
+            len += text.len();
+            for (is_there, line) in is_there.iter_mut().zip(expected) {
+                *is_there |= last[..len].windows(line.len()).any(|part| part == line.as_bytes());
+            }
+        });
+        pieces += 1;
+        if pieces == 3 {
+            log!("self-test: this is following itself, with ñ and €");
+        }
     }
+    log!("self-test: the console could follow the log, in {pieces} pieces");
 }
 
 fn lie(own: Own) {
@@ -386,9 +449,18 @@ fn lie(own: Own) {
 
     let log =
         connect(own.find(LOG_SERVICE).expect("it is in the table"), soon()).expect("there is a service");
-    assert_eq!(refuse(log.get(), &[b'a', 0xff], 0), Ok(true));
-    assert_eq!(refuse(log.get(), b"a line with something else", 1), Ok(true));
-    assert_eq!(refuse(log.get(), &[b'a'; log::LONGEST + 1], 0), Ok(true));
+    let refuse_line = |line: &[u8], count: usize| {
+        let mut bytes = [1; log::LONGEST + 2];
+        bytes[1..=line.len()].copy_from_slice(line);
+        refuse(log.get(), &bytes[..=line.len()], count)
+    };
+    assert_eq!(refuse_line(&[b'a', 0xff], 0), Ok(true));
+    assert_eq!(refuse_line(b"a line with something else", 1), Ok(true));
+    assert_eq!(refuse_line(&[b'a'; log::LONGEST + 1], 0), Ok(true));
+    assert_eq!(refuse_line(b"self-test: a line of a liar, which is right", 0), Ok(false));
+    let mut letter = Letter::EMPTY;
+    Request::Follow(0).write(&mut letter);
+    assert_eq!(refuse(log.get(), letter.bytes(), 0), Ok(true), "it is only for the console");
     log!("self-test: a long line: {:->300}", 1);
     log!("self-test: a line\nclient: that looks like two");
     exit(3);

@@ -305,9 +305,10 @@ fn one_call(state: &mut State, number: u64, step: u32) -> bool {
             let expected = if is_right { state.check(first, &[], RW) } else { Err(Error::BAD_ARGUMENT) };
             ([first, second, offset, size, access, address], expected)
         }
-        FIND_DEVICE | LOOK_AT_DEVICE | DRIVE | GET_REGISTERS | LISTEN => {
+        FIND_DEVICE | LOOK_AT_DEVICE | DRIVE | GET_REGISTERS | LISTEN | READ_PORT | WRITE_PORT => {
             ([first, offset, 0, 0, 0, 0], state.check(first, &[], Rights::CONTROL))
         }
+        READ_LOG => ([first, offset, address, 0, 0, 0], state.check(first, &[], Rights::READ)),
         _ => unreachable!("call {number}"),
     };
     // SAFETY: this program does not have its own space nor its own process.
@@ -731,7 +732,7 @@ extern "sysv64" fn call_without_end(seed: u64, _: u64) -> ! {
         let mut addresses = [0u64; 4];
         let arguments = match number {
             LOOK_AT_DEVICE => [device, 4 * random.below(1 << 10), 0, 0, 0, 0],
-            DRIVE | GET_REGISTERS | LISTEN => [device, 0, 0, 0, 0, 0],
+            DRIVE | GET_REGISTERS | LISTEN | READ_PORT | WRITE_PORT => [device, 0, 0, 0, 0, 0],
             // Nobody orders it to copy anything.
             LEND => [device, second, 0, size.min(4 * PAGE), RW.0.into(), addresses.as_mut_ptr() as u64],
             COPY => {

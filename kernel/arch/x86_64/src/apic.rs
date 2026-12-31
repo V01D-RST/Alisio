@@ -342,30 +342,60 @@ impl IoApic {
         unsafe { self.select(register).read_volatile() }
     }
 
-    /// Masks every input, except those that the firmware uses for itself.
-    pub fn silence(&mut self) {
+    /// # Safety
+    /// `value` must be valid for the register, and the kernel ready for the consequences.
+    unsafe fn write(&mut self, register: u32, value: u32) {
+        // SAFETY: as in `select`, and promised by the caller.
+        unsafe { self.select(register).write_volatile(value) };
+    }
+
+    fn count(&mut self) -> u32 {
         const VERSION: u32 = 1;
-        let last = self.read(VERSION) >> 16 & 0xff;
-        for entry in (0..=last).map(|input| 0x10 + 2 * input) {
+        (self.read(VERSION) >> 16 & 0xff) + 1
+    }
+
+    /// The first of the two registers of an input.
+    fn register(input: u32) -> u32 {
+        0x10 + 2 * input
+    }
+
+    /// Masks every input, except those that the firmware uses for itself.
+    pub fn silence_all(&mut self) {
+        for entry in (0..self.count()).map(Self::register) {
             let settings = self.read(entry);
             if settings & DELIVERY != DELIVER_TO_FIRMWARE {
-                // SAFETY: as in `select`. This only makes the input stop.
-                unsafe { self.select(entry).write_volatile(settings | MASKED) };
+                // SAFETY: this only makes the input stop.
+                unsafe { self.write(entry, settings | MASKED) };
             }
         }
     }
 
-    /// Makes an input interrupt the CPU with APIC identifier 0, as the firmware might have.
+    /// From here on, an input does what `entry` says, which has the bits of both of its registers. Returns
+    /// whether there is one with that number.
     ///
     /// # Safety
     /// The vector must have a handler.
-    #[cfg(feature = "qemu")]
-    pub unsafe fn unmask(&mut self, input: u32, vector: u8) {
-        // SAFETY: promised by the caller.
-        unsafe {
-            self.select(0x11 + 2 * input).write_volatile(0);
-            self.select(0x10 + 2 * input).write_volatile(vector.into());
+    pub unsafe fn start(&mut self, input: u32, entry: u64) -> bool {
+        let exists = input < self.count();
+        if exists {
+            let register = Self::register(input);
+            // SAFETY: promised by the caller. It must not be used while it changes.
+            unsafe {
+                self.write(register, MASKED);
+                self.write(register + 1, (entry >> 32) as u32);
+                self.write(register, entry as u32);
+            }
         }
+        exists
+    }
+
+    /// The input must have started.
+    pub fn silence(&mut self, input: u32, is_silent: bool) {
+        let register = Self::register(input);
+        let settings = self.read(register) & !MASKED;
+        // SAFETY: that has already started, with a handler. When reading it returns, the controller knows it.
+        unsafe { self.write(register, if is_silent { settings | MASKED } else { settings }) };
+        self.read(register);
     }
 }
 

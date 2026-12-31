@@ -11,7 +11,7 @@ use alisio_arch::gateway::Gateway;
 use alisio_arch::machine_check;
 use alisio_arch::{cpu, qemu};
 use alisio_kcore::exception::Exception;
-use alisio_kcore::terminal::Style;
+use alisio_text::terminal::Style;
 
 use crate::console::{self, println};
 use crate::cpus::{self, PerCpu};
