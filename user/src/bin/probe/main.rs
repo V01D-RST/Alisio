@@ -37,6 +37,7 @@ mod random;
 mod requests;
 mod services;
 mod team;
+mod usb;
 mod waits;
 
 use objects::code;

@@ -454,6 +454,31 @@ const FINDERS: Scenario = Scenario {
     ..PROGRAM
 };
 
+const USB_DRIVER_THAT_LIES: Scenario = Scenario {
+    name: "a driver only can do what is of its USB device, and nothing is left if it fails",
+    cmdline: "test=program-usb",
+    has_keyboard: false,
+    devices: &["usb-kbd"],
+    typed: &[
+        ("self-test: waiting for a key of USB, 1", "a"),
+        ("self-test: waiting for a key of USB, 2", "b"),
+        ("self-test: waiting for a key of USB, 3", "c"),
+        ("self-test: waiting for a key of USB, 4", "d"),
+    ],
+    output: &[
+        "driver: self-test: a driver cannot ask for what is not of its interface",
+        "driver: self-test: only one driver has a device",
+        "probe: driver failed with exception 14, so it starts again",
+        "driver: self-test: a driver that failed did not leave anything half done",
+        "driver: self-test: a driver that does not read what it asks for has to start again",
+        "probe: self-test: nothing was left of the services",
+        "self-test: services left nothing behind",
+        ENDED_WELL,
+    ],
+    never: &["did not end in time", "does not work", WRONG_USB],
+    ..PROGRAM
+};
+
 const SERVICES_DONE: &[&str] = &[
     "client: self-test: those that failed were replaced, behind the same door",
     "probe: counter ended with code 0, so it starts again in 0.1 s",
@@ -739,6 +764,12 @@ const SCENARIOS: &[Scenario] = &[
         ..USB_THAT_COMES_AND_GOES
     },
     USB_FROM_THE_START,
+    USB_DRIVER_THAT_LIES,
+    Scenario {
+        name: "a driver only can do what is of its USB device, with one CPU",
+        cpus: "1",
+        ..USB_DRIVER_THAT_LIES
+    },
     Scenario { name: "boots with memory above 4 GiB", memory_mib: 6144, output: &["memory: 6"], ..BOOT },
     Scenario {
         name: "a kernel panic is reported as failure",

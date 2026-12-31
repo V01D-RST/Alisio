@@ -29,8 +29,8 @@ hilos de CPU con los P y los E distinguidos, las protecciones de esa CPU, los pr
 demás, el modo restringido y la copia de espacios en las medidas, y el reinicio.
 
 Solo en QEMU, y **sin probar en hardware real**: el panel rojo de fallo, los códigos QR, escribir en el USB, los errores de hardware, los
-servicios, los dispositivos PCIe con sus drivers, la IOMMU, la consola, el teclado, el intérprete de órdenes y las pruebas de carga. En el
-HP y el MSI no se ha probado nada.
+servicios, los dispositivos PCIe con sus drivers, la IOMMU, la consola, los teclados PS/2 y USB, el intérprete de órdenes y las pruebas de
+carga. En el HP y el MSI no se ha probado nada.
 
 - `cargo xtask test` compila, crea la imagen y la arranca desde un USB emulado. Sale con error si algo falla.
 - **Cargador UEFI:** lee el kernel, comprueba que es válido, lo mapea con los permisos de cada sección, mapea la RAM y
@@ -123,6 +123,13 @@ HP y el MSI no se ha probado nada.
 - **Teclado PS/2 con distribución española:** tildes, `ñ`, AltGr, Bloq Mayús y bloque numérico. Lo maneja su propio programa, que solo puede
   dar al controlador seis órdenes: ninguna de las que reinician el equipo. Probado en QEMU tecleando frases enteras, con un programa que
   intenta molestar mientras tanto.
+- **USB** ([decisión 0018](adr/0018-usb.md)): un programa maneja el controlador (xHCI) y los concentradores, y cada dispositivo tiene además
+  el suyo, que solo puede usar lo que es de su interfaz. **Se puede conectar y desconectar en marcha**, también a través de concentradores: al
+  conectar algo arranca su driver, y al quitarlo, termina. `dispositivos` enseña todo lo conectado, tenga driver o no. Por ahora solo hay
+  driver para teclados, que se pueden usar varios a la vez y junto al PS/2.
+- **Un USB que falla o que miente no afecta a los demás.** Probado con un controlador simulado que exige lo que dice la norma y con
+  dispositivos simulados que dan datos falsos, no responden o se desconectan en cualquier paso. En QEMU, quitando y poniendo teclados deprisa,
+  cerrando `usb` mientras alguien escribe y con un driver que pide lo que no debe.
 - **Si la consola o el teclado fallan, vuelven solos** y nadie tiene que hacer nada: se sigue escribiendo, y Bloq Mayús sigue como estaba. **Si
   falla el kernel, recupera la pantalla** aunque un programa esté dibujando sin parar.
 - **Dispositivos:** el kernel recorre PCIe al arrancar y pone en el registro qué hay, sin números de serie y sin cambiar nada. En QEMU
@@ -201,11 +208,17 @@ HP y el MSI no se ha probado nada.
     [0014](adr/0014-drivers.md) dice cuáles, y qué dispositivos no pueden tener driver con ella. **Sin probar en hardware real.**
   - Un dispositivo que no se puede reiniciar guarda lo que su driver dejó a medias. El siguiente driver debe esperar a que acabe antes de
     dejarle usar la memoria; si no, y sin IOMMU, escribe donde ya hay otra cosa.
-  - La imagen publicada solo lleva los de la pantalla y el teclado PS/2.
-  - De las líneas de interrupción antiguas solo se usa la del teclado, y tampoco se detecta lo que se conecta en marcha.
+  - La imagen publicada solo lleva los de la pantalla, el teclado PS/2, el controlador USB y los teclados USB.
+  - De las líneas de interrupción antiguas solo se usa la del teclado. Lo que se conecta en marcha solo se detecta si es USB.
+- **USB:**
+  - Sin memorias ni discos USB: es la tarea 11. Tampoco ratón, sonido, cámara ni Bluetooth.
+  - Hasta 32 dispositivos por controlador, contando concentradores, y 31 interfaces a la vez.
+  - Un teclado que no admita el modo de arranque no tiene driver. Las teclas multimedia no hacen nada.
+  - **Los concentradores USB 2.0 y 3 solo se han probado con los simulados.** El de QEMU es de los más antiguos.
+  - Los conectores no se duermen cuando no se usan: gasta algo más de batería.
 - **Consola y teclado:**
-  - **Sin un teclado PS/2 que funcione no se puede pedir nada**, tampoco el reinicio que guarda el registro. Según el
-    [inventario](HARDWARE.md), los del HP y el Lenovo lo son. La tarea 10 añade el USB, y la 11 guarda el registro sin reiniciar.
+  - **Sin un teclado PS/2 o USB que funcione no se puede pedir nada**, tampoco el reinicio que guarda el registro. La tarea 11 lo guarda sin
+    reiniciar. Según el [inventario](HARDWARE.md), los teclados del HP y el Lenovo son PS/2.
   - `terminar` no pide confirmación. Hoy no se pierde nada, porque ningún programa tiene datos que guardar.
   - Al final de una prueba, los códigos QR no dejan sitio en la pantalla para todas las cifras: están en ellos y en `LOG01.TXT`.
   - Lo que el kernel escribe sin que hable ningún programa sale en la consola con la siguiente línea de alguno.
@@ -296,9 +309,9 @@ HP y el MSI no se ha probado nada.
 
 ## Siguiente paso
 
-La décima de las [tareas de la fase 2](fase-2-tareas.md), [#48](https://github.com/V01D-RST/Alisio/issues/48): el controlador USB (xHCI),
-los concentradores y el teclado USB. Las nueve primeras están hechas, a falta de lo que diga el Lenovo en la prueba 2 (tarea 13) sobre los
-candados, el registro ([#38](https://github.com/V01D-RST/Alisio/issues/38)), la IOMMU, el teclado y el intérprete.
+La undécima de las [tareas de la fase 2](fase-2-tareas.md), [#49](https://github.com/V01D-RST/Alisio/issues/49): almacenamiento USB y FAT32,
+para guardar el registro sin reiniciar. Las diez primeras están hechas, a falta de lo que diga el Lenovo en la prueba 2 (tarea 13) sobre los
+candados, el registro ([#38](https://github.com/V01D-RST/Alisio/issues/38)), la IOMMU, el teclado, el intérprete y el USB.
 
 Las siguientes versiones las publica el usuario con un [flujo de GitHub Actions](pruebas/README.md). Su último paso, crear la versión,
 está sin probar hasta que lo lance por primera vez.

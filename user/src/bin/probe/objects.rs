@@ -14,7 +14,8 @@ use system::{call, exit, log};
 use crate::failures::{self, FAILS};
 use crate::team::{close_all, soon};
 use crate::{
-    built_in, console, devices, drivers, family, finders, groups, load, messages, requests, services, waits,
+    built_in, console, devices, drivers, family, finders, groups, load, messages, requests, services, usb,
+    waits,
 };
 
 /// Exits at once, with the detail as its code.
@@ -85,6 +86,8 @@ pub fn be_a_child(what: u64, detail: u64, given: Handle) {
         requests::ASKS_INIT => requests::ask_init(given),
         finders::FINDS_DEVICES => finders::find_devices(given),
         finders::DRIVES_A_TOY => finders::be_a_toy(given),
+        usb::ABUSES_USB => usb::abuse(given),
+        usb::WAITS_FOR_THE_DRIVER => usb::wait_for_the_driver(given),
         drivers::SERVES..=drivers::FAILS_AT_ONCE => drivers::be_one(what, detail, given),
         _ => panic!("nobody knows how to be the child {what}"),
     }

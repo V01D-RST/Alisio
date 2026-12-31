@@ -66,6 +66,7 @@ impl Artifacts {
             ("log", &self.log),
             ("console", &self.console),
             ("keyboard", &self.keyboard),
+            ("usb", &self.usb),
             ("probe", &self.probe),
         ])
     }

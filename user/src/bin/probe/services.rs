@@ -22,7 +22,7 @@ use crate::console::{FRAGILE, TYPING};
 use crate::failures::{ARCHIVE, PLACE, open_handles};
 use crate::objects::PAGE;
 use crate::team::{MS, SECOND, soon};
-use crate::{family, finders, requests};
+use crate::{family, finders, requests, usb};
 
 /// A service that counts, and fails if it is asked to.
 pub const COUNTS: u64 = CHILDREN + 15;
@@ -146,7 +146,8 @@ pub fn manage_them(detail: u64, first: First) {
         4 => FRAGILE,
         5 => family::TABLE,
         6 => requests::TABLE,
-        _ => finders::TABLE,
+        7 => finders::TABLE,
+        _ => usb::TABLE,
     };
     let outcome = manager::run(table, starter, &first);
     let wants_to_restart = table.iter().any(|entry| entry.asks_init);

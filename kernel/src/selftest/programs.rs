@@ -43,6 +43,7 @@ pub fn run(test: &str, file: &'static [u8], others: &'static [u8]) {
         "family" => return services(file, others, 5),
         "requests" => return services(file, others, 6),
         "finders" => return services(file, others, 7),
+        "usb" => return services(file, others, 8),
         "devices" => return devices(file, others),
         "device-services" => return drivers(file, others, 2),
         "device-mistakes" => return drivers(file, others, 4),

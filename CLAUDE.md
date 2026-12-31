@@ -64,6 +64,12 @@ pwsh -NoProfile -File tools/hwinfo/tests/Test-HardwareInventory.ps1
   `user/src/devices.rs`, que explica **en qué orden arranca un driver**. Quién lleva cada dispositivo lo dice el campo `drives` de la tabla
   de `init` (`manager/drivers.rs`). Ejemplo: `probe/edu.rs`, `probe/drivers.rs` y `user/src/keyboard/driver.rs`. Escenarios:
   `cargo xtask boot device`.
+- USB (ADR 0018): `user/src/usb/` es el driver del controlador, con funciones `async` que hace avanzar `turns.rs`: `start.rs`, `ports.rs`,
+  `hubs.rs` y `devices.rs`, por capas. Se prueba con el controlador simulado de `tests/model.rs` y los dispositivos de `tests/gadgets.rs`, más
+  estrictos que QEMU: lo que la norma exija, añadirlo allí. `USB_TRACE=1` enseña cada paso. Lo que un driver puede pedir por la puerta de su
+  interfaz está en `door.rs`, y quién lo atiende, en `service.rs`. `init` se entera de lo que se conecta por `manager/requests.rs`, solo de
+  quien la tabla dice `finds_devices`; la puerta cerrada significa que ya no está. Ejemplo de driver: `user/src/keyboard/usb.rs`. Pruebas:
+  `probe/finders.rs`, `probe/usb.rs` y `cargo xtask boot USB`.
 - Pantalla y teclado PS/2 (ADR 0016): el kernel los da como un `Device` más, `kernel/src/devices/built_in.rs` (los de PCIe, en `on_pci.rs`).
   Qué puede pedir el driver al controlador, en `kernel/core/src/keyboard_controller.rs`: una lista cerrada, porque otras órdenes reinician el
   equipo. Mientras un programa tiene la pantalla, el kernel no la toca, salvo si falla (`console.rs`).
@@ -120,6 +126,7 @@ pwsh -NoProfile -File tools/hwinfo/tests/Test-HardwareInventory.ps1
   `xtask`, que lee así las capturas de pantalla. Quedan en `target/alisio/*.ppm`.
 - `user/src/bin/measure` y `xtask/src/measure.rs`: las medidas. El programa lo arranca la orden `medir`. Una nueva se explica en
   `docs/rendimiento/README.md`.
-- `xtask/src/scenarios.rs`: qué debe pasar en cada arranque. Un fallo corregido añade aquí su escenario. Lo que QEMU no
-  sabe emular se exige con `output_with_kvm`, que solo se comprueba en CI.
+- `xtask/src/scenarios.rs`: qué debe pasar en cada arranque. Un fallo corregido añade aquí su escenario. Lo que salió queda en
+  `target/alisio/*.txt`. `typed` teclea cuando ve un texto; `steps`, lo mismo en orden y una sola vez, y lo que va entre llaves es una orden
+  para QEMU: `{device_add usb-kbd,id=first,port=2}`. Lo que QEMU no sabe emular se exige con `output_with_kvm`, que solo se comprueba en CI.
 - El código solo para pruebas va tras la opción `qemu` del kernel y no llega a la imagen publicada.

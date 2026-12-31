@@ -319,16 +319,21 @@ mod tests {
 
     #[test]
     fn each_device_says_what_it_is_and_who_drives_it() {
-        let device = |vendor, model, class, driver: Option<&'static str>| Device {
-            identity: Identity { connection: Connection::Pci, vendor, model, class },
+        let new = |connection, vendor, model, class, driver: Option<&'static str>| Device {
+            identity: Identity { connection, vendor, model, class },
             driver: driver.map(Name::new),
         };
+        let device = |vendor, model, class, driver| new(Connection::Pci, vendor, model, class, driver);
+        let on_usb = |vendor, model, class, driver| new(Connection::Usb, vendor, model, class, driver);
         let all = [
             device(0x1b36, 0x000d, 0x0c_0330, None),
             device(0x144d, 0xa808, 0x01_0802, Some("disk-2")),
             device(built_in::VENDOR, built_in::SCREEN, 0xff_0000, Some("console")),
             device(built_in::VENDOR, built_in::KEYBOARD, 0xff_0000, Some("keyboard")),
             device(1, 2, 0x77_0000, None),
+            on_usb(0x046d, 0xc31c, 0x03_0101, Some("usb-keyboard")),
+            on_usb(0x046d, 0xc31c, 0x03_0000, None),
+            on_usb(3, 4, 0x77_0000, None),
         ];
         let text = written(|out| devices(out, all.into_iter()));
         let words = |line: &str| {
@@ -344,11 +349,14 @@ mod tests {
                 "ffff:0001|Pantalla, tal como la dejó el firmware|console",
                 "ffff:0002|Teclado que no es USB|keyboard",
                 "0001:0002|No sé qué es|nadie",
+                "046d:c31c|USB: teclado|usb-keyboard",
+                "046d:c31c|USB: teclas, luces o mandos|nadie",
+                "0003:0004|USB: no sé qué es|nadie",
             ]
         );
         // All the names have to fit in their column.
         for class in (0..=0xffff).flat_map(|class| [0, 0x30, 0x40, 0xfe].map(|last| class << 8 | last)) {
-            assert!(kind_of(class).chars().count() <= 42);
+            assert!([kind_of(class), kind_on_usb(class)].iter().all(|what| what.chars().count() <= 42));
         }
     }
 }

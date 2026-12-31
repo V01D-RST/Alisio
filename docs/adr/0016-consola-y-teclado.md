@@ -82,6 +82,8 @@ mayúsculas con tilde, `@`, `€`, correcciones en medio de la línea) y comprue
 hace fallar el teclado y la consola mientras alguien escribe. El controlador se prueba además con uno simulado que exige lo que QEMU
 perdona: el orden de las órdenes y esperar antes de cada una.
 
+Desde la tarea 10, la consola también recibe teclas de los teclados USB: [0018](0018-usb.md).
+
 **Nada de esto se ha probado en hardware real.**
 
 ## Límites conocidos
