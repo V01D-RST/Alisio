@@ -4,6 +4,7 @@
 use core::ops::Range;
 
 use super::{HEADER_LEN, u16_at, u64_at};
+use crate::pci::Place;
 
 /// What the firmware says of the IOMMUs. In this module, a unit is one of them.
 #[derive(Clone, Copy, Debug)]
@@ -75,6 +76,18 @@ impl<'a> Remapping<'a> {
         })
     }
 
+    /// Which of the units sees the interrupts of the controller for devices that the MADT calls `id`, and
+    /// how it knows it (8.3.1.1). If there is a way through bridges, the firmware could have changed it, and
+    /// there is nothing here.
+    pub fn io_apic(&self, id: u8) -> Option<(usize, u16)> {
+        self.units().enumerate().find_map(|(index, unit)| {
+            const IO_APIC: u8 = 3;
+            let (_, _, scope) = all_scopes(unit.scopes).find(|scope| (scope.0, scope.1) == (IO_APIC, id))?;
+            let &[[device, function]] = scope.path else { return None };
+            Some((index, Place { segment: unit.segment, bus: scope.bus, device, function }.signature()))
+        })
+    }
+
     pub fn reserved(&self) -> impl Iterator<Item = Reserved<'a>> {
         self.structures_of(1, 24).map(|region| Reserved {
             // The table has the last address, and not the next one.
@@ -110,20 +123,24 @@ impl<'a> Reserved<'a> {
     }
 }
 
-/// Those that are about PCI devices. The others are about chips that the kernel leaves alone.
-fn scopes(mut rest: &[u8]) -> impl Iterator<Item = Scope<'_>> {
-    const HEADER: usize = 6;
+/// Those that are about PCI devices.
+fn scopes(bytes: &[u8]) -> impl Iterator<Item = Scope<'_>> {
     const DEVICE: u8 = 1;
     const BRIDGE: u8 = 2;
-    let all = core::iter::from_fn(move || {
+    all_scopes(bytes).filter_map(|(kind, _, scope)| {
+        let is_right = matches!(kind, DEVICE | BRIDGE) && !scope.path.is_empty();
+        is_right.then_some(Scope { has_all_behind: kind == BRIDGE, ..scope })
+    })
+}
+
+/// All of them, with their kind and the name that chips of that kind have in other tables.
+fn all_scopes(mut rest: &[u8]) -> impl Iterator<Item = (u8, u8, Scope<'_>)> {
+    const HEADER: usize = 6;
+    core::iter::from_fn(move || {
         let len = usize::from(*rest.get(1)?);
-        (len >= HEADER).then(|| rest.split_off(..len))?
-    });
-    all.filter_map(|scope| {
-        let is_right = matches!(scope[0], DEVICE | BRIDGE);
+        let scope = (len >= HEADER).then(|| rest.split_off(..len))??;
         let path = scope[HEADER..].as_chunks().0;
-        let scope = Scope { has_all_behind: scope[0] == BRIDGE, bus: scope[5], path };
-        (is_right && !path.is_empty()).then_some(scope)
+        Some((scope[0], scope[4], Scope { has_all_behind: false, bus: scope[5], path }))
     })
 }
 
@@ -203,6 +220,31 @@ pub(crate) mod tests {
         assert_eq!(scopes, [Scope { has_all_behind: false, bus: 0, path: &[[2, 0]] }]);
         // An interrupt controller and a clock.
         assert_eq!(rest.scopes().count(), 0);
+    }
+
+    #[test]
+    fn says_who_sees_the_interrupts_of_the_other_devices() {
+        let named = |id: u8, scope: Vec<u8>| {
+            let mut scope = scope;
+            scope[4] = id;
+            scope
+        };
+        let of = |scopes: &[Vec<u8>], id| {
+            let table = table(1, &[unit(0, 0x1000, &[scope(1, 0, &[[2, 0]])]), unit(1, 0x2000, scopes)]);
+            parse(&table).io_apic(id)
+        };
+        let controllers = [
+            named(2, scope(4, 0, &[[30, 6]])), // a clock
+            named(2, scope(3, 0xf0, &[[31, 7]])),
+            named(5, scope(3, 1, &[[1, 0]])),
+            named(6, scope(3, 0, &[[1, 0], [2, 0]])),
+            named(7, scope(3, 0, &[])),
+        ];
+        assert_eq!(of(&controllers, 2), Some((1, 0xf0ff)));
+        assert_eq!(of(&controllers, 5), Some((1, 0x0108)));
+        for unknown in [6, 7, 0] {
+            assert_eq!(of(&controllers, unknown), None, "{unknown}");
+        }
     }
 
     #[test]

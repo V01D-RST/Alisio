@@ -47,6 +47,16 @@ impl Caller<'_> {
         self.give(Object::Interrupt(Arc::new(interrupt)), first_rights::INTERRUPT)
     }
 
+    pub(super) fn read_port(&self, device: u64, port: u64) -> Answer {
+        let device = self.object::<Device>(device, Rights::CONTROL)?;
+        device.read_port(self.process.id, port).map(u64::from)
+    }
+
+    pub(super) fn write_port(&self, device: u64, port: u64, value: u64) -> Answer {
+        let device = self.object::<Device>(device, Rights::CONTROL)?;
+        device.write_port(self.process.id, port, value).map(|()| 0)
+    }
+
     pub(super) fn lend(&self, [device, memory, offset, size, access, list]: [u64; 6]) -> Answer {
         let access = to_rights(access)?;
         check_loan(access)?;

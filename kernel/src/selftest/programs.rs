@@ -51,6 +51,11 @@ pub fn run(test: &str, file: &'static [u8], others: &'static [u8]) {
             assert_eq!(FAULTS.load(Ordering::Relaxed), 0);
             return println!("self-test: nothing that a device needed was blocked");
         }
+        "devices-built-in" => {
+            drivers(file, others, 9);
+            return super::show_the_screen();
+        }
+        "device-screen-in-a-crash" => return drive(file, others, 10),
         "device-behind-an-old-bridge" => return drivers(file, others, 8),
         "device-that-does-not-stop" => return drive(file, others, 1),
         "calls" => calls,

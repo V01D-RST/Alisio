@@ -103,7 +103,23 @@ pub unsafe fn attach_screen(framebuffer: Framebuffer) {
     }
 }
 
-/// Makes the last messages possible even if the log was being written, in the style that they need.
+/// A program draws there from here on. What the kernel says goes only to the other places, though it can be
+/// seen after [`take_screen_back`].
+pub fn leave_screen() {
+    if let Some(screen) = &mut CONSOLE.lock().screen {
+        screen.hide();
+    }
+}
+
+/// Nobody else draws there any more.
+pub fn take_screen_back() {
+    if let Some(screen) = &mut CONSOLE.lock().screen {
+        screen.show();
+    }
+}
+
+/// Makes the last messages possible even if the log was being written, in the style that they need, and
+/// whoever has the screen.
 ///
 /// # Safety
 /// What was running, on any CPU, must never continue.
@@ -115,6 +131,7 @@ pub unsafe fn begin_report(style: Style) {
         println!(); // after a message that was cut
     }
     if let Some(screen) = &mut CONSOLE.lock().screen {
+        screen.show();
         screen.set_style(style);
     }
 }

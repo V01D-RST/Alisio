@@ -181,11 +181,42 @@ impl Units {
     }
 }
 
+/// Something that a unit can tell from the rest.
+#[derive(Clone, Copy)]
+pub struct Sender {
+    unit: &'static Unit,
+    /// How it knows it.
+    source: u16,
+}
+
+impl Sender {
+    /// The controller for devices that the MADT calls `id`. `None` if the firmware does not say who checks
+    /// it. `table` is there if the units are used.
+    pub fn of_controller(table: &Remapping, id: u8) -> Option<Self> {
+        let (unit, source) = table.io_apic(id)?;
+        Some(Self { unit: &ALL.get()?.each[unit], source })
+    }
+
+    /// Lets it interrupt that CPU, and returns how. `None` if nobody checks that.
+    pub fn let_interrupt(&self, vector: u8, cpu: u32) -> Option<Message> {
+        let mut ram = self.unit.ram;
+        let message = checked()?.lock().set(vector, self.source, cpu, &mut ram);
+        self.unit.registers.lock().forget_interrupts();
+        Some(message)
+    }
+
+    /// Nobody can send that any more.
+    pub fn forget_interrupt(&self, vector: u8) {
+        if let Some(interrupts) = checked() {
+            interrupts.lock().clear(vector, &mut self.unit.ram.clone());
+            self.unit.registers.lock().forget_interrupts();
+        }
+    }
+}
+
 /// What stands between a device and the memory.
 pub struct Guard {
-    unit: &'static Unit,
-    /// How the unit knows the device.
-    source: u16,
+    pub sender: Sender,
     reserved: Vec<Range<u64>>,
     /// Whether the unit cannot tell it from others.
     pub is_hidden: bool,
@@ -208,7 +239,8 @@ impl Guard {
             is_right
         });
         unit.registers.lock().add(source).expect("there must be memory for each device");
-        let mut guard = Self { unit, source, reserved, is_hidden: care.is_hidden, idle: None };
+        let sender = Sender { unit, source };
+        let mut guard = Self { sender, reserved, is_hidden: care.is_hidden, idle: None };
         if !guard.reserved.is_empty() {
             guard.idle = Some(guard.new_domain().expect("there must be memory for each device"));
         }
@@ -224,17 +256,18 @@ impl Guard {
     /// Where its driver can put things. The current account pays for it.
     pub fn new_domain(&self) -> Result<Domain, Error> {
         let units = ALL.get().expect("there is one");
-        let (levels, bits) = units.shape(self.unit);
+        let unit = self.sender.unit;
+        let (levels, bits) = units.shape(unit);
         let reserved = || self.reserved.iter();
         let count = 1 + reserved().map(|range| Tables::most_pages(range.end - range.start)).sum::<u64>();
         let _room = Room::new(count).ok_or(Error::OUT_OF_MEMORY)?;
         let addresses = Addresses::new(ram_ranges(units.memory), bits, &self.reserved)?;
-        let mut ram = self.unit.ram;
-        let number = self.unit.registers.lock().take_domain().ok_or(Error::FULL)?;
+        let mut ram = unit.ram;
+        let number = unit.registers.lock().take_domain().ok_or(Error::FULL)?;
         let tables = Tables::new(levels, &mut ram).expect("there is room for it");
         let root = tables.root;
         let seen = Lock::new(Some(Seen { tables, addresses }));
-        let domain = Domain { unit: self.unit, number, root, levels, seen };
+        let domain = Domain { unit, number, root, levels, seen };
         for range in reserved() {
             let pages = |place: Range<u64>| place.step_by(PAGE_SIZE as usize);
             domain.map(range, Access { read: true, write: true }, pages)?;
@@ -245,7 +278,8 @@ impl Guard {
     /// From when this returns, the device sees that, and nothing else.
     pub fn show(&self, domain: &Domain) {
         let Domain { number, root, levels, .. } = *domain;
-        self.unit.registers.lock().show(self.source, Sight::Tables { root, levels, domain: number });
+        let Sender { unit, source } = self.sender;
+        unit.registers.lock().show(source, Sight::Tables { root, levels, domain: number });
     }
 
     /// From when this returns, the device does not see anything of a driver, and what it had already sent has
@@ -253,23 +287,7 @@ impl Guard {
     pub fn take_away(&self) {
         match &self.idle {
             Some(idle) => self.show(idle),
-            None => self.unit.registers.lock().hide(self.source),
-        }
-    }
-
-    /// Lets it interrupt that CPU, and returns how. `None` if nobody checks that.
-    pub fn let_interrupt(&self, vector: u8, cpu: u32) -> Option<Message> {
-        let mut ram = self.unit.ram;
-        let message = checked()?.lock().set(vector, self.source, cpu, &mut ram);
-        self.unit.registers.lock().forget_interrupts();
-        Some(message)
-    }
-
-    /// Nobody can send that any more.
-    pub fn forget_interrupt(&self, vector: u8) {
-        if let Some(interrupts) = checked() {
-            interrupts.lock().clear(vector, &mut self.unit.ram.clone());
-            self.unit.registers.lock().forget_interrupts();
+            None => self.sender.unit.registers.lock().hide(self.sender.source),
         }
     }
 }

@@ -73,7 +73,8 @@ pub const SERVICES: u64 = 20;
 /// those drivers do anything, from many threads at once.
 /// With 4, their devices try what they cannot do, and with 5, that happens to services: both need an IOMMU.
 /// With 6, one of those devices does not stop, but an IOMMU contains it. With 7, one of them always needs
-/// [`NEEDED_BY_DEVICE`]. With 8, the IOMMU cannot tell one from others.
+/// [`NEEDED_BY_DEVICE`]. With 8, the IOMMU cannot tell one from others. With 9, they are the screen and the
+/// keyboard, and somebody has to type. With 10, a program draws until the kernel fails.
 pub const DEVICES: u64 = 21;
 
 /// Memory of the firmware of a PC, that in QEMU can be read.

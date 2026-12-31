@@ -174,7 +174,7 @@ pub fn drive_them(detail: u64, first: First) {
     log!("self-test: every driver had its device, and nothing else");
 }
 
-fn find(machine: Handle, which: Which) -> Owned {
+pub fn find(machine: Handle, which: Which) -> Owned {
     let mut all = all(machine);
     let is_it = |device: &Owned| which.includes(Identity::of(device.get()).expect("it can look at it"));
     all.find(is_it).expect("QEMU has it")
@@ -361,7 +361,7 @@ impl Test<'_> {
     }
 }
 
-fn wait_until_it_ends(child: &Child) -> Status {
+pub fn wait_until_it_ends(child: &Child) -> Status {
     wait_for(ConditionKind::ENDED, child.process.get(), soon()).expect("it ends soon");
     status(child.process.get()).expect("it allows it")
 }

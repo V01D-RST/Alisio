@@ -1,7 +1,7 @@
 //! Interrupt controllers of the computer, from the multiple APIC description table, MADT
 //! (5.2.12).
 
-use super::{HEADER_LEN, u32_at};
+use super::{HEADER_LEN, u16_at, u32_at};
 
 /// Section 5.2.12 and its tables, 5.19 to 5.35.
 #[derive(Clone, Copy, Debug)]
@@ -25,6 +25,26 @@ pub struct Processor {
 pub struct NmiInput {
     pub number: u8,
     pub active_low: bool,
+}
+
+/// A controller that devices are connected to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IoApicPlace {
+    /// Its name in other tables.
+    pub id: u8,
+    /// Physical, of its registers.
+    pub address: u64,
+    /// Its first input has this number among those of all the controllers.
+    pub first_input: u32,
+}
+
+/// Where the line of a device arrives.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Input {
+    pub controller: IoApicPlace,
+    /// Among those of that controller. It could be past its last one.
+    pub number: u32,
+    pub is_active_low: bool,
 }
 
 impl<'a> InterruptControllers<'a> {
@@ -55,9 +75,31 @@ impl<'a> InterruptControllers<'a> {
         })
     }
 
-    /// Physical addresses of the controllers that devices are connected to.
-    pub fn io_apics(&self) -> impl Iterator<Item = u64> {
-        self.entries().filter(|entry| entry[0] == 1 && entry.len() >= 12).map(|e| u32_at(e, 4).into())
+    pub fn io_apics(&self) -> impl Iterator<Item = IoApicPlace> {
+        self.entries().filter(|entry| entry[0] == 1 && entry.len() >= 12).map(|entry| IoApicPlace {
+            id: entry[2],
+            address: u32_at(entry, 4).into(),
+            first_input: u32_at(entry, 8),
+        })
+    }
+
+    /// Where the line that was `line` in the first PCs arrives (5.2.12.4 and 5.2.12.5). `None` if it does
+    /// not work as it did, with an interrupt each time that it changes: then it can be of several devices.
+    pub fn input_of_line(&self, line: u8) -> Option<Input> {
+        const FIRST_PCS: u8 = 0;
+        /// Table 5.26. With 0 in either of them, it works as it did.
+        const ACTIVE_LOW: u16 = 0b11;
+        const BY_LEVEL: u16 = 0b11 << 2;
+        let is_it = |entry: &&[u8]| entry[..entry.len().min(4)] == [2, 10, FIRST_PCS, line];
+        let changed = self.entries().find(is_it).map(|entry| (u32_at(entry, 4), u16_at(entry, 8)));
+        let (number, flags) = changed.unwrap_or((line.into(), 0));
+        if flags & BY_LEVEL == BY_LEVEL {
+            return None;
+        }
+        let before = self.io_apics().filter(|controller| controller.first_input <= number);
+        let controller = before.max_by_key(|controller| controller.first_input)?;
+        let is_active_low = flags & ACTIVE_LOW == ACTIVE_LOW;
+        Some(Input { controller, number: number - controller.first_input, is_active_low })
     }
 
     /// Which input of the local APIC `apic_id` receives NMIs, if any does.
@@ -107,7 +149,7 @@ mod tests {
     }
 
     fn io_apics(table: &[u8]) -> Vec<u64> {
-        InterruptControllers::parse(table).io_apics().collect()
+        InterruptControllers::parse(table).io_apics().map(|place| place.address).collect()
     }
 
     /// Like QEMU's with two processors.
@@ -198,6 +240,45 @@ mod tests {
         let table = table(0, &[&[0x80, 5, 1, 2, 3], &[0x10, 2], QEMU[2], &[3, 8, 0, 0, 0, 0, 0, 0], QEMU[1]]);
         assert_eq!(io_apics(&table), [0xfec0_0000]);
         assert_eq!(processors(&table), [(1, 1)]);
+    }
+
+    #[test]
+    fn says_where_the_lines_of_the_first_pcs_arrive() {
+        let entries: [&[u8]; _] = [
+            &[1, 12, 7, 0, 0, 0, 0xc0, 0xfe, 24, 0, 0, 0],
+            &[1, 12, 9, 0, 0, 0, 0xc2, 0xfe, 0, 1, 0, 0],
+            &[1, 12, 8, 0, 0, 0, 0xc1, 0xfe, 0, 0, 0, 0],
+            &[2, 10, 0, 0, 2, 0, 0, 0, 0, 0],
+            &[2, 10, 0, 3, 0x13, 1, 0, 0, 0b0111, 0], // active low, by edges
+            &[2, 10, 0, 4, 4, 0, 0, 0, 0b0101, 0],    // says it, though it is as always
+            &[2, 10, 0, 9, 9, 0, 0, 0, 0b1101, 0],    // by level
+            &[2, 10, 1, 6, 9, 0, 0, 0, 0, 0],         // on another bus
+            &[2, 10, 0, 3, 99, 0, 0, 0, 0, 0],        // only the first one counts
+            &[2, 10, 0, 5, 30, 0, 0, 0, 0, 0],
+        ];
+        let whole = table(1, &entries);
+        let controllers = InterruptControllers::parse(&whole);
+        let place = IoApicPlace { id: 7, address: 0xfec0_0000, first_input: 24 };
+        assert_eq!(controllers.io_apics().next(), Some(place));
+        let input = |line| {
+            let found = controllers.input_of_line(line)?;
+            Some((found.controller.id, found.number, found.is_active_low))
+        };
+        let expected = [
+            (0, Some((8, 2, false))),
+            (1, Some((8, 1, false))),
+            (3, Some((9, 0x13, true))),
+            (4, Some((8, 4, false))),
+            (5, Some((7, 6, false))),
+            (6, Some((8, 6, false))),
+            (9, None),
+        ];
+        for (line, found) in expected {
+            assert_eq!(input(line), found, "{line}");
+        }
+        // Nobody has the inputs before the first one.
+        let some = table(1, &entries[..2]);
+        assert_eq!(InterruptControllers::parse(&some).input_of_line(1), None);
     }
 
     #[test]

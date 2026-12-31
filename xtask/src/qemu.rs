@@ -48,8 +48,8 @@ pub struct Watch<'a> {
     pub stop_at: Option<&'a str>,
     /// Press a key every time this text appears.
     pub press_key_at: Option<&'a str>,
-    /// Call this once, when the text appears.
-    pub call_at: Option<(&'a str, &'a dyn Fn())>,
+    /// Call each of these every time its text appears.
+    pub calls: &'a [(&'a str, &'a dyn Fn())],
     /// Show the output as it comes.
     pub echo: bool,
 }
@@ -98,7 +98,7 @@ pub fn supervise(mut command: Command, watch: Watch, limit: Duration) -> (End, S
     let mut output = Vec::new();
     let mut stop_at = watch.stop_at.map(Search::new);
     let mut press_key_at = watch.press_key_at.map(Search::new);
-    let mut call_at = watch.call_at.map(|(text, call)| (Search::new(text), call));
+    let mut calls: Vec<_> = watch.calls.iter().map(|(text, call)| (Search::new(text), call)).collect();
     let stopped = loop {
         if Instant::now() >= deadline {
             break Some(End::TimedOut);
@@ -115,8 +115,10 @@ pub fn supervise(mut command: Command, watch: Watch, limit: Duration) -> (End, S
                 while press_key_at.as_mut().is_some_and(|text| text.finds_in(&output)) {
                     let _ = keyboard.write_all(b"\r"); // fails only if the machine has just ended
                 }
-                if let Some((_, call)) = call_at.take_if(|(text, _)| text.finds_in(&output)) {
-                    call();
+                for (text, call) in &mut calls {
+                    while text.finds_in(&output) {
+                        call();
+                    }
                 }
             }
             Err(RecvTimeoutError::Timeout) => break Some(End::TimedOut),
@@ -404,14 +406,14 @@ mod tests {
     }
 
     #[test]
-    fn something_can_be_done_once_when_a_text_appears() {
+    fn something_can_be_done_each_time_a_text_appears() {
         let calls = std::cell::Cell::new(0);
         let call = || calls.set(calls.get() + 1);
         let mut command = Command::new("sh");
-        command.args(["-c", "echo ready; sleep 0.1; echo ready; exit 33"]);
-        let watch = Watch { call_at: Some(("ready", &call)), ..Watch::default() };
+        command.args(["-c", "echo ready; echo ready; sleep 0.1; echo ready; exit 33"]);
+        let watch = Watch { calls: &[("ready", &call)], ..Watch::default() };
         assert_eq!(supervise(command, watch, Duration::from_secs(10)).0, End::Success);
-        assert_eq!(calls.get(), 1);
+        assert_eq!(calls.get(), 3);
     }
 
     #[test]

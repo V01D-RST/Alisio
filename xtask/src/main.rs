@@ -3,6 +3,7 @@
 mod build;
 mod codes;
 mod image;
+mod keyboard;
 mod measure;
 mod qemu;
 mod release;

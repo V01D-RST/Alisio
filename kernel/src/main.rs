@@ -46,6 +46,7 @@ use alisio_kcore::scheduler::Importance;
 use alisio_kcore::{acpi, cmdline};
 
 use console::println;
+use devices::BuiltIn;
 use process::Ending;
 use program::Program;
 use restart::Restart;
@@ -140,7 +141,9 @@ extern "sysv64" fn kernel_main(boot_info: *const BootInfo) -> ! {
         let remapping = acpi::remapping(info.acpi_root, tables);
         iommu::find(remapping.as_ref(), regions, cmdline::value(cmdline, "iommu") != Some("off"));
         let remapping = iommu::in_use(remapping.as_ref());
-        devices::find(acpi::configuration_spaces(info.acpi_root, tables), remapping);
+        let has_keyboard = computer.is_some_and(|c| c.has_keyboard_controller);
+        let built_in = BuiltIn::find(screen, has_keyboard, &controllers, remapping);
+        devices::find(acpi::configuration_spaces(info.acpi_root, tables), remapping, built_in);
         let mode = iommu::start(remapping, processor);
         let apic = interrupts::start(&controllers, mode.is_x2apic);
         time::start(processor, acpi_clock, apic);

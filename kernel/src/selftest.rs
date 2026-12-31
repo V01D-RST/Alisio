@@ -420,7 +420,7 @@ fn silence_what_the_firmware_left() {
     ports.write_u8(0x21, 0);
     ports.write_u8(0xa1, 0);
     // SAFETY: every vector has a handler.
-    unsafe { devices.io_apics[0].unmask(2, 0x40) };
+    assert!(unsafe { devices.io_apics[0].1.start(2, 0x40) });
     let noisy = interrupts_in_50_ms();
     assert!(noisy > 10, "only {noisy}: this test proves nothing");
     devices.silence();
@@ -556,4 +556,18 @@ extern "sysv64" fn crash_with_known_registers() -> ! {
 fn test_constant() -> *mut u8 {
     static CONSTANT: [u8; 16] = *b"read-only data..";
     CONSTANT.as_ptr().cast_mut()
+}
+
+/// Until somebody presses a key after looking. No program can be driving the keyboard, which the firmware or
+/// the last of them left on.
+fn show_the_screen() {
+    use alisio_kcore::keyboard_controller::Port;
+    println!("self-test: waiting for a picture of the screen");
+    // SAFETY: ring 0, and nobody else uses these.
+    let ports = unsafe { CpuPorts::new() };
+    // The computer always restarts or ends if this waits for too long: the test has a limit.
+    while ports.read_u8(Port::Command.number()) & 1 == 0 {
+        crate::threads::sleep(1000);
+    }
+    ports.read_u8(Port::Data.number());
 }

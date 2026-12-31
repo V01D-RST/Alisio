@@ -20,6 +20,17 @@ impl Message {
         // The rest of the bits are 0: to that CPU and no other, a normal interrupt, for each message.
         Self { address: ADDRESSES | u32::from(apic_id) << 12, data: vector.into() }
     }
+
+    /// What an interrupt controller for devices needs to send this when the line of one of its inputs
+    /// changes (Intel VT-d, D51397-019, figure 5-3, and Intel 334659, vol. 2, chapter 27). It is the same
+    /// with an IOMMU and without it.
+    pub fn from_line(self, is_active_low: bool) -> u64 {
+        const ACTIVE_LOW: u64 = 1 << 13;
+        let (address, data) = (u64::from(self.address), u64::from(self.data));
+        // The address has, from bit 4, what here is from bit 48, and one more in bit 2.
+        let destination = (address >> 4 & 0xffff) << 48 | (address >> 2 & 1) << 11;
+        destination | if is_active_low { ACTIVE_LOW } else { 0 } | data & 0x7ff
+    }
 }
 
 /// How a device sends them. The offsets are those of what says so in its configuration.

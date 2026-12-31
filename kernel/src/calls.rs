@@ -87,6 +87,8 @@ pub fn answer(mut caller: Caller, registers: &mut Registers) -> ControlFlow<()> 
             GET_REGISTERS => caller.get_registers(a, b),
             LISTEN => caller.listen(a, b),
             LEND => caller.lend([a, b, c, d, e, f]),
+            READ_PORT => caller.read_port(a, b),
+            WRITE_PORT => caller.write_port(a, b, c),
             _ => Err(Error::UNKNOWN_CALL),
         }
     };
