@@ -9,10 +9,12 @@ use core::arch::asm;
 use alisio_abi::program::{self, Error};
 
 pub mod birth;
+pub mod console;
 pub mod devices;
 pub mod doors;
 pub mod groups;
 pub mod guests;
+pub mod keyboard;
 pub mod log;
 pub mod manager;
 pub mod messages;
