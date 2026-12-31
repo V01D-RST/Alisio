@@ -195,8 +195,9 @@ fn if_nobody_knows_why_something_has_failed_the_medium_could_be_another_one() {
         (disk.write(9, place(0, 1)), disk)
     };
     for one in Wrong::HARMLESS {
-        let (result, disk) = failing((6, 0x28, 0), one);
+        let (result, mut disk) = failing((6, 0x28, 0), one);
         assert_eq!(result, Err(Problem::Changed), "{one:?}");
+        assert_eq!(disk.write(9, place(0, 1)), Err(Problem::Changed), "{one:?}, and it stays like that");
         assert!(disk.wire().state.borrow().cache.is_empty());
         // The others are those that have answered, and do not do it twice.
         let is_known =

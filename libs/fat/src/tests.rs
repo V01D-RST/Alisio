@@ -534,6 +534,70 @@ fn a_volume_that_is_full_is_not_touched() {
     check_with_others(&disk.safe, &read_all(&disk.safe));
 }
 
+/// All that is free counts, and nothing else does.
+#[test]
+fn what_has_to_stay_free_is_exact() {
+    let mut disk = Fragile::new(small(), 1);
+    let mut volume = Volume::open(&mut disk).expect("it is right");
+    let directory = logs(&mut volume);
+    let (table, clusters) = (volume.table, volume.clusters);
+    let mut can = |spare: u64| volume.create(directory, name("NEW", "TXT"), 1000, spare).is_ok();
+    let most_spare = (0..40 << 11).rev().map(|sectors| sectors * SECTOR as u64).find(|spare| can(*spare));
+    let entry = |cluster: u32| {
+        let sector = disk.safe.sector(table + u64::from(cluster / 128));
+        *sector[cluster as usize % 128 * 4..].first_chunk::<4>().expect("it is there")
+    };
+    let free = (2..2 + clusters).filter(|cluster| entry(*cluster) == [0; 4]).count();
+    // It takes two clusters to have 1000 bytes.
+    assert_eq!(most_spare, Some(((free - 2) * SECTOR) as u64));
+}
+
+/// The names go in many sectors, some of them together and some not, and every one of them counts.
+#[test]
+fn a_directory_can_be_long() {
+    let base = small();
+    let mut disk = Fragile::new(base.clone(), 1);
+    let mut volume = Volume::open(&mut disk).expect("it is right");
+    let directory = logs(&mut volume);
+    let (table, table_len) = (volume.table as usize, volume.table_len as usize);
+    let other = directory.0 + 128 * 100;
+    // Eleven that are together, and then two more somewhere else.
+    let parts = [(directory.0, 1), (other, 11), (other + 20, 1), (other + 30, 1)];
+    let mut chain: Vec<_> = parts.iter().flat_map(|(first, count)| *first..first + count).collect();
+    chain.push(0x0fff_ffff);
+    let links: Vec<_> = chain.windows(2).map(|pair| (pair[0] as usize, pair[1].to_le_bytes())).collect();
+    let links = [0, table_len].into_iter().flat_map(|copy| {
+        links.iter().map(move |(cluster, next)| ((table + copy) * SECTOR + cluster * 4, &next[..]))
+    });
+    // Nobody has counted what is free after that.
+    let unknown = (SECTOR + 488, &[0xff; 4][..]);
+    let mut disk = Fragile::new(changed(&base, &links.chain([unknown]).collect::<Vec<_>>()), 1);
+    let mut expected = read_all(&disk.safe);
+    let mut volume = Volume::open(&mut disk).expect("it is right");
+    let directory = logs(&mut volume);
+    let new_name = |number: usize| name(&format!("N{number}"), "");
+    let mut added = 0;
+    let problem = loop {
+        let mut file = match volume.create(directory, new_name(added), 1000, 0) {
+            Ok(file) => file,
+            Err(problem) => break problem,
+        };
+        let contents = format!("this is {added}");
+        volume.append(&mut file, contents.as_bytes()).expect("the disk is right");
+        expected.insert(format!("/ALISIO./LOGS./N{added}."), contents.into_bytes());
+        added += 1;
+    };
+    assert_eq!(problem, Problem::Full);
+    // The others are of the directory itself, the one that it is in, and a file with a long name.
+    assert!((14 * 16 - 8..14 * 16 - 4).contains(&added), "{added}");
+    for number in 0..added {
+        let result = volume.create(directory, new_name(number), 1000, 0).map(|_| ());
+        assert_eq!(result, Err(Problem::Repeated), "{number}");
+    }
+    assert!(read_all(&disk.safe) == expected);
+    check_with_others(&disk.safe, &read_all(&disk.safe));
+}
+
 /// An image with something changed: where, and what.
 fn changed(base: &Contents, changes: &[(usize, &[u8])]) -> Contents {
     let mut contents = base.clone();
