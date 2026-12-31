@@ -56,6 +56,7 @@ pub const PIECE: usize = 1024;
 const ROOM: usize = 4 * PAGE;
 
 const _: () = {
+    assert!(EVENT_LIST + BLOCK <= INPUT);
     assert!(input_size(64) <= PAGE && output_size(64) <= RINGS - OUTPUT && (SLOTS + 1) * 8 <= EVENT_LIST);
     assert!(RINGS + MOST_PIPES * RING <= CONTROL_DATA && DATA + (MOST_PIPES - 1) * PIECE <= ROOM);
 };

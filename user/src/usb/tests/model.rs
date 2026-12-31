@@ -548,10 +548,11 @@ impl Inner {
     fn read(&mut self, offset: u64) -> u32 {
         assert!(offset.is_multiple_of(4) && offset < SIZE);
         let traits = self.traits;
-        let ports = traits.old_ports + traits.super_ports;
+        // Some have one more, and they do not say what it is.
+        let ports = traits.old_ports + traits.super_ports + u8::from(!traits.controls_power);
         match offset {
             0x00 => 0x0120_0000 | OPERATIONAL as u32,
-            0x04 => u32::from(traits.slots) | 8 << 8 | u32::from(ports + 1) << 24,
+            0x04 => u32::from(traits.slots) | 8 << 8 | u32::from(ports) << 24,
             0x08 => (traits.spares >> 5) << 21 | (traits.spares & 0x1f) << 27 | 0xf << 4,
             0x10 => {
                 let flags =

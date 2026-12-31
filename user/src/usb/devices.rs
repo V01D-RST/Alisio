@@ -449,7 +449,7 @@ impl<M: Machine> Bus<'_, M> {
                     return Ok(());
                 }
                 Work::Errand(index, setup, sent) => {
-                    let _taken = self.controls[usize::from(slot) - 1].take(&self.turns).await;
+                    let _taken = self.control_turn(slot).await;
                     let result =
                         self.exchange(slot, setup, &sent[..sent.len().min(setup.len().into())]).await;
                     self.device(slot, |device| {
@@ -588,12 +588,17 @@ impl<M: Machine> Bus<'_, M> {
         sent: &[u8],
         read: impl FnOnce(&[u8]) -> T,
     ) -> Result<T, Problem> {
-        let _taken = self.controls[usize::from(slot) - 1].take(&self.turns).await;
+        let _taken = self.control_turn(slot).await;
         let len = self.exchange(slot, setup, sent).await?;
         Ok(self.read_data(slot, 0, len, read))
     }
 
-    /// The same, for whoever has the lock. Gives how long what has come is.
+    /// Only one can ask it for something at a time.
+    async fn control_turn(&self, slot: Slot) -> impl Sized {
+        self.controls[usize::from(slot) - 1].take(&self.turns).await
+    }
+
+    /// The same as [`Self::control`], for whoever has the turn. Gives how long what has come is.
     async fn exchange(&self, slot: Slot, setup: Setup, sent: &[u8]) -> Result<usize, Problem> {
         // The last request could have been left half done.
         if !self.has(slot) {

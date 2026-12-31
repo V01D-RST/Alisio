@@ -116,7 +116,8 @@ fn any_controller_starts_and_finds_what_was_there() {
         println!("{index}: {traits:?}");
         let prepare = |world: &World| {
             world.plug((0, 1), Gadget::keyboard(Speed::Low), false);
-            world.plug((0, traits.old_ports + 1), Gadget::stick(Speed::Super), false);
+            // In the last port.
+            world.plug((0, traits.old_ports + traits.super_ports), Gadget::stick(Speed::Super), false);
         };
         play(traits, index as u64, prepare, |stage| {
             stage.pass(SECOND);
@@ -700,7 +701,8 @@ fn a_controller_that_cannot_be_used_is_refused() {
     let usual = Traits::default();
     let near = Traits { reaches_all: false, ..usual };
     assert_eq!([start(usual, FAR), start(near, NEAR)], [None; 2]);
-    assert_eq!(start(near, FAR), Some(Failure::TooFar));
+    // Everything, or only what is not in the first page.
+    assert_eq!([FAR, 0xfff0_0000].map(|place| start(near, place)), [Some(Failure::TooFar); 2]);
     assert_eq!(start(Traits { page_sizes: 0b101, ..usual }, FAR), None);
     assert_eq!(start(Traits { page_sizes: 0b10, ..usual }, FAR), Some(Failure::OtherPages));
     assert_eq!(start(Traits { spares: 512, ..usual }, FAR), None);
