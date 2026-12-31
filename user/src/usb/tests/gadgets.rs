@@ -106,6 +106,12 @@ impl Gadget {
         Self::new(speed, 0, 3, &[keys, other])
     }
 
+    /// All that one can have.
+    pub fn panel(speed: Speed) -> Self {
+        let endpoints: Vec<_> = (0x81..0x88).map(|address| endpoint(address, 3, 64, 4, speed)).collect();
+        Self::new(speed, 0, 5, &[interface(0, [0xff, 0, 0], &endpoints)])
+    }
+
     pub fn hub(speed: Speed, ports: u8) -> Self {
         let (max, interval) = match speed {
             Speed::Super => (2, 8),

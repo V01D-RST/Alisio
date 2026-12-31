@@ -341,6 +341,70 @@ fn there_can_be_more_devices_than_places() {
     play(traits, 5, |_| (), scene);
 }
 
+#[test]
+fn all_the_places_can_be_used_at_once() {
+    let scene = |stage: &mut Stage| {
+        let world = stage.world;
+        let hubs = [1, 2, 3].map(|port| world.plug((0, port), Gadget::hub(Speed::High, 15), false));
+        stage.pass(SECOND);
+        for place in 0..bus::SLOTS - hubs.len() {
+            let place = (hubs[place % 3], (place / 3) as u8 + 1);
+            world.plug(place, Gadget::keyboard(Speed::Low), false);
+        }
+        stage.pass(10 * SECOND);
+        assert_eq!((stage.models(), world.slots()), (vec![1; bus::SLOTS - hubs.len()], bus::SLOTS));
+        // There is no room for another one until some of them go, and nobody else notices.
+        world.plug((0, 4), Gadget::stick(Speed::High), false);
+        stage.pass(10 * SECOND);
+        assert_eq!((stage.models().len(), world.slots()), (bus::SLOTS - hubs.len(), bus::SLOTS));
+        for (interface, _) in &stage.found {
+            assert!(stage.bus.read(*interface, 0x81));
+        }
+        hubs.iter().for_each(|hub| (1..=10).for_each(|port| world.unplug((*hub, port))));
+        stage.pass(2 * SECOND);
+        assert_eq!((stage.models(), world.slots()), (vec![2], hubs.len() + 1));
+    };
+    play_often(3, |_| (), scene);
+}
+
+#[test]
+fn one_reset_is_enough_for_what_works() {
+    let scene = |stage: &mut Stage| {
+        let world = stage.world;
+        let hub = world.plug((0, 1), Gadget::hub(Speed::High, 4), false);
+        let other = world.plug((0, 5), Gadget::hub(Speed::Super, 4), false);
+        stage.pass(SECOND);
+        let mut slow = vec![hub, world.plug((0, 2), Gadget::keyboard(Speed::Low), false)];
+        slow.extend([1, 2, 3].map(|port| world.plug((hub, port), Gadget::double(Speed::Full), false)));
+        let fast = [other, world.plug((other, 1), Gadget::stick(Speed::Super), false)];
+        stage.pass(3 * SECOND);
+        assert_eq!(stage.models(), [1, 2, 3, 3, 3, 3, 3, 3]);
+        assert!(slow.iter().all(|node| world.resets(*node) == 1));
+        assert!(fast.iter().all(|node| world.resets(*node) == 0), "they do it by themselves");
+    };
+    play_often(10, |_| (), scene);
+}
+
+#[test]
+fn a_hub_can_say_something_of_itself() {
+    for speed in [Speed::Full, Speed::High, Speed::Super] {
+        let scene = |stage: &mut Stage| {
+            let place = (0, if speed == Speed::Super { 6 } else { 2 });
+            let hub = stage.world.plug(place, Gadget::hub(speed, 4), false);
+            stage.pass(SECOND);
+            for (index, changes) in [0b01, 0b10, 0b11].into_iter().enumerate() {
+                stage.world.change_hub(hub, changes);
+                stage.pass(500 * MS);
+                assert_eq!(stage.world.changes_of_hub(hub), 0, "it would say so for ever");
+                stage.world.plug((hub, index as u8 + 1), Gadget::stick(speed), false);
+                stage.pass(SECOND);
+                assert_eq!(stage.models(), vec![2; index + 1]);
+            }
+        };
+        play_often(5, |_| (), scene);
+    }
+}
+
 /// The keyboard of a scene, as its driver sees it.
 fn plug_one(stage: &mut Stage, place: (usize, u8), gadget: Gadget) -> (usize, Interface) {
     let count = stage.found.len();
@@ -513,6 +577,65 @@ fn the_interfaces_of_a_device_do_not_mix() {
         }
     };
     play_often(10, |_| (), scene);
+}
+
+/// Each thing has its own place in the memory.
+#[test]
+fn what_comes_from_several_places_does_not_mix() {
+    const REPORT: Setup = Setup::new(0xa1, 1, 0x100, 0, 4096);
+    let scene = |stage: &mut Stage| {
+        let all = [Speed::High, Speed::Super, Speed::Full].map(|speed| {
+            let answers =
+                vec![(REPORT.0, Answer::Data((0..4096u32).map(|byte| (byte % 251) as u8).collect()))];
+            let place = (0, if speed == Speed::Super { 5 } else { speed as u8 + 1 });
+            plug_one(stage, place, Gadget { answers, ..Gadget::panel(speed) })
+        });
+        for round in 0..5 {
+            let bytes = |node: usize, address: u8| vec![(node as u8 * 5 + round) << 3 | address & 7; 64];
+            for (node, interface) in all {
+                assert!(stage.bus.ask(interface, REPORT, &[]));
+                for address in 0x81..0x88 {
+                    assert!(stage.bus.read(interface, address));
+                    stage.world.send(node, address, Answer::Data(bytes(node, address)));
+                }
+            }
+            stage.pass(200 * MS);
+            for (node, interface) in all {
+                let report = (0..4096u32).map(|byte| (byte % 251) as u8).collect();
+                assert_eq!(take(stage, interface), Some((Ended::Request, Ok(report))));
+                for address in 0x81..0x88 {
+                    let expected = (Ended::Data(address), Ok(bytes(node, address)));
+                    assert_eq!(take(stage, interface), Some(expected));
+                }
+            }
+        }
+    };
+    play_often(5, |_| (), scene);
+}
+
+/// The controller and the driver do not agree, so nothing can be right any more.
+#[test]
+fn a_controller_that_makes_mistakes_is_not_used_any_more() {
+    let fails = |kind, code, slot| {
+        let world: &World = Box::leak(Box::new(World::new(Traits::default(), 3)));
+        world.plug((0, 1), Gadget::keyboard(Speed::Low), false);
+        world.mistake(kind, code, slot);
+        let bus = begin(world, FAR).expect("it starts");
+        let mut tasks = pin!([(); TASKS].map(|()| bus.work()));
+        while bus.failure().is_none() && world.now() < 10 * SECOND {
+            bus.turn(tasks.as_mut());
+            if world.now() > 5 * SECOND {
+                world.unplug((0, 1));
+            }
+            world.sleep(bus.limit().min(world.now() + 100 * MS));
+        }
+        bus.failure()
+    };
+    const ENABLE: u32 = 9;
+    const DISABLE: u32 = 10;
+    assert_eq!([0, 33, 255].map(|slot| fails(ENABLE, 1, slot)), [Some(Failure::Strange); 3]);
+    assert_eq!(fails(DISABLE, 11, 1), Some(Failure::Refused("forget a device", Code(11))));
+    assert_eq!(fails(ENABLE, 9, 0), None, "that one is not a mistake");
 }
 
 #[test]

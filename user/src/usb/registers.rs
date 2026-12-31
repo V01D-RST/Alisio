@@ -348,6 +348,8 @@ mod tests {
         assert!(with(&[(0x04, 0x1a00_0800)]).1.is_none(), "without devices");
         assert!(with(&[(0x04, 0x0000_0840)]).1.is_none(), "without ports");
         assert!(with(&[(0x14, 0xfff0)]).1.is_none(), "too far");
+        // It has 64 doorbells, and the one of the controller.
+        assert!(with(&[(0x14, 0xfefc)]).1.is_some() && with(&[(0x14, 0xff00)]).1.is_none());
         assert!(with(&[(0x18, 0xffe0)]).1.is_none(), "too far");
         // The list goes round, or out of what there is.
         for next in [0x0001_ff01, 0x0001_0001] {

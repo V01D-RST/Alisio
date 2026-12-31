@@ -139,11 +139,17 @@ struct Node {
     toggles: u32,
     halted: u32,
     depth: Option<u16>,
+    /// What has changed in the hub itself, if it is one: a bit for each thing.
+    changes: u8,
+    /// How many times it has been reset.
+    resets: usize,
 }
 
 /// Something that an endpoint is doing.
 struct Going {
     id: u64,
+    /// The device will never answer to this.
+    is_silent: bool,
     /// Where its data goes, and the block that says so.
     data: (u64, u32),
     block: u64,
@@ -180,6 +186,7 @@ struct Doing {
     /// The input, when it began.
     input: Vec<u32>,
     never_ends: bool,
+    since: u64,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -242,6 +249,10 @@ struct Inner {
 
     nodes: Vec<Node>,
     slots: Vec<Slot>,
+    /// The next command of that kind ends with that code and that slot, and does nothing.
+    mistake: Option<(u32, (u32, u32))>,
+    /// When the driver has said that it wants the controller.
+    asked_firmware: Option<u64>,
 }
 
 /// Of the endpoint that has that context (section 4.5.1).
@@ -293,6 +304,8 @@ impl World {
             message: false,
             nodes: vec![root],
             slots: Vec::new(),
+            mistake: None,
+            asked_firmware: None,
         };
         inner.after(5 * MS, Action::Awake);
         Self(RefCell::new(inner))
@@ -362,6 +375,27 @@ impl World {
         let mut inner = self.inner();
         inner.status |= 1 << 2;
         inner.message = true;
+    }
+
+    /// The next command of that kind goes wrong: it ends with that code and that slot.
+    pub fn mistake(&self, kind: u32, code: u32, slot: u32) {
+        self.inner().mistake = Some((kind, (code, slot)));
+    }
+
+    /// The power of a hub has changed, as those bits say.
+    pub fn change_hub(&self, hub: usize, changes: u8) {
+        let mut inner = self.inner();
+        inner.nodes[hub].changes |= changes;
+        inner.wake(hub);
+    }
+
+    /// What nobody has seen yet of that.
+    pub fn changes_of_hub(&self, hub: usize) -> u8 {
+        self.inner().nodes[hub].changes
+    }
+
+    pub fn resets(&self, node: usize) -> usize {
+        self.inner().nodes[node].resets
     }
 
     /// How many devices it knows.
@@ -438,6 +472,8 @@ impl Node {
             toggles: 0,
             halted: 0,
             depth: None,
+            changes: 0,
+            resets: 0,
         }
     }
 
@@ -592,6 +628,15 @@ impl Inner {
         match offset {
             _ if offset == EXTENDED + 0x100 => {
                 assert_ne!(self.traits.firmware, Firmware::Absent);
+                let is_free = self.legacy[0] & 1 << 16 == 0;
+                let asked = *self.asked_firmware.get_or_insert(self.now);
+                let is_forced = low & 1 << 16 == 0 && !is_free;
+                // Section 4.22.1 says for how long it can take.
+                assert!(!is_forced || self.now >= asked + 1000 * MS, "the firmware needs more time");
+                assert!(
+                    !is_forced || self.traits.firmware == Firmware::Stays,
+                    "nobody has asked the firmware"
+                );
                 self.legacy[0] = low;
                 if low & 1 << 24 != 0 && low & 1 << 16 != 0 && self.traits.firmware == Firmware::Leaves {
                     self.after(300 * MS, Action::FirmwareLeaves);
@@ -986,6 +1031,7 @@ impl Inner {
         (socket.is_enabled, socket.is_connected, socket.is_stuck) = (true, true, false);
         let node = socket.device.expect("the reset would have ended");
         self.nodes[node].begin(now, 10 * MS);
+        self.nodes[node].resets += 1;
         if self.nodes[node].gadget.speed != Speed::Super {
             let is_new = |(index, node): &(usize, &Node)| {
                 node.gadget.speed != Speed::Super && node.state == State::Default && self.is_alive(*index)
@@ -1023,6 +1069,9 @@ impl Inner {
     fn write_command_ring(&mut self, value: u64) {
         if self.command_runs {
             assert_eq!(value & 6, 4, "it is running");
+            // The driver counts from a bit before.
+            let is_late = |doing: &Doing| self.now >= doing.since + 4999 * MS;
+            assert!(self.doing.as_ref().is_some_and(is_late), "it can still end");
             assert!(!self.is_stopping);
             self.is_stopping = true;
             match self.doing.take_if(|doing| doing.never_ends) {
@@ -1108,7 +1157,7 @@ impl Inner {
             let first = node.and_then(|node| self.nodes[node].gadget.at_address.front().cloned());
             never_ends = first == Some(Answer::Silence);
         }
-        self.doing = Some(Doing { id, block, words, input, never_ends });
+        self.doing = Some(Doing { id, block, words, input, never_ends, since: self.now });
         if never_ends {
             let node = self.find_input();
             self.nodes[node].gadget.at_address.pop_front();
@@ -1148,6 +1197,7 @@ impl Inner {
             self.check_output(slot as usize);
         }
         let (code, slot) = match kind {
+            _ if let Some((_, answer)) = self.mistake.take_if(|(wrong, _)| *wrong == kind) => answer,
             9 => self.enable_slot(doing.words[3] >> 16 & 0x1f),
             10 => (self.disable_slot(slot as usize), slot),
             11 => (self.address(slot as usize, &doing.input), slot),
@@ -1168,7 +1218,12 @@ impl Inner {
     fn enable_slot(&mut self, kind: u32) -> (u32, u32) {
         assert_eq!(kind, 0);
         let is_free = |(index, slot): &(usize, &Slot)| *index > 0 && slot.state == 0;
-        let Some((slot, _)) = self.slots.iter().enumerate().find(is_free) else { return (9, 0) };
+        let free: Vec<_> = self.slots.iter().enumerate().filter(is_free).map(|(index, _)| index).collect();
+        if free.is_empty() {
+            return (9, 0);
+        }
+        // Nothing says in which order it gives them.
+        let slot = free[self.random.below(free.len() as u64) as usize];
         assert_eq!(self.long(self.devices + 8 * slot as u64), 0, "somebody left it there");
         self.slots[slot] = Slot { state: 1, ..Slot::default() };
         (1, slot as u32)
@@ -1425,7 +1480,7 @@ impl Inner {
         }
         let going = self.slots[usize::from(slot)].pipes[index].going.as_ref().expect("it is there");
         let id = going.id;
-        if !going.steps.is_empty() {
+        if !going.steps.is_empty() || going.is_silent {
             return;
         }
         let steps = if index == 1 { self.do_control(slot) } else { self.do_data(slot, index) };
@@ -1442,7 +1497,7 @@ impl Inner {
         let address = u64::from(words[0]) | u64::from(words[1]) << 32;
         let data = (address, words[2] & 0x1_ffff);
         self.check_page(address, data.1);
-        Going { id: self.ids, data, block, steps: VecDeque::new(), after }
+        Going { id: self.ids, is_silent: false, data, block, steps: VecDeque::new(), after }
     }
 
     fn read_control(&self, (block, words): (u64, [u32; 4]), mut next: (u64, bool)) -> Going {
@@ -1463,7 +1518,7 @@ impl Inner {
         let (_, words) = self.next_block(&mut next).expect("a half of it");
         assert_eq!((words[3] >> 10 & 0x3f, words[3] >> 16), (4, u32::from(len == 0 || !is_in)));
         assert_eq!((words[0], words[1], words[2], words[3] & 0x3fe), (0, 0, 0, 1 << 5));
-        Going { id: self.ids, data, block, steps: VecDeque::new(), after: next }
+        Going { id: self.ids, is_silent: false, data, block, steps: VecDeque::new(), after: next }
     }
 
     /// The device of that slot, if it is there.
@@ -1513,7 +1568,11 @@ impl Inner {
             Answer::Done => [(blocks[1], 13, len), (last, 1, 0)].into(),
             Answer::Stall => [(blocks[blocks.len().min(2) - 1], STALLED, len)].into(),
             Answer::Broken => [(block, LOST, 8)].into(),
-            Answer::Silence => VecDeque::new(),
+            Answer::Silence => {
+                let going = self.slots[usize::from(slot)].pipes[1].going.as_mut();
+                going.expect("it is there").is_silent = true;
+                VecDeque::new()
+            }
         }
     }
 
@@ -1635,6 +1694,7 @@ impl Inner {
         let sockets = &self.nodes[node].sockets;
         let changed = sockets.iter().zip(1..).filter(|(socket, _)| socket.changes != 0);
         let bits: u32 = changed.map(|(_, port)| 1 << port).sum();
+        let bits = bits | u32::from(self.nodes[node].changes != 0);
         let len = if self.nodes[node].gadget.speed == Speed::Super { 2 } else { sockets.len() / 8 + 1 };
         (bits != 0).then(|| Answer::Data(bits.to_le_bytes()[..len].to_vec()))
     }
@@ -1652,7 +1712,11 @@ impl Inner {
                 assert_eq!(high, if is_super { 0x2a } else { 0x29 });
                 Answer::Data(self.nodes[index].gadget.hub_descriptor())
             }
-            (0xa0, 0, 0) => Answer::Data(vec![0; 4]),
+            (0xa0, 0, 0) => Answer::Data(vec![0, 0, self.nodes[index].changes, 0]),
+            (0x20, 1, 0 | 1) => {
+                self.nodes[index].changes &= !(1 << value);
+                Answer::Done
+            }
             (0x20, 12, _) if is_super => {
                 let mut depth = 0;
                 let mut hub = self.nodes[index].place.0;
