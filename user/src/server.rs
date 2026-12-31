@@ -6,6 +6,8 @@
 //!
 //! A client can also introduce others, through a connection: those programs that it has started. They can use
 //! the service as it does, but they never are taken for somebody else: see [`Client::is`].
+//!
+//! And a service can make doors itself, for what it finds: see [`Server::add`].
 
 use core::{array, fmt};
 
@@ -25,7 +27,7 @@ pub const MAX_INTRODUCED_BY_ALL: usize = 12;
 /// Of each client. If it wants more, they wait until it closes others.
 const CONNECTIONS_EACH: usize = 3;
 pub const MAX_CONNECTIONS: usize = MAX_DOORS * CONNECTIONS_EACH;
-/// That of who started it, and something else: see [`Server::wait_or`].
+/// That of who started it, and something else: see [`Server::wait_until`].
 const OTHERS: usize = 2;
 const _: () = assert!(OTHERS + MAX_DOORS + MAX_CONNECTIONS <= MAX_CONDITIONS, "it could not wait for all");
 
@@ -146,11 +148,16 @@ pub enum Event {
     /// It is in [`Server::letter`]. If somebody waits for the answer, there is something to answer with.
     Request(Connection, Option<Owned>),
     Closed(Connection),
-    /// Something else that the service was waiting for: see [`Server::wait_or`].
+    /// Something else that the service was waiting for: see [`Server::wait_until`].
     Own,
     /// See [`Order::Finish`].
     Finish,
 }
+
+/// Those doors that come from the same one, with those of whoever a client has introduced. There never is
+/// another one like this.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Origin(u64);
 
 /// One of those that there are now. When it is closed, another one can get the same number.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -168,15 +175,14 @@ impl Connection {
 
 struct Door {
     client: Client,
-    /// Which of those that came from whoever started the service it is, or comes from.
-    origin: u64,
+    origin: Origin,
     /// The client may have closed it, and still have connections.
     side: Option<Owned>,
     connections: [Option<Owned>; CONNECTIONS_EACH],
 }
 
 impl Door {
-    fn new(client: Client, origin: u64, side: Handle) -> Self {
+    fn new(client: Client, origin: Origin, side: Handle) -> Self {
         Self { client, origin, side: Some(Owned::new(side)), connections: array::from_fn(|_| None) }
     }
 }
@@ -184,7 +190,7 @@ impl Door {
 pub struct Server {
     starter: Handle,
     doors: [Option<Door>; MAX_DOORS],
-    /// How many have come from whoever started the service.
+    /// How many there have been.
     origins: u64,
     turns: Turns,
     /// The last request. What it has is closed unless somebody takes it from there.
@@ -255,6 +261,34 @@ impl Server {
         door.connections[connection.index].as_ref().map(Owned::get)
     }
 
+    /// From where the client that is there comes.
+    pub fn origin(&self, connection: Connection) -> Option<Origin> {
+        self.doors[connection.door].as_ref().map(|door| door.origin)
+    }
+
+    /// Whether any of them is still there.
+    pub fn has(&self, origin: Origin) -> bool {
+        self.doors.iter().flatten().any(|door| door.origin == origin)
+    }
+
+    pub fn has_room(&self) -> bool {
+        self.doors.iter().any(Option::is_none)
+    }
+
+    /// A door that the service has made, of which this is its side. If there is no room, it is closed.
+    pub fn add(&mut self, name: Name, side: Owned) -> Option<Origin> {
+        let place = self.doors.iter_mut().find(|door| door.is_none())?;
+        self.origins += 1;
+        let origin = Origin(self.origins);
+        *place = Some(Door::new(Client { name, introduced_by: None }, origin, side.release()));
+        Some(origin)
+    }
+
+    /// Nobody can use those doors any more, and their connections end, without an event for that.
+    pub fn remove(&mut self, origin: Origin) {
+        self.doors.iter_mut().for_each(|door| drop(door.take_if(|door| door.origin == origin)));
+    }
+
     /// Waits until there is something to do.
     pub fn wait(&mut self) -> Event {
         self.wait_or(None)
@@ -262,6 +296,11 @@ impl Server {
 
     /// The same, or until that is ready, and then this gives [`Event::Own`].
     pub fn wait_or(&mut self, own: Option<Condition>) -> Event {
+        self.wait_until(own, NEVER).expect("that instant never comes")
+    }
+
+    /// The same, or until that instant, and then there is nothing.
+    pub fn wait_until(&mut self, own: Option<Condition>, limit: u64) -> Option<Event> {
         loop {
             self.close_what_is_left();
             let mut list = [Condition::default(); MAX_CONDITIONS];
@@ -275,12 +314,13 @@ impl Server {
             first.into_iter().for_each(|own| add(Place::Own, own));
             self.for_each_place(|place, channel| add(place, on(ConditionKind::MESSAGE, channel)));
             last.into_iter().for_each(|own| add(Place::Own, own));
-            let event = match wait_any(&list[..count], NEVER) {
+            let event = match wait_any(&list[..count], limit) {
                 Ok(index) => self.attend(places[index]),
+                Err(Error::TIMED_OUT) => return None,
                 Err(error) => Err(error),
             };
             match event {
-                Ok(Some(event)) => return event,
+                Ok(Some(event)) => return Some(event),
                 Ok(None) => (),
                 // It is something of this moment, like a lack of memory. What there was is still there.
                 Err(_) => pause(),
@@ -322,12 +362,9 @@ impl Server {
         match Order::read(&self.letter) {
             Some(Order::Finish) => return Ok(Some(Event::Finish)),
             Some(Order::Serve(name, side)) => {
-                if let Some(place) = self.doors.iter_mut().find(|door| door.is_none()) {
-                    // It is not in the letter any more.
-                    self.letter.count = 0;
-                    self.origins += 1;
-                    *place = Some(Door::new(Client { name, introduced_by: None }, self.origins, side));
-                }
+                // It is not in the letter any more.
+                self.letter.count = 0;
+                _ = self.add(name, Owned::new(side));
             }
             None => (),
         }
@@ -426,10 +463,7 @@ impl Server {
         self.close_what_is_left();
         let Some(reply) = reply else { return };
         self.letter.write(bytes, &[]);
-        // Otherwise, whoever asked does not wait any more.
-        if answer(reply.get(), &self.letter).is_ok() {
-            reply.release();
-        }
+        answer_with(reply, &self.letter);
     }
 
     fn close_what_is_left(&mut self) {
@@ -438,14 +472,23 @@ impl Server {
     }
 }
 
+/// The same for a letter that already is somewhere else.
+pub fn answer_with(reply: Owned, letter: &Letter) {
+    // Otherwise, whoever asked does not wait any more.
+    if answer(reply.get(), letter).is_ok() {
+        reply.release();
+    }
+}
+
 /// Whether another one can come from there, if those that have been introduced come from these places.
-fn can_introduce(origin: u64, introduced: impl Iterator<Item = u64> + Clone) -> bool {
+fn can_introduce(origin: Origin, introduced: impl Iterator<Item = Origin> + Clone) -> bool {
     let from_there = introduced.clone().filter(|other| *other == origin).count();
     from_there < MAX_INTRODUCED && introduced.count() < MAX_INTRODUCED_BY_ALL
 }
 
-/// Anything could come from a client. If it is not a channel, or it cannot be waited for, it is not wanted.
-fn is_of_use(channel: Handle) -> bool {
+/// Anything could come from another program. If it is not a channel, or it cannot be waited for, it is not
+/// wanted.
+pub fn is_of_use(channel: Handle) -> bool {
     matches!(wait_for(ConditionKind::MESSAGE, channel, NOW), Ok(()) | Err(Error::TIMED_OUT))
 }
 
@@ -503,14 +546,15 @@ mod tests {
         let mut introduced = Vec::new();
         // The last one finds that there are too many in total.
         for (origin, most) in [(1, MAX_INTRODUCED), (2, MAX_INTRODUCED - 1), (3, 1), (4, 0), (2, 0)] {
+            let origin = Origin(origin);
             let before = introduced.len();
             while can_introduce(origin, introduced.iter().copied()) {
                 introduced.push(origin);
-                if origin == 2 && introduced.len() - before == most {
+                if origin == Origin(2) && introduced.len() - before == most {
                     break;
                 }
             }
-            assert_eq!(introduced.len() - before, most, "from {origin}");
+            assert_eq!(introduced.len() - before, most, "from {origin:?}");
         }
         assert_eq!(introduced.len(), MAX_INTRODUCED_BY_ALL);
     }

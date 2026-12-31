@@ -53,6 +53,11 @@ impl Name {
         Self(bytes)
     }
 
+    /// Whether it is that name, or one that [`Self::numbered`] gives for it.
+    pub fn is_one_of(self, name: Self) -> bool {
+        self == name || (2..100).any(|number| self == name.numbered(number))
+    }
+
     pub fn bytes(&self) -> &[u8; Self::SIZE] {
         &self.0
     }

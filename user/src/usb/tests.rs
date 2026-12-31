@@ -65,7 +65,7 @@ fn begin(world: &'static World, start: u64) -> Result<Bus<'static, &'static Worl
     assert!(world.is_free(), "the firmware still has it");
     let (words, pages) = memory(bus::pages(&capabilities), start);
     world.lend(words, pages);
-    Bus::start(world, capabilities, Shared::new(words, pages), Box::leak(Box::new(Memory::EMPTY)))
+    Bus::start(world, capabilities, Shared::new(words, pages), Box::leak(Box::<Memory>::new_uninit()))
 }
 
 /// `prepare` is what happens before the driver starts.

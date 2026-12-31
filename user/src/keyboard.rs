@@ -1,9 +1,11 @@
-//! Keys, and how to get them from the keyboard that has been in PCs since the first ones. Which letter each
-//! one is depends on the country, and that is for the console.
+//! Keys, and how to get them from the keyboard that has been in PCs since the first ones, and from those of USB.
+//! Which letter each one is depends on the country, and that is for the console.
 
+pub mod boot;
 pub mod codes;
 pub mod controller;
 pub mod driver;
+pub mod usb;
 
 /// One of the keys of a keyboard, as USB numbers them, so that it does not matter where it is connected: the
 /// usages of the page 07h of the HID Usage Tables 1.5, section 10. They have the names of the keys of the

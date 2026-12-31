@@ -5,6 +5,7 @@
 //! something happens: see [`turns`](super::turns).
 
 use core::cell::{Cell, RefCell};
+use core::mem::MaybeUninit;
 use core::pin::Pin;
 
 use super::blocks::{Code, Command, Event, Slot};
@@ -74,8 +75,18 @@ pub struct Memory {
 }
 
 impl Memory {
-    /// All zeros, so that it takes no room in the file of the program.
-    pub const EMPTY: Self = Self { ports: [Port::EMPTY; _], devices: [const { None }; _] };
+    /// As it has to be at the start. It is prepared where it is, because it does not fit on the stack, and it
+    /// would take a lot of room in the file of the program.
+    fn prepare(place: &mut MaybeUninit<Self>) -> &mut Self {
+        let memory = place.as_mut_ptr();
+        // SAFETY: nothing is read before it is written, and at the end all of it is.
+        unsafe {
+            let (ports, devices) = (&raw mut (*memory).ports, &raw mut (*memory).devices);
+            (0..u8::MAX.into()).for_each(|index| ports.cast::<Port>().add(index).write(Port::EMPTY));
+            (0..SLOTS).for_each(|index| devices.cast::<Option<Device>>().add(index).write(None));
+            &mut *memory
+        }
+    }
 }
 
 /// A command that the controller has not finished, and how it did when it has.
@@ -111,7 +122,7 @@ impl<'a, M: Machine> Bus<'a, M> {
         machine: M,
         capabilities: Capabilities,
         shared: Shared<'a>,
-        memory: &'a mut Memory,
+        memory: &'a mut MaybeUninit<Memory>,
     ) -> Result<Self, Failure> {
         let register = |offset| capabilities.operational + offset;
         if capabilities.spares > MOST_SPARES {
@@ -145,15 +156,12 @@ impl<'a, M: Machine> Bus<'a, M> {
         machine.write(capabilities.runtime + INTERRUPTER, IS_PENDING | IS_ENABLED);
 
         machine.write(register(COMMAND), machine.read(register(COMMAND)) | RUN | INTERRUPTS);
-        // Not all at once, because it would go through the stack.
-        memory.ports.fill(Port::EMPTY);
-        memory.devices.fill_with(|| None);
         let new = Self {
             machine,
             capabilities,
             shared,
             turns: Turns::default(),
-            memory: RefCell::new(memory),
+            memory: RefCell::new(Memory::prepare(memory)),
             commands: Cell::new(commands),
             pending: Cell::new(None),
             events: RefCell::new(events),

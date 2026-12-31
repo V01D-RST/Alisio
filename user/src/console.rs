@@ -12,6 +12,7 @@ use alisio_abi::program::*;
 use crate::doors::{Failure, Service};
 use crate::keyboard::{Change, Key, Lights};
 use crate::names::Name;
+use crate::server::Client;
 
 pub mod desk;
 pub mod line;
@@ -24,8 +25,13 @@ pub mod typing;
 pub const CONSOLE: Name = Name::new("console");
 /// Who drives the keyboard that is not connected through USB.
 pub const KEYBOARD: Name = Name::new("keyboard");
-/// The only ones that can say that somebody presses a key.
-pub const KEYBOARDS: [Name; 1] = [KEYBOARD];
+/// Who drives each one of the others. If there are several, they have a number too.
+pub const USB_KEYBOARD: Name = Name::new("usb-keyboard");
+
+/// Whether it can say that somebody presses a key.
+fn is_keyboard(client: Client) -> bool {
+    client.introduced_by.is_none() && (client.name == KEYBOARD || client.name.is_one_of(USB_KEYBOARD))
+}
 
 /// The longest text that can be shown before what somebody types, in bytes.
 pub const LONGEST_PROMPT: usize = 128;
@@ -183,6 +189,20 @@ mod tests {
         let down = |key, is_down| Change { key: Key(key), is_down };
         let changes: Vec<_> = Keys(&keys).changes().collect();
         assert_eq!(changes, [down(4, true), down(4, false), down(0xff, true)]);
+    }
+
+    #[test]
+    fn only_a_keyboard_can_type() {
+        let client = |name| Client { name: Name::new(name), introduced_by: None };
+        for name in ["keyboard", "usb-keyboard", "usb-keyboard-2", "usb-keyboard-13"] {
+            assert!(is_keyboard(client(name)), "{name}");
+            let introduced_by = Some(Name::new("shell"));
+            assert!(!is_keyboard(Client { introduced_by, ..client(name) }), "anybody can have any name");
+        }
+        for name in ["shell", "keyboard-2", "usb-keyboard-1", "usb-keyboards", "usb-keyboard-", "usb", "log"]
+        {
+            assert!(!is_keyboard(client(name)), "{name}");
+        }
     }
 
     #[test]

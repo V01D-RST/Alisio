@@ -17,7 +17,7 @@ pub fn run(ports: impl Ports, device: &Device, console: Handle, channel: Handle)
     let mut controller = Controller::start(ports)?;
     // From here on, it interrupts for each code.
     let interrupt = device.listen(0)?;
-    let mut keys = Keys::new(Console::new(console));
+    let (mut decoder, mut keys) = (Decoder::default(), Keys::new(Console::new(console)));
     let mut lights = keys.send(Lights::default());
     if !controller.start_keyboard(lights)? {
         log!("the keyboard does not answer, but it may work");
@@ -29,7 +29,7 @@ pub fn run(ports: impl Ports, device: &Device, console: Handle, channel: Handle)
         while !keys.are_too_many()
             && let Some(code) = controller.read()?
         {
-            keys.add(code);
+            decoder.add(code).into_iter().for_each(|change| keys.add(change));
         }
         if !keys.are_none() {
             let wanted = keys.send(lights);
@@ -47,20 +47,19 @@ pub fn run(ports: impl Ports, device: &Device, console: Handle, channel: Handle)
 }
 
 /// The keys that the console does not know yet.
-struct Keys {
+pub(super) struct Keys {
     console: Console,
-    decoder: Decoder,
     changes: [Change; MOST_CHANGES],
     count: usize,
 }
 
 impl Keys {
-    fn new(console: Console) -> Self {
+    pub fn new(console: Console) -> Self {
         let nothing = Change { key: Key::LOST, is_down: true };
-        Self { console, decoder: Decoder::default(), changes: [nothing; _], count: 0 }
+        Self { console, changes: [nothing; _], count: 0 }
     }
 
-    fn are_none(&self) -> bool {
+    pub fn are_none(&self) -> bool {
         self.count == 0
     }
 
@@ -68,16 +67,15 @@ impl Keys {
         self.count == MOST_CHANGES
     }
 
-    fn add(&mut self, code: u8) {
-        if let Some(change) = self.decoder.add(code) {
-            self.changes[self.count] = change;
-            self.count += 1;
-        }
+    /// There must be room for it.
+    pub fn add(&mut self, change: Change) {
+        self.changes[self.count] = change;
+        self.count += 1;
     }
 
     /// Tells the console, and gives the lights that it wants: those that there are if it says nothing. In that
     /// case, what somebody has typed goes nowhere.
-    fn send(&mut self, lights: Lights) -> Lights {
+    pub fn send(&mut self, lights: Lights) -> Lights {
         /// If the console has more to do, these keys wait there.
         const LONGEST_WAIT: u64 = 1_000_000_000;
         let changes = &self.changes[..self.count];

@@ -169,6 +169,11 @@ impl Registers {
         (self.start + offset) as *mut T
     }
 
+    /// How many bytes there are.
+    pub fn size(&self) -> u64 {
+        self.len
+    }
+
     pub fn read(&self, offset: u64) -> u32 {
         // SAFETY: they are there, and nothing else in the program is. If that page is not, the program ends.
         unsafe { self.at::<u32>(offset).read_volatile() }

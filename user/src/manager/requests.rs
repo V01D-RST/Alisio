@@ -1,5 +1,5 @@
 //! What some programs can ask `init` for: what is running, to end it, and to restart the computer
-//! (docs/adr/0017).
+//! (docs/adr/0017). Others tell it which devices they find (docs/adr/0018).
 //!
 //! Each one has a channel only for that. It is not a door, because there never will be another `init` behind it.
 
@@ -7,8 +7,9 @@ use alisio_abi::program::*;
 
 use crate::devices::{Connection, Identity};
 use crate::doors::Failure;
-use crate::messages::ask;
+use crate::messages::{ask, send};
 use crate::names::Name;
+use crate::objects::Owned;
 use crate::programs::Limits;
 use crate::waits::after;
 
@@ -28,6 +29,9 @@ pub enum Request {
     Memory,
     /// End all in order, and restart.
     Restart,
+    /// There is another device, and this is the door for its driver. It is closed when the device is not there
+    /// any more. If `init` does not want it, it closes the other side. Nobody waits for an answer.
+    Found(Identity, Handle),
 }
 
 /// One of those that `init` looks after.
@@ -100,7 +104,7 @@ fn write(letter: &mut Letter, kind: u8, name: Option<Name>, numbers: &[u64]) {
 
 /// What [`write`] has written, with a 0 in the place of each number that is not there.
 fn read(letter: &Letter) -> Option<(u8, Option<Name>, [u64; MOST_NUMBERS])> {
-    let (kind, rest) = letter.bytes().split_first().filter(|_| letter.handles().is_empty())?;
+    let (kind, rest) = letter.bytes().split_first()?;
     let (name, rest) = rest.split_first_chunk::<{ Name::SIZE }>()?;
     let name = if *name == [0; Name::SIZE] { None } else { Some(Name::read(name)?) };
     let (all, []) = rest.as_chunks() else { return None };
@@ -112,6 +116,21 @@ fn read(letter: &Letter) -> Option<(u8, Option<Name>, [u64; MOST_NUMBERS])> {
     Some((*kind, name, numbers))
 }
 
+fn numbers_of(identity: Identity) -> [u64; 4] {
+    let Identity { connection, vendor, model, class } = identity;
+    [connection as u64, vendor.into(), model.into(), class.into()]
+}
+
+fn read_identity(&[connection, vendor, model, class]: &[u64; 4]) -> Option<Identity> {
+    let connection = *[Connection::Pci, Connection::Usb].get(usize::try_from(connection).ok()?)?;
+    Some(Identity {
+        connection,
+        vendor: vendor.try_into().ok()?,
+        model: model.try_into().ok()?,
+        class: class.try_into().ok()?,
+    })
+}
+
 impl Request {
     fn write(self, letter: &mut Letter) {
         match self {
@@ -120,16 +139,21 @@ impl Request {
             Self::Device(number) => write(letter, 3, None, &[number]),
             Self::Memory => write(letter, 4, None, &[]),
             Self::Restart => write(letter, 5, None, &[]),
+            Self::Found(identity, door) => {
+                write(letter, 6, None, &numbers_of(identity));
+                (letter.handles[0], letter.count) = (door, 1);
+            }
         }
     }
 
     pub fn read(letter: &Letter) -> Option<Self> {
-        Some(match read(letter)? {
-            (1, None, [number, ..]) => Self::Program(number),
-            (2, Some(name), _) => Self::End(name),
-            (3, None, [number, ..]) => Self::Device(number),
-            (4, None, _) => Self::Memory,
-            (5, None, _) => Self::Restart,
+        Some(match (read(letter)?, letter.handles()) {
+            ((1, None, [number, ..]), []) => Self::Program(number),
+            ((2, Some(name), _), []) => Self::End(name),
+            ((3, None, [number, ..]), []) => Self::Device(number),
+            ((4, None, _), []) => Self::Memory,
+            ((5, None, _), []) => Self::Restart,
+            ((6, None, [a, b, c, d, ..]), [door]) => Self::Found(read_identity(&[a, b, c, d])?, *door),
             _ => return None,
         })
     }
@@ -143,9 +167,7 @@ impl Answer {
                 let numbers = [state as u64, starts, memory, threads, limits.memory, limits.threads];
                 write(letter, 1, Some(name), &numbers);
             }
-            Self::Device(Device { identity: Identity { connection, vendor, model, class }, driver }) => {
-                write(letter, 2, driver, &[connection as u64, vendor.into(), model.into(), class.into()]);
-            }
+            Self::Device(Device { identity, driver }) => write(letter, 2, driver, &numbers_of(identity)),
             Self::Memory(Memory { all, free, programs }) => write(letter, 3, None, &[all, free, programs]),
             Self::Refused => write(letter, 4, None, &[]),
         }
@@ -160,11 +182,8 @@ impl Answer {
                 let limits = Limits { memory: limit, threads: most_threads };
                 Self::Program(Program { name, state, starts, memory, threads, limits })
             }
-            (2, driver, [connection, vendor, model, class, ..]) => {
-                let connection = *[Connection::Pci, Connection::Usb].get(connection as usize)?;
-                let (vendor, model, class) = (vendor as u16, model as u16, class as u32);
-                let identity = Identity { connection, vendor, model, class };
-                Self::Device(Device { identity, driver })
+            (2, driver, [a, b, c, d, ..]) => {
+                Self::Device(Device { identity: read_identity(&[a, b, c, d])?, driver })
             }
             (3, _, [all, free, programs, ..]) => Self::Memory(Memory { all, free, programs }),
             (4, ..) => Self::Refused,
@@ -189,7 +208,16 @@ impl Init {
         let mut letter = Letter::EMPTY;
         request.write(&mut letter);
         ask(self.0, &mut letter, after(LONGEST_WAIT)).map_err(Failure::Kernel)?;
-        Answer::read(&letter).ok_or(Failure::Refused)
+        Answer::read(&letter).filter(|_| letter.handles().is_empty()).ok_or(Failure::Refused)
+    }
+
+    /// See [`Request::Found`].
+    pub fn tell_of(&self, identity: Identity, door: Owned) -> Result<(), Error> {
+        let mut letter = Letter::EMPTY;
+        Request::Found(identity, door.get()).write(&mut letter);
+        send(self.0, &letter)?;
+        door.release();
+        Ok(())
     }
 
     /// All those that it looks after, in the order of its table.
@@ -222,8 +250,10 @@ mod tests {
 
     #[test]
     fn a_request_is_understood_at_the_other_side() {
+        let identity =
+            Identity { connection: Connection::Usb, vendor: 0xffff, model: 0x1234, class: 3 << 16 };
         let all = [Request::Program(7), Request::End(NAME), Request::Device(!0), Request::Memory];
-        for request in all.into_iter().chain([Request::Restart]) {
+        for request in all.into_iter().chain([Request::Restart, Request::Found(identity, Handle(7))]) {
             assert_eq!(Request::read(&letter(|letter| request.write(letter))), Some(request));
         }
     }
@@ -266,10 +296,19 @@ mod tests {
         assert!(!with(|letter| letter.len -= 1));
         assert!(!with(|letter| letter.len += 1));
         assert!(!with(|letter| letter.len = Letter::MAX_LEN as u32));
-        assert!(!with(|letter| letter.bytes[0] = 0) && !with(|letter| letter.bytes[0] = 6));
+        assert!(!with(|letter| letter.bytes[0] = 0) && !with(|letter| letter.bytes[0] = 7));
         assert!(!with(|letter| letter.bytes[0] = 5), "that has no name");
         assert!(!with(|letter| letter.bytes[1] = b' '));
         assert!(!with(|letter| letter.bytes[1..].fill(0)), "whom?");
+        let found = |numbers: &[u64], handles: &[Handle]| {
+            let mut letter = letter(|letter| write(letter, 6, None, numbers));
+            letter.handles[..handles.len()].copy_from_slice(handles);
+            letter.count = handles.len() as u32;
+            Request::read(&letter).is_some()
+        };
+        assert!(found(&[1, 2, 3, 4], &[Handle(5)]));
+        assert!(!found(&[1, 2, 3, 4], &[]) && !found(&[1, 2, 3, 4], &[Handle(5), Handle(7)]));
+        assert!(!found(&[2, 2, 3, 4], &[Handle(5)]) && !found(&[1, 1 << 16, 3, 4], &[Handle(5)]));
         let strange = letter(|letter| write(letter, 1, Some(NAME), &[4]));
         assert_eq!(Answer::read(&strange), None, "there is no such state");
         let long = letter(|letter| write(letter, 1, None, &[4; MOST_NUMBERS + 1]));

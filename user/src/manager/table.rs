@@ -29,6 +29,9 @@ pub struct Entry {
     pub starts_programs: bool,
     /// Whether it can ask what is running, end it, and restart the computer: see [`super::requests`].
     pub asks_init: bool,
+    /// Whether it finds devices behind the one that it drives. It tells `init`, which looks for who drives them
+    /// in this table (docs/adr/0018).
+    pub finds_devices: bool,
     /// The devices that it drives: there is one program for each, and none if there are not any. If several
     /// know the same device, it is for the first one in the table. See [`super::drivers`].
     pub drives: Option<Which>,
@@ -48,6 +51,7 @@ impl Entry {
             writes_log: false,
             starts_programs: false,
             asks_init: false,
+            finds_devices: false,
             drives: None,
             limits: Limits { memory: 4 << 20, threads: 4 },
         }
@@ -55,7 +59,8 @@ impl Entry {
 
     /// How many things it gets, besides what every program has. A device or the archive may be missing.
     fn given(&self) -> usize {
-        let others = [self.writes_log, self.starts_programs, self.asks_init, self.drives.is_some()];
+        let has_init = self.asks_init || self.finds_devices;
+        let others = [self.writes_log, self.starts_programs, has_init, self.drives.is_some()];
         self.uses.len() + others.into_iter().filter(|is_given| *is_given).count()
     }
 }

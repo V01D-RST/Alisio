@@ -6,8 +6,28 @@
 
 use core::cell::Cell;
 use core::future::poll_fn;
+use core::mem::MaybeUninit;
 use core::pin::Pin;
+use core::slice;
 use core::task::{Context, Poll, Waker};
+
+/// Puts that many tasks there, because they are too big for the stack of a program. There must be room for
+/// them. They stay until the program ends, and nobody else can ever have that memory.
+pub fn place_all<'a, T: 'a>(
+    room: &'static mut [MaybeUninit<u64>],
+    count: usize,
+    task: impl Fn() -> T,
+) -> Pin<&'a mut [T]> {
+    assert!(align_of::<T>() <= align_of::<u64>());
+    assert!(count * size_of::<T>() <= size_of_val(room), "they need {} bytes each", size_of::<T>());
+    let first = room.as_mut_ptr().cast::<T>();
+    for index in 0..count {
+        // SAFETY: there is room, as this has just seen, and nobody else uses it.
+        unsafe { first.add(index).write(task()) };
+    }
+    // SAFETY: they are there now, and `room` is never used again: neither to move them, nor for anything else.
+    unsafe { Pin::new_unchecked(slice::from_raw_parts_mut(first, count)) }
+}
 
 /// What the tasks need to wait.
 #[derive(Debug, Default)]
@@ -126,6 +146,27 @@ mod tests {
         value.set(2);
         turns.run(tasks.as_mut(), || 0);
         assert_eq!(log.take(), [2, 1, 0], "all in the same turn");
+    }
+
+    #[test]
+    fn they_can_be_anywhere_if_they_fit() {
+        let (turns, count) = (Turns::default(), Cell::new(0));
+        let task = || async {
+            let big = [turns.now(); 100];
+            turns.until(|| (count.get() > 0).then_some(())).await;
+            count.set(count.get() + big[count.get() as usize]);
+            turns.until(|| None::<()>).await;
+        };
+        let size = size_of_val(&task()).div_ceil(8);
+        let room = |len| vec![MaybeUninit::uninit(); len].leak();
+        let mut tasks = place_all(room(3 * size), 3, task);
+        turns.run(tasks.as_mut(), || 7);
+        assert_eq!(count.get(), 0);
+        count.set(1);
+        turns.run(tasks.as_mut(), || 7);
+        assert_eq!(count.get(), 1 + 3 * 7);
+        let too_many = || _ = place_all(room(3 * size - 1), 3, task);
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(too_many)).expect_err("they do not fit");
     }
 
     #[test]

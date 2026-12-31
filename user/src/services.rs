@@ -3,7 +3,7 @@
 use alisio_abi::program::built_in;
 
 use crate::birth::LOG_SERVICE;
-use crate::console::{CONSOLE, KEYBOARD};
+use crate::console::{CONSOLE, KEYBOARD, USB_KEYBOARD};
 use crate::devices::Which;
 use crate::manager::table::{Entry, Kind};
 use crate::names::Name;
@@ -11,6 +11,12 @@ use crate::programs::Limits;
 
 /// Where somebody asks for what they want.
 pub const SHELL: Name = Name::new("shell");
+/// Who takes care of a USB controller. Nobody uses this name: who drives what it finds gets a door of its own.
+const USB: Name = Name::new("usb");
+/// The code of those that are as this program expects (xHCI, section 5.2.2).
+const USB_CONTROLLER: Which = Which::Class(0x0c_0330);
+/// The keyboards that any firmware understands (HID 1.11, sections 4.1 to 4.3).
+const SIMPLE_KEYBOARD: Which = Which::Interface(0x03_0101);
 
 pub const TABLE: &[Entry] = &[
     Entry { writes_log: true, ..Entry::service(LOG_SERVICE, "log", &[]) },
@@ -21,6 +27,11 @@ pub const TABLE: &[Entry] = &[
     Entry {
         drives: Some(Which::Model { vendor: built_in::VENDOR, model: built_in::KEYBOARD }),
         ..Entry::service(KEYBOARD, "keyboard", &[LOG_SERVICE, CONSOLE])
+    },
+    Entry { finds_devices: true, drives: Some(USB_CONTROLLER), ..Entry::service(USB, "usb", &[LOG_SERVICE]) },
+    Entry {
+        drives: Some(SIMPLE_KEYBOARD),
+        ..Entry::service(USB_KEYBOARD, "usb-keyboard", &[LOG_SERVICE, CONSOLE])
     },
     Entry {
         kind: Kind::Session,
