@@ -9,6 +9,8 @@ use std::path::Path;
 use std::process::Command;
 
 pub const IMAGE_SIZE: u64 = 64 * 1024 * 1024;
+/// That of all the images for people.
+pub const IDENTITY: u16 = 1;
 
 const SECTOR: usize = 512;
 const TOTAL_SECTORS: u64 = IMAGE_SIZE / SECTOR as u64;
@@ -19,11 +21,16 @@ const GPT_ENTRY_SECTORS: u64 = 32;
 /// The backup entries and header take the last 33 sectors.
 const PARTITION_END: u64 = TOTAL_SECTORS - GPT_ENTRY_SECTORS - 1;
 
-/// Writes a disk image holding `files`, given as (`/DIR/NAME.EXT`, contents).
-/// Names must be upper-case 8.3.
-pub fn write(path: &Path, files: &[(&str, &[u8])]) -> Result<(), String> {
+/// Where the system saves its log each time that it starts. It never makes a directory longer, so this one has
+/// room for all from the start (docs/adr/0019).
+pub const LOGS: &str = "/ALISIO/LOGS/";
+const LOG_CLUSTERS: usize = 63;
+
+/// Writes a disk image holding `files`, given as (`/DIR/NAME.EXT`, contents), and [`LOGS`], which is empty.
+/// Names must be upper-case 8.3. Those with the same `identity` say that they are the same one.
+pub fn write(path: &Path, identity: u16, files: &[(&str, &[u8])]) -> Result<(), String> {
     let partition = fat32(files)?;
-    let entries = gpt_entries();
+    let entries = gpt_entries(identity);
     let mut head = protective_mbr();
     head.extend(gpt_header(1, TOTAL_SECTORS - 1, 2, &entries));
     head.extend(&entries);
@@ -52,12 +59,26 @@ pub fn enlarge(disk: &Path) -> Result<(), String> {
     store().map_err(|e| format!("{}: {e}", disk.display()))
 }
 
-/// Checks what a machine did to a disk that held `before`: `added` lists the files that must
-/// have appeared, with texts they must contain. Anything else must be as it was.
-pub fn check_changes(disk: &Path, before: &[u8], added: &[(&str, &[&str])]) -> Result<(), String> {
+/// What a machine has to do to a disk. Anything else must be as it was.
+#[derive(Clone, Copy, Default)]
+pub struct Changes<'a> {
+    /// Files that must have appeared, with texts they must contain.
+    pub added: &'a [(&'a str, &'a [&'a str])],
+    /// The same for what is in [`LOGS`], in order. There can be others after them: a machine can be stopped at
+    /// any moment.
+    pub logs: Option<&'a [&'a [&'a str]]>,
+    /// All that the machine said, if it is known. What it saves has to be a part of it.
+    pub output: Option<&'a str>,
+}
+
+/// Checks what a machine did to a disk that held `before`.
+pub fn check_changes(disk: &Path, before: &[u8], changes: &Changes) -> Result<(), String> {
     let after = std::fs::read(disk).map_err(|e| format!("{}: {e}", disk.display()))?;
-    if added.is_empty() {
-        return if after == before { Ok(()) } else { Err("the disk was changed".into()) };
+    if after == before && changes.added.is_empty() && changes.logs.is_none_or(<[_]>::is_empty) {
+        return Ok(());
+    }
+    if changes.added.is_empty() && changes.logs.is_none() {
+        return Err("the disk was changed".into());
     }
     let partition = PARTITION_START as usize * SECTOR..PARTITION_END as usize * SECTOR;
     if after.len() != before.len()
@@ -70,14 +91,14 @@ pub fn check_changes(disk: &Path, before: &[u8], added: &[(&str, &[&str])]) -> R
     let store = |path: &Path, bytes: &[u8]| std::fs::write(path, bytes).map_err(|e| e.to_string());
     store(&old, &before[partition.clone()])?;
     store(&new, &after[partition])?;
-    let result = check_files(&old, &new, added);
+    let result = check_files(&old, &new, changes);
     let _ = std::fs::remove_file(&old);
     let _ = std::fs::remove_file(&new);
     result
 }
 
-fn check_files(old: &Path, new: &Path, added: &[(&str, &[&str])]) -> Result<(), String> {
-    tool("fsck.fat", &["-n".as_ref(), new.as_ref()])?;
+fn check_files(old: &Path, new: &Path, changes: &Changes) -> Result<(), String> {
+    let complaints = tool("fsck.fat", &["-n".as_ref(), new.as_ref()]).err();
     let list = |partition: &Path| -> Result<Vec<String>, String> {
         let names = tool("mdir", &["-/".as_ref(), "-b".as_ref(), "-i".as_ref(), partition.as_ref()])?;
         let mut names: Vec<_> = String::from_utf8_lossy(&names).lines().map(String::from).collect();
@@ -88,9 +109,15 @@ fn check_files(old: &Path, new: &Path, added: &[(&str, &[&str])]) -> Result<(), 
         |partition: &Path, name: &str| tool("mtype", &["-i".as_ref(), partition.as_ref(), name.as_ref()]);
     let kept = list(old)?;
     let mut expected = kept.clone();
-    expected.extend(added.iter().map(|(name, _)| format!("::{name}")));
+    expected.extend(changes.added.iter().map(|(name, _)| format!("::{name}")));
+    let all = list(new)?;
+    let count = all.iter().filter(|name| name.contains(LOGS) && !name.ends_with(LOGS)).count();
+    let needed = changes.logs.map_or(0, <[_]>::len);
+    let count = if changes.logs.is_some() { count.max(needed) } else { 0 };
+    let logs: Vec<_> = (1..=count).map(|number| format!("{LOGS}LOG{number:03}.TXT")).collect();
+    expected.extend(logs.iter().map(|name| format!("::{name}")));
     expected.sort();
-    let found = list(new)?;
+    let found = all;
     if found != expected {
         return Err(format!("files on the disk: {found:?}, expected {expected:?}"));
     }
@@ -99,14 +126,73 @@ fn check_files(old: &Path, new: &Path, added: &[(&str, &[&str])]) -> Result<(), 
             return Err(format!("{name} was changed"));
         }
     }
-    for (name, texts) in added {
+    let mut contents_of_logs = Vec::new();
+    let needed = changes.logs.into_iter().flatten().copied().chain(std::iter::repeat(&[][..]));
+    let logs = logs.iter().map(|name| (&**name, true)).zip(needed);
+    for ((name, is_log), texts) in
+        changes.added.iter().map(|(name, texts)| ((*name, false), *texts)).chain(logs)
+    {
         let contents = read(new, &format!("::{name}"))?;
         let contents = String::from_utf8_lossy(&contents);
         if let Some(text) = texts.iter().find(|t| !contents.contains(**t)) {
             return Err(format!("{name} does not contain {text:?}:\n{contents}"));
         }
+        if is_log && changes.output.is_some_and(|output| !is_part(&contents, output)) {
+            return Err(format!("{name} has something that the machine did not say:\n{contents}"));
+        }
+        if is_log {
+            contents_of_logs.push(contents.into_owned());
+        }
     }
-    Ok(())
+    let can_complain = changes.logs.is_some() && was_stopped(&contents_of_logs, changes.output);
+    match complaints {
+        Some(complaints) if !(can_complain && is_harmless(&complaints)) => Err(complaints),
+        _ => Ok(()),
+    }
+}
+
+/// Whether what saves the log could be stopped before it had done all. These are all the files that it made:
+/// it makes one each time that it starts, but it can have used the disk before there is any.
+fn was_stopped(logs: &[String], output: Option<&str>) -> bool {
+    let starts = output.map(|output| output.matches("init: log-saver drives ").count());
+    starts != Some(logs.len()) || logs.iter().any(|log| !log.contains(END_OF_LOG))
+}
+
+/// The last thing in a log, if the machine was not stopped before.
+const END_OF_LOG: &str = "this is the last thing that is saved here";
+
+/// Whether something saved is what the machine said since some moment. If somebody stopped it, nobody has heard
+/// the last part.
+fn is_part(saved: &str, output: &str) -> bool {
+    let output = output.replace("\r\n", "\n");
+    let Some(first) = saved.lines().next() else { return false };
+    output.match_indices(first).map(|(at, _)| &output[at..]).any(|rest| {
+        let len = rest.len().min(saved.len());
+        rest.as_bytes()[..len] == saved.as_bytes()[..len]
+    })
+}
+
+/// Whether all that `fsck.fat` says is what there can be if a machine was stopped while it was saving: clusters
+/// that are of nobody yet, or that a log already has but does not say.
+fn is_harmless(complaints: &str) -> bool {
+    const HARMLESS: [&str; 8] = [
+        "fsck.fat: fsck.fat ",
+        "FATs differ but appear to be intact.",
+        "  Using first FAT.",
+        "Reclaimed ",
+        "/ALISIO/LOGS/LOG",
+        "  File size is ",
+        "  Truncating file to ",
+        "Leaving filesystem unchanged.",
+    ];
+    let mut lines = complaints.lines().filter(|line| !line.is_empty()).collect::<Vec<_>>();
+    // How many files there are.
+    let last = lines.pop();
+    last.is_some_and(|line| line.ends_with(" clusters"))
+        && lines.iter().all(|line| {
+            HARMLESS.iter().any(|start| line.starts_with(start))
+                || line.starts_with("Free cluster summary uninit")
+        })
 }
 
 /// Output of an independent tool that reads our disks.
@@ -148,10 +234,10 @@ fn protective_mbr() -> Vec<u8> {
     mbr
 }
 
-fn gpt_entries() -> Vec<u8> {
+fn gpt_entries(identity: u16) -> Vec<u8> {
     let system_partition = guid(0xc12a7328, 0xf81f, 0x11d2, [0xba, 0x4b, 0x00, 0xa0, 0xc9, 0x3e, 0xc9, 0x3b]);
     // Arbitrary but fixed, to keep the output reproducible.
-    let unique = guid(0xa1151001, 0x0001, 0x4000, *b"\x80ALISIO\0");
+    let unique = guid(0xa1151001, identity, 0x4000, *b"\x80ALISIO\0");
     let mut entries = vec![0; GPT_ENTRY_SECTORS as usize * SECTOR];
     put(&mut entries, 0, &system_partition);
     put(&mut entries, 16, &unique);
@@ -249,9 +335,12 @@ impl Volume {
                 let first = self.add(contents);
                 entries.extend(directory_entry(short_name(name)?, ARCHIVE, first, contents.len() as u32));
             } else {
-                let child = self.add(&[0; SECTOR]);
-                let inside: Vec<_> =
+                let mut inside: Vec<_> =
                     files.iter().filter(|(p, _)| p[0] == name).map(|(p, c)| (p[1..].to_vec(), *c)).collect();
+                // The path of a directory ends like this.
+                let is_empty = inside.iter().all(|(path, _)| path[0].is_empty());
+                let child = self.add(&vec![0; if is_empty { LOG_CLUSTERS * SECTOR } else { SECTOR }]);
+                inside.retain(|(path, _)| !path[0].is_empty() || path.len() > 1);
                 self.fill_directory(child, Some(own), &inside)?;
                 entries.extend(directory_entry(short_name(name)?, DIRECTORY, child, 0));
             }
@@ -267,7 +356,7 @@ impl Volume {
 /// Partition contents, without the zeros after the last used cluster.
 fn fat32(files: &[(&str, &[u8])]) -> Result<Vec<u8>, String> {
     let mut parsed = Vec::new();
-    for (path, contents) in files {
+    for (path, contents) in files.iter().chain([&(LOGS, &[][..])]) {
         let relative = path.strip_prefix('/').ok_or_else(|| format!("{path}: must start with /"))?;
         parsed.push((relative.split('/').collect::<Vec<_>>(), *contents));
     }
@@ -390,7 +479,7 @@ mod tests {
             ("/ALISIO/CMDLINE.TXT", b"test=x"),
             ("/ALISIO/EMPTY.TXT", b""),
         ];
-        write(&disk, &files).unwrap();
+        write(&disk, IDENTITY, &files).unwrap();
         assert_eq!(std::fs::metadata(&disk).unwrap().len(), IMAGE_SIZE);
 
         let (ok, text) = run("sgdisk", &["--verify", disk.to_str().unwrap()]);
@@ -409,14 +498,69 @@ mod tests {
             assert!(ok, "{name}: {text}");
             assert_eq!(std::fs::read(&back).unwrap(), contents, "{name}");
         }
+        // The directory for the logs has room for all of them: no other cluster is used.
+        let table = |part: &Path| std::fs::read(part).unwrap()[..1024 * 1024].to_vec();
+        let before = table(&part);
+        let names: Vec<_> = (1..=999).map(|number| dir.join(format!("LOG{number:03}.TXT"))).collect();
+        names.iter().for_each(|name| std::fs::write(name, "").unwrap());
+        let sources: Vec<_> = names.iter().map(|name| name.to_str().unwrap()).collect();
+        let place = ["::/ALISIO/LOGS/"];
+        let (ok, text) = run("mcopy", &[&["-i", part.to_str().unwrap()], &sources[..], &place].concat());
+        assert!(ok, "{text}");
+        let (_, text) = run("mdir", &["-b", "-i", part.to_str().unwrap(), place[0]]);
+        assert_eq!(text.lines().count(), 999, "{text}");
+        assert!(table(&part)[512 * 8..] == before[512 * 8..]);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn only_what_a_machine_leaves_when_it_is_stopped_is_harmless() {
+        let complain =
+            |text: &str| is_harmless(&format!("fsck.fat: fsck.fat 4.2\n{text}\na: 1 files, 7/8 clusters"));
+        assert!(complain("Reclaimed 2 unused clusters (1024 bytes).\n\nLeaving filesystem unchanged."));
+        assert!(complain("FATs differ but appear to be intact.\n  Using first FAT."));
+        let size = "  File size is 3000 bytes, cluster chain length is > 3072 bytes.\n  Truncating file to 3000 bytes.";
+        assert!(complain(&format!("/ALISIO/LOGS/LOG001.TXT\n{size}")));
+        assert!(!complain(&format!("/ALISIO/KERNEL.ELF\n{size}")));
+        assert!(!complain("  File name is not valid."));
+        assert!(!is_harmless("fsck.fat: not found"));
+    }
+
+    #[test]
+    fn whoever_saves_a_log_can_be_stopped_before_there_is_a_file() {
+        let whole = format!("one\nlog-saver: {END_OF_LOG}\n");
+        let cut = "one\ntw".to_string();
+        let started = |times| "init: log-saver drives partition 1\n".repeat(times);
+        for (logs, times, expected) in [
+            (vec![], 0, false),
+            (vec![], 1, true),
+            (vec![whole.clone()], 1, false),
+            (vec![whole.clone()], 2, true),
+            (vec![cut.clone()], 1, true),
+            (vec![cut, whole.clone()], 2, true),
+            (vec![whole.clone(), whole.clone()], 2, false),
+        ] {
+            assert_eq!(was_stopped(&logs, Some(&started(times))), expected, "{logs:?}, {times}");
+        }
+        assert!(was_stopped(&[whole], None), "nobody knows");
+    }
+
+    #[test]
+    fn what_is_saved_is_what_was_said() {
+        let output = "Loader\r\nAlisio 1\r\none\r\nLoader\r\nAlisio 1\r\ntwo\r\nthr";
+        for saved in ["Alisio 1\none\n", "Alisio 1\ntwo\n", "Alisio 1\ntwo\nthree\n", "one\nLoader\n"] {
+            assert!(is_part(saved, output), "{saved}");
+        }
+        for saved in ["", "Alisio 2\n", "Alisio 1\none\ntwo\n", "Alisio 1\nthree\n"] {
+            assert!(!is_part(saved, output), "{saved}");
+        }
     }
 
     #[test]
     fn names_that_fat_cannot_store_directly_are_refused() {
         let path = std::env::temp_dir().join(format!("alisio-bad-{}.img", std::process::id()));
         for name in ["/kernel.elf", "/TOOLONGNAME.ELF", "/A.LONG", "NOSLASH", "/A//B"] {
-            assert!(write(&path, &[(name, b"x")]).is_err(), "{name}");
+            assert!(write(&path, IDENTITY, &[(name, b"x")]).is_err(), "{name}");
         }
         assert!(!path.exists());
     }

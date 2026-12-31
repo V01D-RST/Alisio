@@ -5,6 +5,7 @@ use alisio_abi::program::built_in;
 use crate::birth::LOG_SERVICE;
 use crate::console::{CONSOLE, KEYBOARD, USB_KEYBOARD};
 use crate::devices::Which;
+use crate::log::follow::LOG_SAVER;
 use crate::manager::table::{Entry, Kind};
 use crate::names::Name;
 use crate::programs::Limits;
@@ -42,6 +43,8 @@ pub const TABLE: &[Entry] = &[
         drives: Some(USB_DISK),
         ..Entry::service(USB_STORAGE, "usb-storage", &[LOG_SERVICE])
     },
+    // The only one that can write in a disk, and only there.
+    Entry { drives: Some(Which::BootPartition), ..Entry::service(LOG_SAVER, "log-saver", &[LOG_SERVICE]) },
     Entry {
         kind: Kind::Session,
         starts_programs: true,

@@ -342,6 +342,8 @@ pub struct Hardware<'a> {
     pub has_keyboard: bool,
     /// An NVMe disk to leave alone.
     pub other_disk: Option<&'a Path>,
+    /// More USB drives: `stick1`, `stick2`... Nobody connects them but some of the devices, or a command.
+    pub sticks: &'a [PathBuf],
     /// Whether the machine may restart; otherwise that ends it.
     pub restarts: bool,
 }
@@ -375,17 +377,21 @@ pub fn machine(image: &Path, variables: &Path, hardware: &Hardware) -> Result<Co
     qemu.arg("-drive")
         .arg(format!("if=pflash,format=raw,readonly=on,file={}", code.display()))
         .arg("-drive")
-        .arg(format!("if=pflash,format=raw,file={}", variables.display()))
-        .arg("-drive")
-        .arg(format!(
-            "if=none,id=system,format=raw,readonly={},file={}",
-            if hardware.drive == Drive::WriteProtectedUsb { "on" } else { "off" },
-            image.display()
+        .arg(format!("if=pflash,format=raw,file={}", variables.display()));
+    let is_protected = hardware.drive == Drive::WriteProtectedUsb;
+    let sticks = hardware.sticks.iter().zip(1..).map(|(path, number)| (format!("stick{number}"), &**path));
+    for (name, path) in [("system".into(), image)].into_iter().chain(sticks) {
+        let read_only = if is_protected { "on" } else { "off" };
+        // Unlike with `-drive`, it is still there if somebody disconnects the device, to connect it again.
+        qemu.arg("-blockdev").arg(format!(
+            "driver=raw,node-name={name},read-only={read_only},file.driver=file,file.filename={}",
+            path.display()
         ));
+    }
     match hardware.drive {
         Drive::Usb | Drive::LargerUsb | Drive::WriteProtectedUsb => {
             qemu.args(["-device", "qemu-xhci"])
-                .args(["-device", "usb-storage,drive=system,removable=on,bootindex=0"]);
+                .args(["-device", "usb-storage,id=start,drive=system,removable=on,bootindex=0"]);
         }
         Drive::Internal => {
             qemu.args(["-device", "ide-hd,drive=system,bootindex=0"]);

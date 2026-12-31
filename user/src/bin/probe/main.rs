@@ -23,6 +23,7 @@ mod built_in;
 mod clones;
 mod console;
 mod devices;
+mod disks;
 mod drivers;
 mod edu;
 mod failures;

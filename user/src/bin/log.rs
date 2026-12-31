@@ -1,5 +1,5 @@
 //! The service of the log: writes in that of the kernel what the other programs say, with the name of who
-//! says it, and gives it to the console. It is not saved anywhere else yet.
+//! says it, and gives it to the console and to whoever saves it.
 #![no_std]
 #![no_main]
 

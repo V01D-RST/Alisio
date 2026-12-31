@@ -1,12 +1,13 @@
 //! What must happen when the system boots in different situations.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::slice;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::build::{self, Artifacts};
+use crate::image::Changes;
 use crate::qemu::{self, Display, Drive, End, Hardware, MonitorSocket, Watch};
 use crate::screen::Picture;
 use crate::{codes, image, keyboard, screen};
@@ -73,6 +74,11 @@ struct Scenario {
     /// Files that must appear on the drive, and texts in them. Everything else on it must
     /// stay the same, byte by byte if there are no new files.
     new_files: &'static [(&'static str, &'static [&'static str])],
+    /// The same for the log that the system saves each time that it starts. There can be more. If there is nothing
+    /// here, the first program is not `init` or the drive is not for that, nobody can save it.
+    logs: Option<&'static [&'static [&'static str]]>,
+    /// More drives with the system, for a device that uses `stick1`, `stick2`... They must stay the same.
+    sticks: &'static [Stick],
 }
 
 /// Keys to press every time a text appears in the serial port, or the first time on the screen if there is no
@@ -115,6 +121,14 @@ enum Others {
     NoMeasure,
 }
 
+/// Another drive with a system that is just the same.
+#[derive(Clone, Copy)]
+enum Stick {
+    /// Also what says which one it is.
+    Twin,
+    Other,
+}
+
 const BOOT: Scenario = Scenario {
     name: "boots and reports success",
     cmdline: "",
@@ -146,7 +160,7 @@ const BOOT: Scenario = Scenario {
         "protection: ",
         "measured: firmware ",
         "init: hello from outside the kernel",
-        "init: starting log console keyboard usb usb-keyboard usb-storage shell",
+        "init: starting log console keyboard usb usb-keyboard usb-storage log-saver shell",
         "shell: ready",
         "shell/measure: measured: call ",
         " ns, guest call ",
@@ -168,6 +182,8 @@ const BOOT: Scenario = Scenario {
     output_when_emulated: &[],
     seen: &[],
     new_files: &[],
+    logs: Some(&[]),
+    sticks: &[],
 };
 
 /// The kernel must stop and explain why, instead of resetting the machine.
@@ -350,7 +366,7 @@ const SAVED_REPORT: &[&str] = &[
 const SAVED_LOG: &[&str] = &[
     "Alisio kernel",
     "MiB usable",
-    "init: starting log console keyboard usb usb-keyboard usb-storage shell",
+    "init: starting log console keyboard usb usb-keyboard usb-storage log-saver shell",
     "shell/measure: measured: full switch ",
     "measured: thread lock ",
     ENDED_WELL,
@@ -476,6 +492,23 @@ const USB_DRIVER_THAT_LIES: Scenario = Scenario {
         ENDED_WELL,
     ],
     never: &["did not end in time", "does not work", WRONG_USB],
+    ..PROGRAM
+};
+
+/// It drives the USB drive from which this starts, which has to end as it was.
+const DOORS_OF_A_PARTITION: Scenario = Scenario {
+    name: "a program only can write in a partition through the door that is for that, and nowhere else",
+    cmdline: "test=program-disks",
+    output: &[
+        ": a disk of 64 MiB, with 1 partition",
+        "owner: self-test: nobody writes through a door that is only for reading",
+        "owner: self-test: nobody goes out of a partition",
+        "owner: self-test: what a client leaves behind is for the next one",
+        "probe: self-test: nothing was left of the services",
+        "self-test: services left nothing behind",
+        ENDED_WELL,
+    ],
+    never: &["did not end in time", "does not work", "the disk fails", "owner ended with code 1", WRONG_USB],
     ..PROGRAM
 };
 
@@ -640,7 +673,7 @@ const USB_FROM_THE_START: Scenario = Scenario {
         ("\n0627:0001  USB: teclado ", "dispositivos{ret}"),
     ],
     output: &[
-        "\n46f4:0001  USB: memoria o disco                        nadie",
+        "\n46f4:0001  USB: memoria o disco                        usb-storage",
         "\n0627:0001  USB: teclado                                usb-keyboard",
         "\n0627:0001  USB: teclas, luces o mandos                 nadie",
         "\n0627:0001  USB: ratón                                  nadie",
@@ -678,6 +711,159 @@ const USB_THAT_COMES_AND_GOES: Scenario = Scenario {
     ],
     output: &["init: shell wants the computer to restart", "init: everything has ended", ENDED_WELL],
     never: &["failed", "did not end in time", WRONG_USB],
+    ..BOOT
+};
+
+const IS_SAVED: &str = "log-saver: the log is saved in \\ALISIO\\LOGS\\LOG001.TXT";
+const IS_SAVED_AGAIN: &str = "log-saver: the log is saved in \\ALISIO\\LOGS\\LOG002.TXT";
+
+/// What there is already in the file the first time that something is saved.
+const FROM_THE_START: &[&str] = &[
+    "Alisio kernel",
+    "MiB usable",
+    "init: starting log console keyboard usb usb-keyboard usb-storage log-saver shell",
+    ": a disk of 64 MiB, with 1 partition",
+    "init: this started from partition 1 of usb-storage",
+];
+
+/// Nobody asks it to end: somebody stops the machine as soon as it says that.
+const LOG_WITHOUT_RESTARTING: Scenario = Scenario {
+    name: "the log is saved on the USB drive while the system works",
+    typed: &[],
+    end: End::TextSeen,
+    output: &[IS_SAVED],
+    logs: Some(&[FROM_THE_START]),
+    ..BOOT
+};
+
+const LOG_UNTIL_THE_END: Scenario = Scenario {
+    name: "when the system ends in order, all is saved until then",
+    typed: &[],
+    steps: &[(IS_SAVED, "medir{ret}"), ("shell: measure ended with code 0", "reiniciar{ret}")],
+    output: &[IS_SAVED, "init: everything has ended", ENDED_WELL],
+    logs: Some(&[&[
+        "Alisio kernel",
+        "shell/measure: measured: full switch ",
+        "init: shell wants the computer to restart",
+        "log-saver: this is the last thing that is saved here",
+    ]]),
+    ..BOOT
+};
+
+const LOGS_OF_SEVERAL_STARTS: Scenario = Scenario {
+    name: "each start has its own log, also if who saves it or who drives the disk fails",
+    kernel: Kernel::Release,
+    restarts: true,
+    typed: &[],
+    steps: &[
+        (IS_SAVED, "reiniciar{ret}"),
+        (IS_SAVED_AGAIN, "terminar usb-storage{ret}"),
+        ("log-saver: the log is saved in \\ALISIO\\LOGS\\LOG003.TXT", "terminar log-saver{ret}"),
+    ],
+    end: End::TextSeen,
+    stop_after: &["log-saver: the log is saved in \\ALISIO\\LOGS\\LOG004.TXT"],
+    output: &[
+        "init: shell ends usb-storage, so it starts again",
+        "init: shell ends log-saver, so it starts again",
+    ],
+    never: &["does not work", "failed", "fails", "did not end in time", WRONG_USB],
+    logs: Some(&[
+        &[
+            "init: shell wants the computer to restart",
+            "log-saver: this is the last thing that is saved here",
+        ],
+        FROM_THE_START,
+        &["Alisio kernel", "init: shell ends usb-storage, so it starts again"],
+        &["Alisio kernel", "init: shell ends log-saver, so it starts again"],
+    ]),
+    ..BOOT
+};
+
+/// The others have the same files inside, and their own identity.
+const LOG_WITH_ANOTHER_DRIVE: Scenario = Scenario {
+    name: "only the USB drive from which this started can be written, and not another one with a system",
+    sticks: &[Stick::Other, Stick::Other],
+    devices: &["usb-storage,drive=stick1,port=2", "usb-hub,port=3", "usb-storage,drive=stick2,port=3.1"],
+    typed: &[],
+    steps: &[
+        (IS_SAVED, "medir{ret}"),
+        ("shell: measure ended with code 0", "terminar log-saver{ret}"),
+        (IS_SAVED_AGAIN, "reiniciar{ret}"),
+    ],
+    output: &[
+        "usb-storage-2: a disk of 64 MiB, with 1 partition",
+        "usb-storage-3: a disk of 64 MiB, with 1 partition",
+        "init: everything has ended",
+        ENDED_WELL,
+    ],
+    logs: Some(&[FROM_THE_START, &["init: shell ends log-saver, so it starts again"]]),
+    ..BOOT
+};
+
+const TWO_EQUAL_DRIVES: Scenario = Scenario {
+    name: "if there are two USB drives that are the same, nobody writes in any of them",
+    sticks: &[Stick::Twin],
+    devices: &["usb-storage,drive=stick1,port=4"],
+    typed: &[],
+    steps: &[
+        (
+            "init: nobody can write in any partition: there are several like the one from which this started",
+            "medir{ret}",
+        ),
+        ("shell: measure ended with code 0", "reiniciar{ret}"),
+    ],
+    output: &["usb-storage-2: a disk of 64 MiB, with 1 partition", "init: everything has ended", ENDED_WELL],
+    never: &["init: log-saver drives", "did not end in time", WRONG_USB],
+    logs: None,
+    ..BOOT
+};
+
+/// It has the same as the first one, but it was not there when the computer started.
+const DRIVES_THAT_COME_LATER: Scenario = Scenario {
+    name: "nobody writes in a USB drive that somebody connects later, even if it is the same or it was the first one",
+    sticks: &[Stick::Twin],
+    typed: &[],
+    steps: &[
+        (IS_SAVED, "{device_add usb-storage,drive=stick1,port=3}"),
+        ("usb-storage-2: a disk of 64 MiB, with 1 partition", "{device_del start}"),
+        (
+            "init: nobody can write any more: the disk from which this started is not there any more",
+            "{device_add usb-storage,drive=system,port=4}",
+        ),
+        (": a disk of 64 MiB, with 1 partition", "medir{ret}"),
+        ("shell: measure ended with code 0", "reiniciar{ret}"),
+    ],
+    output: &["init: everything has ended", ENDED_WELL],
+    never: &["LOG002.TXT", "failed", "did not end in time", WRONG_USB],
+    logs: Some(&[FROM_THE_START]),
+    ..BOOT
+};
+
+const LOG_ON_A_PROTECTED_DRIVE: Scenario = Scenario {
+    name: "the system works although nobody can write in its USB drive",
+    drive: Drive::WriteProtectedUsb,
+    typed: &[],
+    steps: &[
+        ("log-saver: nothing else of the log is saved: nobody can write in the disk", "medir{ret}"),
+        ("shell: measure ended with code 0", "reiniciar{ret}"),
+    ],
+    output: &["init: everything has ended", ENDED_WELL],
+    never: &["log-saver: the log is saved", "failed", "did not end in time", WRONG_USB],
+    ..BOOT
+};
+
+const SYSTEM_ON_AN_INTERNAL_DISK: Scenario = Scenario {
+    name: "nobody writes in a USB drive if this did not start from it",
+    drive: Drive::Internal,
+    sticks: &[Stick::Twin],
+    devices: &["qemu-xhci", "usb-storage,drive=stick1"],
+    typed: &[],
+    steps: &[
+        ("init: nobody can write in any partition: this did not start from a USB disk", "medir{ret}"),
+        ("shell: measure ended with code 0", "reiniciar{ret}"),
+    ],
+    output: &["usb-storage: a disk of 64 MiB, with 1 partition", "init: everything has ended", ENDED_WELL],
+    never: &["init: log-saver drives", "did not end in time", WRONG_USB],
     ..BOOT
 };
 
@@ -764,12 +950,21 @@ const SCENARIOS: &[Scenario] = &[
         ..USB_THAT_COMES_AND_GOES
     },
     USB_FROM_THE_START,
+    LOG_WITHOUT_RESTARTING,
+    LOG_UNTIL_THE_END,
+    LOGS_OF_SEVERAL_STARTS,
+    LOG_WITH_ANOTHER_DRIVE,
+    TWO_EQUAL_DRIVES,
+    DRIVES_THAT_COME_LATER,
+    LOG_ON_A_PROTECTED_DRIVE,
+    SYSTEM_ON_AN_INTERNAL_DISK,
     USB_DRIVER_THAT_LIES,
     Scenario {
         name: "a driver only can do what is of its USB device, with one CPU",
         cpus: "1",
         ..USB_DRIVER_THAT_LIES
     },
+    DOORS_OF_A_PARTITION,
     Scenario { name: "boots with memory above 4 GiB", memory_mib: 6144, output: &["memory: 6"], ..BOOT },
     Scenario {
         name: "a kernel panic is reported as failure",
@@ -2063,7 +2258,10 @@ fn run(scenario: &Scenario, artifacts: &Artifacts, release: &Artifacts) -> Resul
         Others::NoMeasure => Some(artifacts.others_with(None)),
     };
     let others = others.as_deref();
-    write_image(&disk, &artifacts.loader, kernel, [program, others], scenario.cmdline)?;
+    let write = |disk: &Path, identity| {
+        write_image(disk, identity, &artifacts.loader, kernel, [program, others], scenario.cmdline)
+    };
+    write(&disk, image::IDENTITY)?;
     if scenario.drive == Drive::LargerUsb {
         // As after copying the image to a real one, which keeps what it had behind.
         image::enlarge(&disk)?;
@@ -2074,6 +2272,14 @@ fn run(scenario: &Scenario, artifacts: &Artifacts, release: &Artifacts) -> Resul
     if let Some(decoy) = &decoy {
         std::fs::copy(&disk, decoy).map_err(|e| e.to_string())?;
     }
+    let mut sticks = Vec::new();
+    for (number, stick) in (1..).zip(scenario.sticks) {
+        let path = dir.join(format!("{id}.stick{number}.img"));
+        write(&path, if matches!(stick, Stick::Twin) { image::IDENTITY } else { image::IDENTITY + number })?;
+        let before = std::fs::read(&path).map_err(|e| e.to_string())?;
+        sticks.push((path, before));
+    }
+    let stick_paths: Vec<_> = sticks.iter().map(|(path, _)| path.clone()).collect();
     let hardware = Hardware {
         cpu: scenario.cpu,
         cpus: scenario.cpus,
@@ -2084,6 +2290,7 @@ fn run(scenario: &Scenario, artifacts: &Artifacts, release: &Artifacts) -> Resul
         devices: scenario.devices,
         has_keyboard: scenario.has_keyboard,
         other_disk: decoy.as_deref(),
+        sticks: &stick_paths,
         restarts: scenario.restarts,
     };
     let machine = qemu::machine(&disk, &variables, &hardware)?;
@@ -2127,11 +2334,25 @@ fn run(scenario: &Scenario, artifacts: &Artifacts, release: &Artifacts) -> Resul
     };
     // To look at what happened when all went well too.
     std::fs::write(dir.join(format!("{id}.txt")), &output).map_err(|e| e.to_string())?;
-    let mut disks = image::check_changes(&disk, &before, scenario.new_files);
+    let is_for_logs = matches!(scenario.program, FirstProgram::Init)
+        && !matches!(scenario.drive, Drive::Internal | Drive::WriteProtectedUsb);
+    let changes = Changes {
+        added: scenario.new_files,
+        logs: scenario.logs.filter(|_| is_for_logs),
+        output: (!scenario.on_screen).then_some(&output),
+    };
+    let mut disks = image::check_changes(&disk, &before, &changes);
     if let Some(decoy) = &decoy {
-        disks =
-            disks.and(image::check_changes(decoy, &before, &[]).map_err(|e| format!("internal disk: {e}")));
+        disks = disks.and(
+            image::check_changes(decoy, &before, &Changes::default())
+                .map_err(|e| format!("internal disk: {e}")),
+        );
         let _ = std::fs::remove_file(decoy);
+    }
+    for (path, before) in &sticks {
+        let result = image::check_changes(path, before, &Changes::default());
+        disks = disks.and(result.map_err(|e| format!("{}: {e}", path.display())));
+        let _ = std::fs::remove_file(path);
     }
     let _ = std::fs::remove_file(&disk);
     let _ = std::fs::remove_file(&variables);
@@ -2168,7 +2389,7 @@ fn run(scenario: &Scenario, artifacts: &Artifacts, release: &Artifacts) -> Resul
     ))
 }
 
-fn check_picture(picture: &std::path::Path, expected: &[&str]) -> Result<(), String> {
+fn check_picture(picture: &Path, expected: &[&str]) -> Result<(), String> {
     if expected.is_empty() {
         return Ok(());
     }
@@ -2180,7 +2401,7 @@ fn check_picture(picture: &std::path::Path, expected: &[&str]) -> Result<(), Str
 
 /// The codes in a picture must have the same as the serial port, from the first message of the kernel to
 /// the one that says that they are there.
-fn check_codes(picture: &std::path::Path, output: &str) -> Result<(), String> {
+fn check_codes(picture: &Path, output: &str) -> Result<(), String> {
     let file = std::fs::read(picture).map_err(|e| format!("no picture: {e}"))?;
     let log = codes::read(&Picture::parse(&file).ok_or("the picture is not whole")?)?;
     let output = output.replace("\r\n", "\n");
@@ -2226,7 +2447,8 @@ fn check_no_test_code(release: &Artifacts) -> Result<(), String> {
 }
 
 fn write_image(
-    disk: &std::path::Path,
+    disk: &Path,
+    identity: u16,
     loader: &[u8],
     kernel: Option<&[u8]>,
     [program, others]: [Option<&[u8]>; 2],
@@ -2236,7 +2458,7 @@ fn write_image(
     files.extend(kernel.map(|k| ("/ALISIO/KERNEL.ELF", k)));
     files.extend(program.map(|p| ("/ALISIO/INIT.ELF", p)));
     files.extend(others.map(|o| ("/ALISIO/PROGRAMS.BIN", o)));
-    image::write(disk, &files)
+    image::write(disk, identity, &files)
 }
 
 pub fn run_interactive(cmdline: &str) -> Result<(), String> {
@@ -2248,7 +2470,7 @@ pub fn run_interactive(cmdline: &str) -> Result<(), String> {
         false => (&artifacts.init, artifacts.others()),
     };
     let programs = [Some(&program[..]), Some(&others[..])];
-    write_image(&disk, &artifacts.loader, Some(&artifacts.kernel), programs, cmdline)?;
+    write_image(&disk, image::IDENTITY, &artifacts.loader, Some(&artifacts.kernel), programs, cmdline)?;
     let hardware = Hardware {
         cpu: BOOT.cpu,
         cpus: BOOT.cpus,
@@ -2259,6 +2481,7 @@ pub fn run_interactive(cmdline: &str) -> Result<(), String> {
         devices: if cmdline.contains("test=program-device") { FOR_DRIVERS } else { &[] },
         has_keyboard: BOOT.has_keyboard,
         other_disk: None,
+        sticks: &[],
         restarts: false,
     };
     let machine = qemu::machine(&disk, &dir.join("run.vars"), &hardware)?;
@@ -2287,7 +2510,14 @@ pub fn release_image(name: &str) -> Result<PathBuf, String> {
     check_no_test_code(&artifacts)?;
     let disk = build::output_dir()?.join(name);
     let programs = [Some(&artifacts.init[..]), Some(&artifacts.others())];
-    write_image(&disk, &artifacts.loader, Some(&artifacts.kernel), programs, PUBLISHED_CMDLINE)?;
+    write_image(
+        &disk,
+        image::IDENTITY,
+        &artifacts.loader,
+        Some(&artifacts.kernel),
+        programs,
+        PUBLISHED_CMDLINE,
+    )?;
     Ok(disk)
 }
 
@@ -2308,6 +2538,7 @@ pub fn boot_release(times: usize) -> Result<Vec<String>, String> {
         devices: BOOT.devices,
         has_keyboard: BOOT.has_keyboard,
         other_disk: None,
+        sticks: &[],
         restarts: false,
     };
     let boot = |_| {

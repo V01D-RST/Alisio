@@ -75,6 +75,7 @@ version = "0.0.1"
 dependencies = [
  "alisio-abi",
  "alisio-elf",
+ "alisio-fat",
  "alisio-text",
 ]
 

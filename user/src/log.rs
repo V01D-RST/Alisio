@@ -3,8 +3,8 @@
 //! Each line is a message, and the service answers when it is written. That way, what a program said before
 //! failing is not lost, and the lines are in order. An answer with something in it is a refusal.
 //!
-//! The console can also ask for what there is after some position, and it gets it when there is something: see
-//! [`follow`].
+//! The console, and who saves it in a disk, can also ask for what there is after some position, and they get it
+//! when there is something: see [`follow`].
 
 use core::fmt;
 use core::ptr::null_mut;
@@ -21,6 +21,7 @@ use crate::text::Text;
 use crate::waits::after;
 
 pub mod follow;
+pub mod saver;
 
 /// The longest line, in bytes: with who writes it, which can be two names and what goes between them, all of it
 /// fits in one of the kernel.

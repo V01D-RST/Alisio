@@ -4,6 +4,8 @@
 //! decides who has it, it can be written too. When the disk is not there any more, the door and its connections
 //! are closed.
 
+use core::fmt;
+
 use alisio_abi::program::*;
 
 use super::gpt::Partition;
@@ -194,6 +196,19 @@ pub enum Failure {
     Kernel(Error),
 }
 
+impl fmt::Display for Failure {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str(match self {
+            Self::Gone | Self::Disk(Fault::Over) => "the disk is not there any more",
+            Self::Disk(Fault::Refused) => "the disk is not for that",
+            Self::Disk(Fault::Failed) => "the disk fails",
+            Self::Disk(Fault::Protected) => "nobody can write in the disk",
+            Self::Disk(Fault::Lost) => "the disk loses what is written",
+            Self::Kernel(error) => return write!(f, "the kernel says {error:?}"),
+        })
+    }
+}
+
 impl From<Error> for Failure {
     fn from(error: Error) -> Self {
         if error == Error::CLOSED { Self::Gone } else { Self::Kernel(error) }
@@ -232,7 +247,9 @@ impl Volume {
     /// Gives a number for it.
     pub fn lend(&self, memory: Handle, pages: usize) -> Result<u8, Failure> {
         let pages = pages.try_into().map_err(|_| Failure::Disk(Fault::Refused))?;
-        let copy = Owned::new(copy(memory, Rights::READ.and(Rights::WRITE).and(Rights::SEND))?);
+        // The driver has to lend it to that of the controller.
+        let rights = Rights::READ.and(Rights::WRITE).and(Rights::COPY).and(Rights::SEND);
+        let copy = Owned::new(copy(memory, rights)?);
         let mut letter = Letter::EMPTY;
         Request::Lend(copy.get(), pages).write(&mut letter);
         let result = ask(self.0.get(), &mut letter, after(Self::LONGEST_WAIT));

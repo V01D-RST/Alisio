@@ -17,7 +17,7 @@ fn main() -> Result<(), String> {
         ("/ALISIO/CMDLINE.TXT", b"report=always"),
         ("/ALISIO/LOG01.TXT", b"boot complete\n"),
     ];
-    image::write(path.as_ref(), &files)?;
+    image::write(path.as_ref(), image::IDENTITY, &files)?;
     let copy = || {
         let image = std::fs::read(&path)?;
         // PowerShell 5.1 refuses to open a disk like this.
