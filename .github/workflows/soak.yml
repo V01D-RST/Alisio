@@ -1,0 +1,106 @@
+# Copyright 2027 V01D-RST
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Temporary: it looks for a failure that only happens with hardware virtualization, once in thousands of restarts.
+# It goes away with the fix.
+name: Soak
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: soak-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  restarts:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 14
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [1, 2, 3]
+    env:
+      ALISIO_COMMIT: soak
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - name: Install tools
+        run: tools/setup-dev.sh
+      - name: Allow hardware virtualization
+        run: sudo chmod 666 /dev/kvm; grep -m1 "model name" /proc/cpuinfo; uname -r; qemu-system-x86_64 --version
+      - name: Make a system that restarts again and again
+        run: |
+          python3 - <<'PY'
+          def sub(path, old, new):
+              t = open(path).read(); assert t.count(old) == 1, (path, old, t.count(old)); open(path, 'w').write(t.replace(old, new))
+          sub('kernel/src/main.rs', '''    let ending = match Program::load("init"''', '''    let mut round = 0;
+              while time::now() < 420_000_000_000 {
+                  round += 1;
+                  let ending = Program::load("init", first, 0).and_then(|init| init.with_others(others)).unwrap().run();
+                  println!("again: round {round} ended with {ending}, {} free, {} us", memory::free_now(), time::now() / 1000);
+              }
+              let ending = match Program::load("init"''')
+          sub('user/src/bin/shell.rs', '''    log!("ready");
+          ''', '''    log!("ready");
+              let dice = system::waits::now();
+              until_any(&[], after((dice >> 4) % 900_000_000));
+              if (dice >> 12) % 4 == 0 {
+                  shell.obey("medir");
+                  while shell.children.iter().next().is_some() && !FromInit::is_to_finish(channel) {
+                      shell.wait(&[channel]);
+                      shell.look_after_children();
+                  }
+              }
+              shell.obey("reiniciar");
+          ''')
+          s='xtask/src/qemu.rs'
+          sub(s, '''    let deadline = Instant::now() + limit;
+              let mut child = match command.stdin(Stdio::piped())''', '''    let mut deadline = Instant::now() + limit;
+              let mut child = match command.stdin(Stdio::piped())''')
+          sub(s, '''            Ok(bytes) => {
+                          if watch.echo {''', '''            Ok(bytes) => {
+                          deadline = Instant::now() + limit;
+                          if watch.echo {''')
+          s='xtask/src/scenarios.rs'
+          sub(s, 'const TIME_LIMIT: Duration = Duration::from_secs(120);', 'const TIME_LIMIT: Duration = Duration::from_secs(45);')
+          sub(s, '''        cmdline: "test=cpus",
+                  cpus: "8,cores=4,threads=2",
+          ''', '''        cmdline: "test=cpus",
+                  cpus: "8,cores=4,threads=2",
+                  typed: &[],
+          ''')
+          sub(s, '            echo: false,', '            echo: true,')
+          PY
+          cargo build --quiet --package=xtask
+          cp -r . ../second
+      - name: Two of them at once
+        run: |
+          soak() {
+            (cd "$1" && cargo xtask boot "eight CPUs work" > soak.txt 2>&1)
+            status=$?
+            echo "$1: $(grep -a -c '^again: round' "$1/soak.txt") rounds, status $status"
+            grep -a '^again: round' "$1/soak.txt" | tail -n 1
+            if [ $status != 0 ]; then tail -n 700 "$1/soak.txt"; fi
+            return $status
+          }
+          soak . & first=$!
+          soak ../second & second=$!
+          wait $first; a=$?
+          wait $second; b=$?
+          exit $((a + b))
