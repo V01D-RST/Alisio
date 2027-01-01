@@ -120,12 +120,12 @@ fn wait_for_the_hardware(file: &'static [u8]) {
 /// once in a while, goes wrong here.
 fn restarts(init: &'static [u8], others: &'static [u8]) {
     const TIMES: usize = 10;
-    for _ in 0..TIMES {
-        let ending = Program::load("init", init, 0).and_then(|init| init.with_others(others));
-        let ending = ending.expect("there is memory, and the file is right").run();
+    without_leaks(TIMES - 1, || {
+        let init = Program::load("init", init, 0).and_then(|init| init.with_others(others));
+        let ending = init.expect("there is memory, and the file is right").run();
         assert!(matches!(ending, Ending::Exit(RESTART)), "the system {ending}");
-    }
-    println!("self-test: the system has started and ended {TIMES} times");
+    });
+    println!("self-test: the system has started and ended {TIMES} times, and left nothing behind");
 }
 
 fn load(file: &[u8], what: u64, detail: u64) -> Program {

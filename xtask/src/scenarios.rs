@@ -1360,7 +1360,10 @@ const SCENARIOS: &[Scenario] = &[
         cmdline: "test=program-restarts",
         cpus: "8,cores=4,threads=2",
         typed: &[("keyboard: ready", "reiniciar{ret}")],
-        output: &["self-test: the system has started and ended 10 times", ENDED_WELL],
+        output: &[
+            "self-test: the system has started and ended 10 times, and left nothing behind",
+            ENDED_WELL,
+        ],
         ..BOOT
     },
     Scenario {
