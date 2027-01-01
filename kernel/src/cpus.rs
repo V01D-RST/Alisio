@@ -78,6 +78,10 @@ pub struct PerCpu {
     /// for it. Or 0.
     pub ended_stack: AtomicU64,
     pub ended_owner: AtomicU16,
+    /// Where something that it could not go on after interrupted it: what it was running, its frame, and what
+    /// its timer was waiting for.
+    #[cfg(feature = "qemu")]
+    pub interrupted: [AtomicU64; 3],
     /// What it had to say when it stopped.
     hardware_error: Lock<Option<HardwareError>>,
 }
@@ -103,6 +107,8 @@ impl PerCpu {
             account: AtomicU16::new(AccountId::KERNEL.number()),
             ended_stack: AtomicU64::new(0),
             ended_owner: AtomicU16::new(AccountId::KERNEL.number()),
+            #[cfg(feature = "qemu")]
+            interrupted: [const { AtomicU64::new(0) }; 3],
             hardware_error: Lock::new(None),
         }
     }

@@ -340,6 +340,30 @@ extern "sysv64" fn begin<F: FnOnce()>(job: *mut F) -> ! {
     unreachable!("a thread that had ended is running");
 }
 
+/// What a CPU and its threads are doing, each one with where it stopped. `tell_alarm` comes first.
+///
+/// # Safety
+/// The CPUs must have stopped, and this one must not go on afterwards: the locks are not respected.
+#[cfg(feature = "qemu")]
+pub unsafe fn tell(cpu: usize, tell_alarm: impl FnOnce(Option<u64>)) {
+    use crate::selftest::stuck::{Trace, read};
+    let Some(scheduler) = SCHEDULER.get() else { return };
+    // SAFETY: promised by the caller.
+    unsafe { scheduler.lock_of(cpu).break_open() };
+    let held = scheduler.look(cpu);
+    tell_alarm(held.alarm());
+    held.for_each_thread(|what, thread| {
+        // What `context::switch` left there: see `Saved`.
+        let [frame, place] = [5, 6].map(|index| read(thread.stack_pointer + index * 8).unwrap_or(0));
+        let ended = if thread.has_ended { ", ended" } else { "" };
+        crate::console::println!(
+            "  {what}, account {}{ended}:{}",
+            thread.owner.number(),
+            Trace { place, frame }
+        );
+    });
+}
+
 /// The thread that is running this.
 pub fn current() -> ThreadId {
     let running = lock::without_interrupts(|| scheduler().look(cpus::current().number).running());

@@ -26,7 +26,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 
 use alisio_abi::boot::{DIRECT_MAP_BASE, KERNEL_BASE, PAGE_SIZE};
 use alisio_abi::probe::*;
-use alisio_abi::program::{ADDRESSES, EXIT, Error, Rights, STACK_END, STACK_SIZE, Status};
+use alisio_abi::program::{ADDRESSES, EXIT, Error, RESTART, Rights, STACK_END, STACK_SIZE, Status};
 use alisio_arch::cpu;
 use alisio_kcore::cpu::Feature;
 use alisio_kcore::exception::Exception;
@@ -60,6 +60,7 @@ pub fn run(test: &str, file: &'static [u8], others: &'static [u8]) {
         "usb" => return services(file, others, 8),
         "disks" => return services(file, others, 9),
         "quiet-services" => return services(file, others, 10),
+        "restarts" => return restarts(file, others),
         "devices" => return devices(file, others),
         "device-services" => return drivers(file, others, 2),
         "device-mistakes" => return drivers(file, others, 4),
@@ -113,6 +114,18 @@ fn wait_for_the_hardware(file: &'static [u8]) {
     threads::sleep(1000); // so that the timer has just been set
     time::set_alarm(None);
     expect_success(program.run());
+}
+
+/// The whole system starts and ends again and again, as somebody asks for it each time. What only goes wrong
+/// once in a while, goes wrong here.
+fn restarts(init: &'static [u8], others: &'static [u8]) {
+    const TIMES: usize = 10;
+    for _ in 0..TIMES {
+        let ending = Program::load("init", init, 0).and_then(|init| init.with_others(others));
+        let ending = ending.expect("there is memory, and the file is right").run();
+        assert!(matches!(ending, Ending::Exit(RESTART)), "the system {ending}");
+    }
+    println!("self-test: the system has started and ended {TIMES} times");
 }
 
 fn load(file: &[u8], what: u64, detail: u64) -> Program {

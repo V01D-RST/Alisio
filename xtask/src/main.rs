@@ -19,6 +19,7 @@ mod codes;
 mod image;
 mod keyboard;
 mod measure;
+mod names;
 mod notice;
 mod qemu;
 mod release;

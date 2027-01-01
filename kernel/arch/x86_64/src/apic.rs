@@ -332,6 +332,15 @@ pub unsafe fn set_deadline(time: u64) {
     unsafe { msr::write(DEADLINE, time) };
 }
 
+/// The time that [`set_deadline`] asked for, or 0 once the interrupt has been sent (13.5.4.1).
+///
+/// # Safety
+/// The CPU must have this mode.
+pub unsafe fn deadline() -> u64 {
+    // SAFETY: promised by the caller.
+    unsafe { msr::read(DEADLINE) }
+}
+
 /// Controller that devices are connected to. Its registers are described in the datasheet of
 /// the chipsets of the 7th and 8th generation (Intel 334659, vol. 2, chapter 27).
 #[derive(Debug)]

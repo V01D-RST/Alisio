@@ -22,6 +22,7 @@ use std::time::{Duration, Instant};
 
 use crate::build::{self, Artifacts};
 use crate::image::Changes;
+use crate::names;
 use crate::qemu::{self, Display, Drive, End, Hardware, MonitorSocket, Watch};
 use crate::screen::Picture;
 use crate::{codes, image, keyboard, screen};
@@ -1355,6 +1356,14 @@ const SCENARIOS: &[Scenario] = &[
         ..BOOT
     },
     Scenario {
+        name: "the system starts and ends many times, with two CPUs in each core",
+        cmdline: "test=program-restarts",
+        cpus: "8,cores=4,threads=2",
+        typed: &[("keyboard: ready", "reiniciar{ret}")],
+        output: &["self-test: the system has started and ended 10 times", ENDED_WELL],
+        ..BOOT
+    },
+    Scenario {
         name: "a computer as big as the Lenovo works",
         cmdline: "test=cpus",
         cpus: "16,cores=8,threads=2",
@@ -1557,7 +1566,12 @@ const SCENARIOS: &[Scenario] = &[
         cmdline: "test=external-nmi",
         monitor: Some("nmi"),
         end: End::Failure,
-        output: &["PANIC: non-maskable interrupt (NMI)"],
+        // What the other CPUs were doing is how a machine that stops during a test explains why.
+        output: &[
+            "PANIC: non-maskable interrupt (NMI)",
+            "\nCPU 0, asked to forget ",
+            "\nCPU 3, asked to forget ",
+        ],
         ..BOOT
     },
     Scenario {
@@ -2349,8 +2363,22 @@ fn run(scenario: &Scenario, artifacts: &Artifacts, release: &Artifacts) -> Resul
             (PICTURE_REQUEST, &look_and_tell),
         ]);
         let steps = &calls_of(&steps);
-        let watch = Watch { stop_after, press_key_at: Some(KEY_REQUEST), calls: &calls, steps, echo: false };
-        qemu::supervise(machine, watch, TIME_LIMIT)
+        let ask_why = || match monitor.connect().map(|mut monitor| monitor.ask_why()) {
+            Some(Ok(why)) => why,
+            Some(Err(error)) => format!("QEMU does not answer: {error}"),
+            None => "QEMU does not listen".into(),
+        };
+        let watch = Watch {
+            stop_after,
+            press_key_at: Some(KEY_REQUEST),
+            calls: &calls,
+            steps,
+            echo: false,
+            ask_why: Some(&ask_why),
+        };
+        let (end, output) = qemu::supervise(machine, watch, TIME_LIMIT);
+        let output = if end == End::TimedOut { names::put(&output, kernel.unwrap_or(&[])) } else { output };
+        (end, output)
     };
     // To look at what happened when all went well too.
     std::fs::write(dir.join(format!("{id}.txt")), &output).map_err(|e| e.to_string())?;

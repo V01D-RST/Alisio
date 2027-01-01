@@ -175,6 +175,14 @@ impl<T, C> Counted<T, C> {
         // SAFETY: promised by the caller.
         unsafe { self.0.unlock(interrupts_were_on) };
     }
+
+    /// # Safety
+    /// As in [`Lock::break_open`].
+    #[cfg(feature = "qemu")]
+    pub unsafe fn break_open(&self) {
+        // SAFETY: promised by the caller.
+        unsafe { self.0.break_open() };
+    }
 }
 
 impl<T, C: Counts> Exclusive<T> for Counted<T, C> {

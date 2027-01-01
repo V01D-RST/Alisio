@@ -69,6 +69,9 @@ pub struct Watch<'a> {
     pub steps: &'a [(&'a str, &'a dyn Fn())],
     /// Show the output as it comes.
     pub echo: bool,
+    /// When the time is over and the machine has not ended, this asks it why. What it gives goes after the
+    /// output, with what the machine still has to say.
+    pub ask_why: Option<&'a dyn Fn() -> String>,
 }
 
 /// Looks for a text in an output that grows, without going over the same part again.
@@ -188,6 +191,19 @@ pub fn supervise(mut command: Command, watch: Watch, limit: Duration) -> (End, S
             }
         }
     });
+    if let Some(ask) = watch.ask_why.filter(|_| end == End::TimedOut) {
+        /// It can be very busy, and this is the last thing that is asked.
+        const SILENCE: Duration = Duration::from_secs(10);
+        const MOST: usize = 1 << 20;
+        let why = ask();
+        let start = output.len();
+        while output.len() - start < MOST
+            && let Ok(bytes) = receiver.recv_timeout(SILENCE)
+        {
+            output.extend(bytes);
+        }
+        output.extend(format!("\n{why}").into_bytes());
+    }
     let _ = child.kill(); // harmless if it already ended
     let _ = child.wait();
     (end, String::from_utf8_lossy(&output).into_owned())
@@ -284,19 +300,46 @@ impl Drop for MonitorSocket {
 pub struct Monitor(UnixStream);
 
 impl Monitor {
+    const PROMPT: &str = "(qemu) ";
+
     pub fn run(&mut self, command: &str) -> std::io::Result<()> {
-        writeln!(self.0, "{command}")?;
-        self.wait_for_prompt()
+        self.ask(command).map(drop)
     }
 
-    fn wait_for_prompt(&mut self) -> std::io::Result<()> {
+    /// Gives the lines that it answers.
+    pub fn ask(&mut self, command: &str) -> std::io::Result<String> {
+        writeln!(self.0, "{command}")?;
+        let answer = self.wait_for_prompt()?;
+        // First it repeats the command, moving the cursor for each letter.
+        let (_, answer) = answer.split_once('\n').unwrap_or_default();
+        Ok(answer.trim_end_matches(Self::PROMPT).replace('\r', ""))
+    }
+
+    fn wait_for_prompt(&mut self) -> std::io::Result<String> {
         let mut byte = [0];
         let mut seen = Vec::new();
-        while !seen.ends_with(b"(qemu) ") {
+        while !seen.ends_with(Self::PROMPT.as_bytes()) {
             self.0.read_exact(&mut byte)?;
             seen.push(byte[0]);
         }
-        Ok(())
+        Ok(String::from_utf8_lossy(&seen).into_owned())
+    }
+
+    /// What the CPUs of a machine are doing, and which interrupts they have not attended to. Then the kernel
+    /// has to say what it knows, because all of them receive an interrupt that they cannot ignore: see
+    /// `kernel/src/selftest/stuck.rs`.
+    pub fn ask_why(&mut self) -> std::io::Result<String> {
+        const USEFUL: [&str; 9] = ["CPU#", "RAX", "RSI", "R8", "R12", "RIP", "CR0", "CS", "GS"];
+        let registers = self.ask("info registers -a")?;
+        let is_useful = |line: &&str| USEFUL.iter().any(|start| line.trim_start().starts_with(start));
+        let cpus = registers.lines().filter(|line| line.starts_with("CPU#")).count();
+        let mut why: Vec<String> = registers.lines().filter(is_useful).map(String::from).collect();
+        for cpu in 0..cpus {
+            why.push(self.ask(&format!("info lapic {cpu}"))?);
+        }
+        why.push(self.ask("info pic")?);
+        self.run("nmi")?;
+        Ok(why.join("\n"))
     }
 }
 
@@ -467,6 +510,32 @@ mod tests {
         // Closing the output must not make us wait forever either.
         assert_eq!(shell("exec sleep 60 >&-", &[], 300).0, End::TimedOut);
         assert!(start.elapsed() < Duration::from_secs(10));
+    }
+
+    #[test]
+    fn a_hung_machine_is_asked_why() {
+        let flag = std::env::temp_dir().join(format!("alisio-why-{}", std::process::id()));
+        let waits = format!(
+            "echo stuck; until [ -e {0} ]; do sleep 0.05; done; echo a lock; exec sleep 60",
+            flag.display()
+        );
+        let ends = |script: &str, limit_ms| {
+            let calls = std::cell::Cell::new(0);
+            let ask = || {
+                calls.set(calls.get() + 1);
+                std::fs::write(&flag, "").unwrap();
+                "its registers".to_string()
+            };
+            let mut command = Command::new("sh");
+            command.args(["-c", script]);
+            let watch = Watch { ask_why: Some(&ask), ..Watch::default() };
+            let (end, output) = supervise(command, watch, Duration::from_millis(limit_ms));
+            (end, output, calls.get())
+        };
+        assert_eq!(ends(&waits, 300), (End::TimedOut, "stuck\na lock\n\nits registers".into(), 1));
+        std::fs::remove_file(&flag).unwrap();
+        // Those that end do not have to explain anything.
+        assert_eq!(ends("exit 35", 10_000), (End::Failure, String::new(), 0));
     }
 
     #[test]

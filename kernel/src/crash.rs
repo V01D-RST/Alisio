@@ -86,6 +86,8 @@ impl Handler for Report {
         let &Frame { vector, error_code, .. } = frame;
         let stack_guard = cpus::current().stack_guard();
         let cause = Exception { vector, error_code, fault_address, stack_guard };
+        #[cfg(feature = "qemu")]
+        crate::selftest::stuck::remember(frame);
         let place = if frame.is_from_program() { ", while a program was running" } else { "" };
         crash(KERNEL, format_args!("{cause}{place}\n{HardwareErrors}{frame}"))
     }
@@ -132,6 +134,11 @@ fn crash(what: &str, report: fmt::Arguments) -> ! {
         println!("{what}: {report}");
         // A photo may only have this.
         println!("on CPU {}, in {NAME} {VERSION} ({COMMIT})", cpus::current().number);
+        #[cfg(feature = "qemu")]
+        // SAFETY: as above.
+        unsafe {
+            crate::selftest::stuck::tell();
+        }
         // What follows is for the user, not for the report.
         let restart = finish_log(Reason::Crash, 20);
         println!("Take a photo of this screen to report the problem.");

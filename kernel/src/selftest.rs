@@ -50,6 +50,7 @@ use crate::time::{self, AcpiClock};
 use crate::{cpus, interrupts, restart};
 
 mod programs;
+pub mod stuck;
 mod threads;
 pub use threads::{INTERRUPTS, pretended_core_type};
 

@@ -168,6 +168,17 @@ pub fn set_alarm(time: Option<u64>) {
     }
 }
 
+/// What the timer of this CPU is waiting for, or 0 if it has nothing to do. It may not have started.
+#[cfg(feature = "qemu")]
+pub fn timer_here() -> u64 {
+    match CLOCK.get().map(|clock| &clock.alarm) {
+        // SAFETY: `start` has checked that the CPU has this mode.
+        Some(Alarm::Deadline) => unsafe { apic::deadline() },
+        Some(Alarm::Countdown { apic, .. }) => apic.countdown().into(),
+        None => 0,
+    }
+}
+
 fn clock() -> &'static Clock {
     CLOCK.get().expect("the clock has not started")
 }

@@ -32,6 +32,7 @@ mod share;
 
 use alloc::collections::TryReserveError;
 use alloc::vec::Vec;
+use core::fmt;
 use core::sync::atomic::{AtomicU32, Ordering};
 
 use crate::growing::Growing;
@@ -282,6 +283,20 @@ impl<'a, W: World> Held<'a, W> {
         }
         let thread = slot.thread.get_mut(&mut cpu.key);
         if thread.generation == id.generation { thread.data.as_mut() } else { None }
+    }
+
+    /// All those that are in this CPU, with what each one is doing. Nothing else needs to go through them.
+    pub fn for_each_thread(&self, mut job: impl FnMut(fmt::Arguments, &W::Thread)) {
+        for (number, slot) in (0..).map_while(|number| Some((number, self.threads.0.get(number)?))) {
+            if !slot.thread.is_of(&self.cpu.key) {
+                continue;
+            }
+            let Thread { state, importance, keep_going, data, .. } = slot.thread.get(&self.cpu.key);
+            let hurry = if *keep_going { ", told to go on" } else { "" };
+            if let Some(data) = data {
+                job(format_args!("thread {number}: {state:?}, {importance:?}{hurry}"), data);
+            }
+        }
     }
 
     /// To release it later: see [`Scheduler::lock_of`].
