@@ -74,6 +74,10 @@ pub struct Watch<'a> {
     pub ask_why: Option<&'a dyn Fn() -> String>,
 }
 
+/// Makes the kernel stop and say what it was doing: a note in the serial port, in the register that it does not
+/// use for anything, and an interrupt that the CPUs cannot ignore. See `kernel/src/selftest/stuck.rs`.
+pub const ASK_THE_KERNEL: [&str; 2] = ["o /b 0x3ff 0x57", "nmi"];
+
 /// Looks for a text in an output that grows, without going over the same part again.
 struct Search<'a> {
     text: &'a str,
@@ -326,8 +330,7 @@ impl Monitor {
     }
 
     /// What the CPUs of a machine are doing, and which interrupts they have not attended to. Then the kernel
-    /// has to say what it knows, because all of them receive an interrupt that they cannot ignore: see
-    /// `kernel/src/selftest/stuck.rs`.
+    /// has to say what it knows.
     pub fn ask_why(&mut self) -> std::io::Result<String> {
         const USEFUL: [&str; 9] = ["CPU#", "RAX", "RSI", "R8", "R12", "RIP", "CR0", "CS", "GS"];
         let registers = self.ask("info registers -a")?;
@@ -338,7 +341,7 @@ impl Monitor {
             why.push(self.ask(&format!("info lapic {cpu}"))?);
         }
         why.push(self.ask("info pic")?);
-        self.run("nmi")?;
+        ASK_THE_KERNEL.iter().try_for_each(|command| self.run(command))?;
         Ok(why.join("\n"))
     }
 }

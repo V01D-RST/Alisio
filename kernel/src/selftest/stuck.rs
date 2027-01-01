@@ -13,7 +13,8 @@
 // limitations under the License.
 
 //! What the computer was doing, for when a test ends because nothing happens any more. Whoever watches the test
-//! sends an NMI, and then the report also has this: each CPU and each thread, with the functions that led there.
+//! leaves a note and sends an NMI, and then the report also has this: each CPU and each thread, with the functions
+//! that led there.
 
 use core::fmt;
 use core::sync::atomic::{AtomicBool, Ordering};
@@ -21,14 +22,18 @@ use core::sync::atomic::{AtomicBool, Ordering};
 use alisio_abi::boot::PAGE_SIZE;
 use alisio_arch::cpu;
 use alisio_arch::exceptions::Frame;
+use alisio_arch::port::CpuPorts;
+use alisio_arch::serial::{COM1, Uart};
 
 use crate::console::println;
 use crate::cpus::{self, PerCpu};
-use crate::crash::is_being_reported;
 use crate::memory::{direct_map, kernel_root};
 use crate::{threads, time};
 
-/// Whether an NMI has come, which here is how somebody asks for this.
+/// In the serial port. `xtask/src/qemu.rs` leaves it there before the NMI, because others can come.
+const NOTE: u8 = 0x57;
+
+/// Whether somebody wants to know it.
 static IS_ASKED: AtomicBool = AtomicBool::new(false);
 
 /// Keeps what this CPU was doing when it was interrupted for good.
@@ -40,9 +45,9 @@ pub fn remember(frame: &Frame) {
         .iter()
         .zip(now)
         .for_each(|(place, value)| place.store(value, Ordering::Relaxed));
-    // Another CPU that is reporting something sends them too.
-    let is_asked = frame.vector == NMI && !is_being_reported();
-    IS_ASKED.fetch_or(is_asked, Ordering::Relaxed);
+    // SAFETY: ring 0, and reading this has no effects.
+    let serial = Uart::new(COM1, unsafe { CpuPorts::new() });
+    IS_ASKED.fetch_or(frame.vector == NMI && serial.note() == NOTE, Ordering::Relaxed);
 }
 
 /// If somebody has asked for it.

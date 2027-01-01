@@ -48,8 +48,8 @@ struct Scenario {
     cmdline: &'static str,
     cpu: &'static str,
     cpus: &'static str,
-    /// Command to give QEMU when the kernel is ready for it.
-    monitor: Option<&'static str>,
+    /// Commands to give QEMU when the kernel is ready for it.
+    monitor: &'static [&'static str],
     typed: Typed,
     /// The same, but each one only once, when its text appears in the serial port after that of the one before.
     steps: Typed,
@@ -149,7 +149,7 @@ const BOOT: Scenario = Scenario {
     cmdline: "",
     cpu: "max",
     cpus: "4",
-    monitor: None,
+    monitor: &[],
     typed: MEASURE_AND_RESTART,
     steps: &[],
     memory_mib: 512,
@@ -1297,7 +1297,7 @@ const SCENARIOS: &[Scenario] = &[
         name: "a corrected hardware error is noticed once",
         cmdline: "test=corrected-error",
         // Bank 2: a valid error, corrected, with an address.
-        monitor: Some("mce 0 2 0x9400000000000135 0 0x12345680 0"),
+        monitor: &["mce 0 2 0x9400000000000135 0 0x12345680 0"],
         output: &["self-test: bank 2, status 0x9400000000000135, address 0x12345680", ENDED_WELL],
         ..BOOT
     },
@@ -1305,7 +1305,7 @@ const SCENARIOS: &[Scenario] = &[
         name: "a real hardware error is reported with its details",
         cmdline: "test=hardware-error",
         // Bank 4: a valid error, not corrected, with an address, that damaged the CPU's state.
-        monitor: Some("mce 0 4 0xb600000000000135 0x5 0x12345680 0"),
+        monitor: &["mce 0 4 0xb600000000000135 0x5 0x12345680 0"],
         end: End::Failure,
         output: &[
             "PANIC: machine check (#MC)",
@@ -1318,7 +1318,7 @@ const SCENARIOS: &[Scenario] = &[
         name: "a hardware error that every CPU notices gives a single report",
         cmdline: "test=hardware-error",
         cpu: HP_CPU,
-        monitor: Some("mce -b 2 4 0xb600000000000135 0x5 0x12345680 0"),
+        monitor: &["mce -b 2 4 0xb600000000000135 0x5 0x12345680 0"],
         end: End::Failure,
         output: &[
             "PANIC: machine check (#MC)",
@@ -1567,12 +1567,21 @@ const SCENARIOS: &[Scenario] = &[
     Scenario {
         name: "a problem announced by the chipset is reported",
         cmdline: "test=external-nmi",
-        monitor: Some("nmi"),
+        monitor: &["nmi"],
         end: End::Failure,
-        // What the other CPUs were doing is how a machine that stops during a test explains why.
+        output: &["PANIC: non-maskable interrupt (NMI)"],
+        ..BOOT
+    },
+    Scenario {
+        name: "a machine that does not go on can say what it was doing",
+        cmdline: "test=external-nmi",
+        monitor: &qemu::ASK_THE_KERNEL,
+        end: End::Failure,
         output: &[
             "PANIC: non-maskable interrupt (NMI)",
             "\nCPU 0, asked to forget ",
+            "\n  its timer says ",
+            "\n  without an alarm",
             "\nCPU 3, asked to forget ",
         ],
         ..BOOT
@@ -2041,7 +2050,7 @@ const SCENARIOS: &[Scenario] = &[
     Scenario {
         name: "a crash is shown even if a program has the screen",
         cmdline: "test=program-device-screen-in-a-crash crash-delay=5",
-        monitor: Some("nmi"),
+        monitor: &["nmi"],
         restarts: true,
         codes: true,
         end: End::TextSeen,
@@ -2165,7 +2174,7 @@ const SCENARIOS: &[Scenario] = &[
         name: "an NMI is reported while a program runs",
         cmdline: "test=program-interrupted protection=all",
         cpus: "1",
-        monitor: Some("nmi"),
+        monitor: &["nmi"],
         end: End::Failure,
         output: &["PANIC: non-maskable interrupt (NMI), while a program was running", "on CPU 0"],
         ..PROGRAM
@@ -2174,7 +2183,7 @@ const SCENARIOS: &[Scenario] = &[
         name: "a hardware error is reported while a program runs",
         cmdline: "test=program-interrupted protection=none",
         cpus: "1",
-        monitor: Some("mce 0 4 0xb600000000000135 0x5 0x12345680 0"),
+        monitor: &["mce 0 4 0xb600000000000135 0x5 0x12345680 0"],
         end: End::Failure,
         output: &[
             "PANIC: machine check (#MC), while a program was running",
@@ -2356,8 +2365,8 @@ fn run(scenario: &Scenario, artifacts: &Artifacts, release: &Artifacts) -> Resul
             });
             run(&[press("esc")]);
         };
-        let command = scenario.monitor.map(String::from);
-        let run_command = || run(command.as_slice());
+        let commands: Vec<_> = scenario.monitor.iter().copied().map(String::from).collect();
+        let run_command = || run(&commands);
         let (typists, steps) = (typists(scenario.typed, &monitor)?, typists(scenario.steps, &monitor)?);
         let mut calls = calls_of(&typists);
         calls.extend([

@@ -29,6 +29,7 @@ const FIFO_CONTROL: u16 = 2;
 const LINE_CONTROL: u16 = 3;
 const MODEM_CONTROL: u16 = 4;
 const LINE_STATUS: u16 = 5;
+const SCRATCH: u16 = 7;
 
 const LINE_STATUS_DATA_READY: u8 = 1 << 0;
 const LINE_STATUS_TRANSMIT_EMPTY: u8 = 1 << 5;
@@ -81,6 +82,11 @@ impl<P: PortIo> Uart<P> {
         if self.wait_for(LINE_STATUS_TRANSMIT_EMPTY) {
             self.write(DATA, byte);
         }
+    }
+
+    /// What somebody has left in the register that the device does not use for anything.
+    pub fn note(&self) -> u8 {
+        self.read(SCRATCH)
     }
 
     fn wait_for(&self, status: u8) -> bool {
