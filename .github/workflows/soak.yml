@@ -91,6 +91,7 @@ jobs:
           cp -r . ../second
       - name: Two of them at once
         run: |
+          set +e
           soak() {
             (cd "$1" && cargo xtask boot "eight CPUs work" > soak.txt 2>&1)
             status=$?
