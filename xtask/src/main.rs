@@ -1,3 +1,17 @@
+// Copyright 2027 V01D-RST
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
 //! Builds, runs and tests Alisio: `cargo xtask <command>`. Standard library only.
 
 mod build;
@@ -5,6 +19,7 @@ mod codes;
 mod image;
 mod keyboard;
 mod measure;
+mod notice;
 mod qemu;
 mod release;
 mod scenarios;
@@ -17,7 +32,7 @@ Usage: cargo xtask <command>
   test    unit tests, then build and boot every QEMU scenario (the one command to rule them all)
   boot    only the QEMU scenarios; more words select those with that text in their name
   run     boot once in QEMU and show the serial output; more words go to the kernel command line
-  check   formatting and lints, then everything in `test`; what CI runs
+  check   formatting, lints and licence notices, then everything in `test`; what CI runs
   measure measure how long things take in QEMU, and add it to its history in docs/rendimiento;
           with a computer and a file, add what a boot wrote there: `measure lenovo photo.txt`
   image   build the disk image only (target/alisio/alisio.img)

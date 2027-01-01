@@ -1,3 +1,19 @@
+<!--
+Copyright 2027 V01D-RST
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+-->
+
 # Alisio
 
 Sistema operativo de escritorio x86_64 con kernel propio. Especificación completa: [docs/SPEC.md](docs/SPEC.md).
@@ -19,13 +35,15 @@ Sistema operativo de escritorio x86_64 con kernel propio. Especificación comple
 - Una rama por tarea y pull request; fusiona solo el usuario. No reescribir `main` ni cambiar los ajustes o la
   visibilidad del repositorio. No subir secretos, números de serie, imágenes de disco ni binarios grandes.
 
+- Todo archivo nuevo empieza con el aviso de la licencia Apache-2.0, `Copyright 2027 V01D-RST`, copiado de otro del mismo tipo. Lo comprueba
+  `cargo xtask check` con `xtask/src/notice.rs`, que dice cuáles no lo llevan. Lo que sea de otros conserva el suyo.
 - Las decisiones de arquitectura están en [docs/adr/](docs/adr/README.md). Cambiar una exige un ADR nuevo.
 
 ## Comandos
 
 ```sh
 tools/setup-dev.sh      # una vez por sesión en la nube: QEMU, OVMF y utilidades
-cargo xtask check       # formato, avisos, pruebas unitarias y escenarios de QEMU; lo mismo que CI
+cargo xtask check       # formato, avisos, licencia, pruebas unitarias y escenarios de QEMU; lo mismo que CI
 cargo xtask test        # igual, sin formato ni avisos
 cargo xtask boot        # solo los escenarios de QEMU; `boot crash` elige los que tengan ese texto en el nombre
 cargo xtask measure     # mide el rendimiento y guarda una fila en docs/rendimiento
