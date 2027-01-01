@@ -33,7 +33,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        runner: [1, 2, 3]
+        runner: [1, 2, 3, 4]
     env:
       ALISIO_COMMIT: soak
     steps:
@@ -45,11 +45,13 @@ jobs:
       - name: Allow hardware virtualization
         run: sudo chmod 666 /dev/kvm; grep -m1 "model name" /proc/cpuinfo; uname -r; qemu-system-x86_64 --version
       - name: Four copies, to run at once
+        if: matrix.runner == 1
         run: |
           sed -i 's/^const TIME_LIMIT: Duration = .*/const TIME_LIMIT: Duration = Duration::from_secs(60);/' xtask/src/scenarios.rs
           cargo xtask boot "eight CPUs work"
           for n in 1 2 3 4; do cp -r . ../copy$n; done
       - name: The test that stopped, again and again
+        if: matrix.runner == 1
         run: |
           set +e
           soak() {
@@ -72,3 +74,81 @@ jobs:
           wait
           cat ../soak?.txt
           ! grep -q "and [1-9][0-9]* bad ones" ../soak?.txt
+      - name: A system that restarts again and again
+        if: matrix.runner != 1
+        run: |
+          python3 - <<'PY'
+          def sub(path, old, new):
+              t = open(path).read(); assert t.count(old) == 1, (path, old, t.count(old)); open(path, 'w').write(t.replace(old, new))
+          sub('kernel/src/main.rs', '''    let ending = match Program::load("init"''', '''    let mut round = 0;
+              while time::now() < 420_000_000_000 {
+                  round += 1;
+                  let ending = Program::load("init", first, 0).and_then(|init| init.with_others(others)).unwrap().run();
+                  println!("again: round {round} ended with {ending}, {} free, {} us", memory::free_now(), time::now() / 1000);
+              }
+              let ending = match Program::load("init"''')
+          sub('user/src/keyboard/driver.rs', '''    let mut server = Server::new(channel);
+          ''', '''    let mut server = Server::new(channel);
+              let dice = crate::waits::now() >> 4;
+              _ = wait_any(&[], after(200_000_000 + dice % 400_000_000));
+              // "medir", sometimes, and "reiniciar", with Enter.
+              let measure = [0x32, 0x12, 0x20, 0x17, 0x13, 0x1c];
+              let restart = [0x13, 0x12, 0x17, 0x31, 0x17, 0x2e, 0x17, 0x1e, 0x13, 0x1c];
+              let codes = measure.into_iter().filter(|_| dice >> 10 & 3 == 0).chain(restart);
+              for code in codes {
+                  if code == 0x1c {
+                      _ = wait_any(&[], after((dice >> 12) % 3_000_000));
+                  }
+                  for code in [code, code | 0x80] {
+                      decoder.add(code).into_iter().for_each(|change| keys.add(change));
+                      _ = keys.send(lights);
+                      if code == 0x1c {
+                          _ = wait_any(&[], after((dice >> 9) % 2_000_000));
+                      }
+                  }
+              }
+          ''')
+          s='xtask/src/qemu.rs'
+          sub(s, '''    let deadline = Instant::now() + limit;
+              let mut child = match command.stdin(Stdio::piped())''', '''    let mut deadline = Instant::now() + limit;
+              let mut child = match command.stdin(Stdio::piped())''')
+          sub(s, '''            Ok(bytes) => {
+                          if watch.echo {''', '''            Ok(bytes) => {
+                          deadline = Instant::now() + limit;
+                          if watch.echo {''')
+          s='xtask/src/scenarios.rs'
+          sub(s, 'const TIME_LIMIT: Duration = Duration::from_secs(120);', 'const TIME_LIMIT: Duration = Duration::from_secs(45);')
+          sub(s, '''        cmdline: "test=cpus",
+                  cpus: "8,cores=4,threads=2",
+          ''', '''        cmdline: "test=cpus",
+                  cpus: "8,cores=4,threads=2",
+                  typed: &[],
+          ''')
+          sub(s, '            echo: false,', '            echo: true,')
+          # Whoever does not end stays there, so that it can be seen what it waits for.
+          sub('user/src/manager.rs', 'const TIME_TO_FINISH: u64 = 5_000_000_000;', 'const TIME_TO_FINISH: u64 = 5_000_000_000_000;')
+          PY
+          cargo build --quiet --package=xtask
+          for n in 1 2 3; do cp -r . ../copy$n; done
+      - name: Three of them at once
+        if: matrix.runner != 1
+        run: |
+          set +e
+          soak() {
+            cd "../copy$1"
+            cargo xtask boot "eight CPUs work" > soak.txt 2>&1
+            status=$?
+            grep -a '^again: round' soak.txt | grep -oE '[0-9]+ us' \
+              | awk '{d = $1 - p; if (p && d > m) m = d; p = $1} END {print "longest round: " m / 1e6 " s"}'
+            echo "=== copy $1, status $status"
+            if [ $status != 0 ]; then
+              grep -a -n 'did not end in time\|KERNEL PANIC\|^error' soak.txt | head
+              grep -a -A 4 'expected Success' soak.txt | cut -c1-2000
+              tail -n 400 soak.txt
+            fi
+            return $status
+          }
+          for n in 1 2 3; do soak $n > ../soak$n.txt 2>&1 & done
+          wait
+          cat ../soak?.txt
+          ! grep -q "status [1-9]" ../soak?.txt
