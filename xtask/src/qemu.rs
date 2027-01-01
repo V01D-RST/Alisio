@@ -15,11 +15,13 @@
 //! Runs one virtual machine with a time limit and reports how it ended.
 
 use std::fs::OpenOptions;
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{RecvTimeoutError, sync_channel};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use alisio_abi::qemu::{EXIT_FAILURE, EXIT_PORT, EXIT_SUCCESS, process_status};
@@ -37,8 +39,78 @@ pub enum End {
     /// The text to wait for appeared and the machine was stopped.
     TextSeen,
     TimedOut,
+    /// KVM could not go on, because of something of its own: this says nothing about the system in the machine.
+    HostFailed,
     /// QEMU itself failed.
     Broken(String),
+}
+
+/// What is left of a machine.
+pub struct Ended {
+    pub end: End,
+    /// What the machine said.
+    pub output: String,
+    /// What QEMU said about it.
+    pub complaints: String,
+}
+
+impl Ended {
+    fn without_starting(machine: &Command, error: &std::io::Error) -> Self {
+        let end = End::Broken(format!("{:?}: {error}", machine.get_program()));
+        Self { end, output: String::new(), complaints: String::new() }
+    }
+}
+
+/// Reads what QEMU says about a machine while it runs.
+struct Complaints {
+    said: Arc<Mutex<Said>>,
+    reader: JoinHandle<()>,
+}
+
+#[derive(Default)]
+struct Said {
+    text: String,
+    /// How the machine has ended, if nothing in it will ever run again. QEMU does not end by itself then.
+    end: Option<End>,
+}
+
+impl Complaints {
+    /// Whoever started it must have asked for a pipe.
+    fn of(machine: &mut Child, echo: bool) -> Self {
+        let mut lines = BufReader::new(machine.stderr.take().expect("stderr is piped"));
+        let said = Arc::new(Mutex::new(Said::default()));
+        let shared = said.clone();
+        let reader = std::thread::spawn(move || {
+            let mut line = Vec::new();
+            while let Ok(1..) = lines.read_until(b'\n', &mut line) {
+                let text = String::from_utf8_lossy(&line);
+                if echo {
+                    eprint!("{text}");
+                }
+                let mut said = shared.lock().unwrap();
+                said.end = said.end.take().or_else(|| End::from_complaint(&text));
+                said.text.push_str(&text);
+                line.clear();
+            }
+        });
+        Self { said, reader }
+    }
+
+    /// How the machine has ended, if QEMU has said that it will not go on.
+    fn end(&self) -> Option<End> {
+        let end = self.said.lock().unwrap().end.take();
+        if end.is_some() {
+            // What the CPU was doing comes next.
+            std::thread::sleep(Duration::from_millis(500));
+        }
+        end
+    }
+
+    /// All of them, when it has ended.
+    fn all(self) -> String {
+        let _ = self.reader.join(); // it only fails if it could not write them for the user
+        std::mem::take(&mut self.said.lock().unwrap().text)
+    }
 }
 
 impl End {
@@ -52,6 +124,21 @@ impl End {
             Some(0) => Self::Reset,
             other => Self::Broken(format!("QEMU ended with status {other:?}")),
         }
+    }
+
+    /// If that line is the last one before QEMU stops the machine, without ending itself: `kvm_cpu_exec` and
+    /// `kvm_arch_handle_exit`, in its code. After others the machine can go on, such as "KVM internal error".
+    fn from_complaint(line: &str) -> Option<Self> {
+        const LAST: [&str; 3] =
+            ["KVM: entry failed, hardware error ", "error: kvm run failed ", "KVM: unknown exit"];
+        /// What an Intel CPU answers if the control fields, which only KVM writes, are not valid:
+        /// "VM entry with invalid control field(s)", among the VM-instruction errors of the Intel SDM, volume 3.
+        /// If it is the state of the machine, which may be because of the system in it, KVM gives the exit
+        /// reason of that instead, which is at least 0x80000000.
+        const OF_ITS_OWN: &str = "KVM: entry failed, hardware error 0x7";
+        let line = line.trim_end();
+        let is_last = LAST.iter().any(|start| line.starts_with(start));
+        is_last.then(|| if line == OF_ITS_OWN { Self::HostFailed } else { Self::Broken(line.into()) })
     }
 }
 
@@ -130,12 +217,16 @@ impl<'a> InOrder<'a> {
 }
 
 /// Runs `command`, collecting its output, until it ends, `watch` says so or runs out of time.
-pub fn supervise(mut command: Command, watch: Watch, limit: Duration) -> (End, String) {
+pub fn supervise(mut command: Command, watch: Watch, limit: Duration) -> Ended {
+    /// How often to look at what QEMU says.
+    const GLANCE: Duration = Duration::from_millis(100);
     let deadline = Instant::now() + limit;
-    let mut child = match command.stdin(Stdio::piped()).stdout(Stdio::piped()).spawn() {
+    command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = match command.spawn() {
         Ok(child) => child,
-        Err(e) => return (End::Broken(format!("{:?}: {e}", command.get_program())), String::new()),
+        Err(e) => return Ended::without_starting(&command, &e),
     };
+    let complaints = Complaints::of(&mut child, watch.echo);
     let mut keyboard = child.stdin.take().expect("stdin is piped");
     let mut stdout = child.stdout.take().expect("stdout is piped");
     // A machine that writes faster than this reads has to wait.
@@ -158,7 +249,11 @@ pub fn supervise(mut command: Command, watch: Watch, limit: Duration) -> (End, S
         if Instant::now() >= deadline {
             break Some(End::TimedOut);
         }
-        match receiver.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+        if let Some(end) = complaints.end() {
+            output.extend(receiver.try_iter().flatten());
+            break Some(end);
+        }
+        match receiver.recv_timeout(GLANCE.min(deadline.saturating_duration_since(Instant::now()))) {
             Ok(bytes) => {
                 if watch.echo {
                     print!("{}", String::from_utf8_lossy(&bytes));
@@ -181,7 +276,7 @@ pub fn supervise(mut command: Command, watch: Watch, limit: Duration) -> (End, S
                     }
                 }
             }
-            Err(RecvTimeoutError::Timeout) => break Some(End::TimedOut),
+            Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => break None, // output closed: it is ending
         }
     };
@@ -210,7 +305,7 @@ pub fn supervise(mut command: Command, watch: Watch, limit: Duration) -> (End, S
     }
     let _ = child.kill(); // harmless if it already ended
     let _ = child.wait();
-    (end, String::from_utf8_lossy(&output).into_owned())
+    Ended { end, output: String::from_utf8_lossy(&output).into_owned(), complaints: complaints.all() }
 }
 
 /// Runs a [`machine`] that only has its screen to talk to us, until every text in
@@ -223,20 +318,24 @@ pub fn watch_screen(
     never: &[&str],
     commands: &[(&str, Vec<String>)],
     limit: Duration,
-) -> (End, String) {
+) -> Ended {
     let deadline = Instant::now() + limit;
     let socket = MonitorSocket::new();
     machine.args(["-serial", "none", "-monitor", &socket.option()]);
-    let mut child = match machine.stdin(Stdio::null()).spawn() {
+    let mut child = match machine.stdin(Stdio::null()).stderr(Stdio::piped()).spawn() {
         Ok(child) => child,
-        Err(e) => return (End::Broken(format!("{:?}: {e}", machine.get_program())), String::new()),
+        Err(e) => return Ended::without_starting(&machine, &e),
     };
+    let complaints = Complaints::of(&mut child, false);
     let mut monitor = None;
     let mut text = String::new();
     let mut waiting: Vec<_> = commands.iter().collect();
     let end = loop {
         if let Ok(Some(status)) = child.try_wait() {
             break End::from_status(status.code());
+        }
+        if let Some(end) = complaints.end() {
+            break end;
         }
         if Instant::now() >= deadline {
             break End::TimedOut;
@@ -264,7 +363,7 @@ pub fn watch_screen(
     };
     let _ = child.kill(); // harmless if it already ended
     let _ = child.wait();
-    (end, text)
+    Ended { end, output: text, complaints: complaints.all() }
 }
 
 /// Where a machine of this thread listens to QEMU commands.
@@ -329,14 +428,16 @@ impl Monitor {
         Ok(String::from_utf8_lossy(&seen).into_owned())
     }
 
-    /// What the CPUs of a machine are doing, and which interrupts they have not attended to. Then the kernel
+    /// Whether a machine goes on, what its CPUs are doing, and which interrupts they have not attended to. Then the kernel
     /// has to say what it knows.
     pub fn ask_why(&mut self) -> std::io::Result<String> {
         const USEFUL: [&str; 9] = ["CPU#", "RAX", "RSI", "R8", "R12", "RIP", "CR0", "CS", "GS"];
+        let status = self.ask("info status")?;
         let registers = self.ask("info registers -a")?;
         let is_useful = |line: &&str| USEFUL.iter().any(|start| line.trim_start().starts_with(start));
         let cpus = registers.lines().filter(|line| line.starts_with("CPU#")).count();
-        let mut why: Vec<String> = registers.lines().filter(is_useful).map(String::from).collect();
+        let mut why = vec![status];
+        why.extend(registers.lines().filter(is_useful).map(String::from));
         for cpu in 0..cpus {
             why.push(self.ask(&format!("info lapic {cpu}"))?);
         }
@@ -495,7 +596,9 @@ mod tests {
     fn shell(script: &str, stop_after: &[&str], limit_ms: u64) -> (End, String) {
         let mut command = Command::new("sh");
         command.args(["-c", script]);
-        supervise(command, Watch { stop_after, ..Watch::default() }, Duration::from_millis(limit_ms))
+        let watch = Watch { stop_after, ..Watch::default() };
+        let ended = supervise(command, watch, Duration::from_millis(limit_ms));
+        (ended.end, ended.output)
     }
 
     #[test]
@@ -532,8 +635,8 @@ mod tests {
             let mut command = Command::new("sh");
             command.args(["-c", script]);
             let watch = Watch { ask_why: Some(&ask), ..Watch::default() };
-            let (end, output) = supervise(command, watch, Duration::from_millis(limit_ms));
-            (end, output, calls.get())
+            let ended = supervise(command, watch, Duration::from_millis(limit_ms));
+            (ended.end, ended.output, calls.get())
         };
         assert_eq!(ends(&waits, 300), (End::TimedOut, "stuck\na lock\n\nits registers".into(), 1));
         std::fs::remove_file(&flag).unwrap();
@@ -574,7 +677,7 @@ mod tests {
         let mut command = Command::new("sh");
         command.args(["-c", "echo ready; echo ready; sleep 0.1; echo ready; exit 33"]);
         let watch = Watch { calls: &[("ready", &call)], ..Watch::default() };
-        assert_eq!(supervise(command, watch, Duration::from_secs(10)).0, End::Success);
+        assert_eq!(supervise(command, watch, Duration::from_secs(10)).end, End::Success);
         assert_eq!(calls.get(), 3);
     }
 
@@ -587,7 +690,7 @@ mod tests {
         let steps: [(&str, &dyn Fn()); 5] =
             [("a", &first), ("b", &second), ("a", &first), ("b", &second), ("b", &first)];
         let watch = Watch { steps: &steps, ..Watch::default() };
-        assert_eq!(supervise(command, watch, Duration::from_secs(10)).0, End::Success);
+        assert_eq!(supervise(command, watch, Duration::from_secs(10)).end, End::Success);
         assert_eq!(*taken.borrow(), "1212");
     }
 
@@ -596,13 +699,60 @@ mod tests {
         let mut command = Command::new("sh");
         command.args(["-c", "echo key?; head -c1 | od -c; echo key?; head -c1 | od -c; exit 33"]);
         let watch = Watch { press_key_at: Some("key?"), ..Watch::default() };
-        let (end, output) = supervise(command, watch, Duration::from_secs(10));
+        let Ended { end, output, .. } = supervise(command, watch, Duration::from_secs(10));
         assert_eq!((end, output.matches("\\r").count()), (End::Success, 2), "{output}");
     }
 
     #[test]
     fn a_missing_program_is_reported() {
-        let (end, _) = supervise(Command::new("/nonexistent/qemu"), Watch::default(), Duration::from_secs(1));
-        assert!(matches!(end, End::Broken(_)));
+        let missing = || Command::new("/nonexistent/qemu");
+        let ended = supervise(missing(), Watch::default(), Duration::from_secs(1));
+        assert!(matches!(ended.end, End::Broken(_)));
+        let ended = watch_screen(missing(), Path::new("none"), &[], &[], &[], Duration::from_secs(1));
+        assert!(matches!(ended.end, End::Broken(_)));
+    }
+
+    #[test]
+    fn what_qemu_says_is_kept_apart() {
+        let mut command = Command::new("sh");
+        command.args(["-c", "echo one; echo a warning >&2; echo two; printf 'and why' >&2; exit 1"]);
+        let ended = supervise(command, Watch::default(), Duration::from_secs(10));
+        assert!(matches!(ended.end, End::Broken(_)));
+        assert_eq!((&*ended.output, &*ended.complaints), ("one\ntwo\n", "a warning\nand why"));
+    }
+
+    /// As it did twice in the computers of GitHub: QEMU goes on, but nothing runs in the machine.
+    #[test]
+    fn a_machine_that_kvm_gives_up_is_not_waited_for() {
+        let machine = |complaint: &str| {
+            let mut command = Command::new("sh");
+            command.args(["-c", "echo hi; echo \"$0\" >&2; echo RAX=0 >&2; exec sleep 60", complaint]);
+            command
+        };
+        let limit = Duration::from_secs(20);
+        let on_serial = |complaint: &str| supervise(machine(complaint), Watch::default(), limit);
+        let on_screen =
+            |complaint: &str| watch_screen(machine(complaint), Path::new("none"), &["hi"], &[], &[], limit);
+        let start = Instant::now();
+        let its_own = "KVM: entry failed, hardware error 0x7";
+        let ended = on_serial(its_own);
+        assert_eq!((ended.end, &*ended.output), (End::HostFailed, "hi\n"));
+        assert_eq!(ended.complaints, format!("{its_own}\nRAX=0\n"));
+        assert_eq!(on_screen(its_own).end, End::HostFailed);
+        // The system in the machine can be to blame for these.
+        for other in [
+            "KVM: entry failed, hardware error 0x80000021",
+            "KVM: entry failed, hardware error 0x77",
+            "error: kvm run failed Bad address",
+            "KVM: unknown exit, hardware reason 1f",
+        ] {
+            assert_eq!(on_serial(other).end, End::Broken(other.into()));
+            assert_eq!(on_screen(other).end, End::Broken(other.into()));
+        }
+        assert!(start.elapsed() < limit);
+        // It goes on after these.
+        let goes_on = "echo 'KVM internal error. Suberror: 1' >&2; echo 'a warning: KVM: entry failed' >&2; \
+                       sleep 0.3; exit 33";
+        assert_eq!(shell(goes_on, &[], 10_000).0, End::Success);
     }
 }

@@ -156,5 +156,6 @@ pwsh -NoProfile -File tools/hwinfo/tests/Test-HardwareInventory.ps1
   deben quedar en el del arranque, cuyos demás archivos no pueden cambiar. Lo que QEMU no sabe emular se exige con `output_with_kvm`,
   que solo se comprueba en CI.
 - Cuando a un escenario se le acaba el tiempo, su salida termina con lo que hacía cada CPU y cada hilo (`kernel/src/selftest/stuck.rs`), con los
-  registros y las interrupciones pendientes que da QEMU, y con nombres en lugar de direcciones (`xtask/src/names.rs`). Empezar por ahí.
+  registros y las interrupciones pendientes que da QEMU, y con nombres en lugar de direcciones (`xtask/src/names.rs`). Empezar por ahí, y
+  por lo que dijo QEMU, al final, tras `== QEMU:`. «again» en la salida significa que falló KVM, no el sistema (`End::HostFailed`).
 - El código solo para pruebas va tras la opción `qemu` del kernel y no llega a la imagen publicada.

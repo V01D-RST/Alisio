@@ -23,7 +23,7 @@ use std::time::{Duration, Instant};
 use crate::build::{self, Artifacts};
 use crate::image::Changes;
 use crate::names;
-use crate::qemu::{self, Display, Drive, End, Hardware, MonitorSocket, Watch};
+use crate::qemu::{self, Display, Drive, End, Ended, Hardware, MonitorSocket, Watch};
 use crate::screen::Picture;
 use crate::{codes, image, keyboard, screen};
 
@@ -2206,6 +2206,39 @@ const OBJECTS_DONE: &[&str] = &[
     ENDED_WELL,
 ];
 
+/// Why a scenario has not passed.
+#[derive(Debug, PartialEq, Eq)]
+enum Failure {
+    /// KVM did not go on with the machine, so nothing is known about the system.
+    OfHost(String),
+    Real(String),
+}
+
+impl From<String> for Failure {
+    fn from(why: String) -> Self {
+        Self::Real(why)
+    }
+}
+
+/// Runs a scenario, and once more if KVM failed under it. Any other failure counts at once. Calls `tell` before
+/// it starts again.
+fn on_a_working_host(
+    mut run: impl FnMut() -> Result<(), Failure>,
+    tell: impl FnOnce(&str),
+) -> Result<(), String> {
+    let result = run().or_else(|failure| match failure {
+        Failure::OfHost(why) => {
+            tell(&why);
+            run()
+        }
+        real => Err(real),
+    });
+    result.map_err(|failure| match failure {
+        Failure::OfHost(why) => format!("KVM has failed twice, and never ran it until the end\n{why}"),
+        Failure::Real(why) => why,
+    })
+}
+
 /// Runs the scenarios whose name contains `filter`.
 pub fn run_all(filter: &str) -> Result<(), String> {
     let scenarios: Vec<_> = SCENARIOS.iter().filter(|s| s.name.contains(filter)).collect();
@@ -2215,6 +2248,7 @@ pub fn run_all(filter: &str) -> Result<(), String> {
     check_no_test_code(&release)?;
     let next = AtomicUsize::new(0);
     let failures = Mutex::new(Vec::new());
+    let times_again = AtomicUsize::new(0);
     // Each machine keeps about one CPU busy.
     let workers = std::thread::available_parallelism().map_or(1, |n| n.get());
     std::thread::scope(|scope| {
@@ -2222,7 +2256,13 @@ pub fn run_all(filter: &str) -> Result<(), String> {
             scope.spawn(|| {
                 while let Some(scenario) = scenarios.get(next.fetch_add(1, Ordering::Relaxed)) {
                     let start = Instant::now();
-                    let result = run(scenario, &artifacts, &release);
+                    let result = on_a_working_host(
+                        || run(scenario, &artifacts, &release),
+                        |why| {
+                            times_again.fetch_add(1, Ordering::Relaxed);
+                            println!("again {}: KVM failed\n{why}", scenario.name);
+                        },
+                    );
                     let mark = if result.is_ok() { "ok  " } else { "FAIL" };
                     println!("{mark}  {} ({:.1} s)", scenario.name, start.elapsed().as_secs_f32());
                     if let Err(e) = result {
@@ -2234,8 +2274,14 @@ pub fn run_all(filter: &str) -> Result<(), String> {
     });
     let failures = failures.into_inner().unwrap();
     println!("{} of {} scenarios passed", scenarios.len() - failures.len(), scenarios.len());
+    if let times @ 1.. = times_again.into_inner() {
+        println!("KVM failed under {times} of them, which had to start again: see above");
+    }
     if failures.is_empty() { Ok(()) } else { Err(failures.join("\n")) }
 }
+
+/// Comes before what QEMU said about a machine, after what the machine did.
+const FROM_QEMU: &str = "== QEMU:\n";
 
 /// The keyboard only remembers a few keys that nobody has read yet.
 fn press(key: &str) -> String {
@@ -2272,7 +2318,7 @@ fn calls_of<'a>(typists: &'a [Call]) -> Vec<(&'a str, &'a dyn Fn())> {
     typists.iter().map(|(when, typist)| (*when, &**typist as &dyn Fn())).collect()
 }
 
-fn run(scenario: &Scenario, artifacts: &Artifacts, release: &Artifacts) -> Result<(), String> {
+fn run(scenario: &Scenario, artifacts: &Artifacts, release: &Artifacts) -> Result<(), Failure> {
     // QEMU gives a meaning to commas in file names.
     let id = scenario.name.replace(|c: char| !c.is_ascii_alphanumeric(), "-");
     let dir = build::output_dir()?;
@@ -2342,7 +2388,7 @@ fn run(scenario: &Scenario, artifacts: &Artifacts, release: &Artifacts) -> Resul
     let machine = qemu::machine(&disk, &variables, &hardware)?;
     let picture = dir.join(format!("{id}.ppm"));
     let _ = std::fs::remove_file(&picture); // from an earlier run
-    let (end, output) = if scenario.on_screen {
+    let Ended { end, output, complaints } = if scenario.on_screen {
         let Scenario { output, never, typed, .. } = scenario;
         qemu::watch_screen(machine, &picture, output, never, &commands_of(typed)?, TIME_LIMIT)
     } else {
@@ -2388,12 +2434,15 @@ fn run(scenario: &Scenario, artifacts: &Artifacts, release: &Artifacts) -> Resul
             echo: false,
             ask_why: Some(&ask_why),
         };
-        let (end, output) = qemu::supervise(machine, watch, TIME_LIMIT);
-        let output = if end == End::TimedOut { names::put(&output, kernel.unwrap_or(&[])) } else { output };
-        (end, output)
+        let mut ended = qemu::supervise(machine, watch, TIME_LIMIT);
+        if ended.end == End::TimedOut {
+            ended.output = names::put(&ended.output, kernel.unwrap_or(&[]));
+        }
+        ended
     };
     // To look at what happened when all went well too.
-    std::fs::write(dir.join(format!("{id}.txt")), &output).map_err(|e| e.to_string())?;
+    let all = format!("{output}\n{FROM_QEMU}{complaints}");
+    std::fs::write(dir.join(format!("{id}.txt")), all).map_err(|e| e.to_string())?;
     let is_for_logs = matches!(scenario.program, FirstProgram::Init)
         && !matches!(scenario.drive, Drive::Internal | Drive::WriteProtectedUsb);
     let changes = Changes {
@@ -2440,13 +2489,15 @@ fn run(scenario: &Scenario, artifacts: &Artifacts, release: &Artifacts) -> Resul
     {
         return Ok(());
     }
-    Err(format!(
+    let fail = if end == End::HostFailed { Failure::OfHost } else { Failure::Real };
+    Err(fail(format!(
         "ended with {end:?}, expected {:?}; missing output: {missing:?}; \
          wrong output: {wrong:?}; too many reports: {too_many_reports}; mixed messages: {mixed:?}; disks: {disks:?}; \
-         codes: {codes:?}; screen: {seen:?}\n{}",
+         codes: {codes:?}; screen: {seen:?}\n{}\n{FROM_QEMU}{}",
         scenario.end,
-        shorten(output.trim())
-    ))
+        shorten(output.trim()),
+        shorten(complaints.trim())
+    )))
 }
 
 fn check_picture(picture: &Path, expected: &[&str]) -> Result<(), String> {
@@ -2550,7 +2601,7 @@ pub fn run_interactive(cmdline: &str) -> Result<(), String> {
     let typists = typists(BOOT.typed, &monitor)?;
     let calls = calls_of(&typists);
     let watch = Watch { echo: true, calls: &calls, ..Watch::default() };
-    let (end, _) = qemu::supervise(machine, watch, TIME_LIMIT);
+    let end = qemu::supervise(machine, watch, TIME_LIMIT).end;
     println!("\n== machine ended: {end:?} ({})", qemu::accelerator());
     if end == End::Success { Ok(()) } else { Err("the kernel did not report success".into()) }
 }
@@ -2607,12 +2658,40 @@ pub fn boot_release(times: usize) -> Result<Vec<String>, String> {
         let typists = typists(BOOT.typed, &monitor)?;
         let calls = calls_of(&typists);
         let watch = Watch { stop_after: &[ENDED_WELL], calls: &calls, ..Watch::default() };
-        match qemu::supervise(machine, watch, TIME_LIMIT) {
-            (End::TextSeen, output) => Ok(output),
-            (end, output) => Err(format!("ended with {end:?}\n{}", shorten(output.trim()))),
+        let Ended { end, output, complaints } = qemu::supervise(machine, watch, TIME_LIMIT);
+        match end {
+            End::TextSeen => Ok(output),
+            _ => Err(format!("ended with {end:?}\n{}\n{FROM_QEMU}{complaints}", shorten(output.trim()))),
         }
     };
     let outputs = (0..times).map(boot).collect();
     [&disk, &variables].into_iter().for_each(|file| _ = std::fs::remove_file(file));
     outputs
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What comes of a scenario that ends like that each time it runs, how many it has run, and how many times
+    /// somebody has been told that it was going to start again.
+    fn outcome(mut results: Vec<Result<(), Failure>>) -> (Result<(), String>, usize, usize) {
+        let all = results.len();
+        let mut told = 0;
+        let result = on_a_working_host(|| results.remove(0), |_| told += 1);
+        (result, all - results.len(), told)
+    }
+
+    #[test]
+    fn only_a_failure_of_the_host_gives_another_chance() {
+        let of_host = || Err(Failure::OfHost("its registers".into()));
+        let real = || Err(Failure::Real("it is slow".into()));
+        assert_eq!(outcome(vec![Ok(()), Ok(())]), (Ok(()), 1, 0));
+        assert_eq!(outcome(vec![real(), Ok(())]), (Err("it is slow".into()), 1, 0));
+        assert_eq!(outcome(vec![of_host(), Ok(()), Ok(())]), (Ok(()), 2, 1));
+        assert_eq!(outcome(vec![of_host(), real(), Ok(())]), (Err("it is slow".into()), 2, 1));
+        let (result, runs, told) = outcome(vec![of_host(), of_host(), Ok(())]);
+        assert!(result.is_err_and(|why| why.contains("twice") && why.contains("its registers")));
+        assert_eq!((runs, told), (2, 1));
+    }
 }

@@ -360,5 +360,11 @@ está sin probar hasta que lo lance por primera vez.
   AMD. GitHub Actions sí tiene KVM.
 - Las máquinas de GitHub Actions pueden ser AMD o Intel. En las AMD, IBRS y otras protecciones de Intel no se ejecutan de verdad,
   y QEMU declara que no hay Meltdown: para probarlo hay que quitar `arch-capabilities` a la CPU del escenario.
+- **KVM falla a veces en GitHub Actions:** `KVM: entry failed, hardware error 0x7`, 2 veces en 89 trabajos, ambas en un Xeon 6975P-C. La
+  máquina se queda parada, y el kernel no puede ni contestar a una NMI. Ese número significa que no valen los campos que escribe KVM; si no
+  valiera el estado del sistema, sería otro. `xtask` lo reconoce, repite una vez ese escenario y lo dice. Cualquier otro fallo cuenta a la
+  primera.
+- El QEMU 8.2.2 de la nube se cae de vez en cuando al emular (2 de unos 4500 arranques), en `address_space_translate_for_iotlb`. Con KVM
+  no usa esa parte.
 - Las cifras de tiempo de la nube y de CI no sirven como rendimiento.
 - PowerShell se descarga de `packages.microsoft.com` (paquete `powershell`).
