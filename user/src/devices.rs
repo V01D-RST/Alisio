@@ -1,3 +1,17 @@
+// Copyright 2027 V01D-RST
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
 //! Devices, and what a program needs to drive one (docs/adr/0014).
 //!
 //! The only right addresses for a device are those of [`Device::lend`], and only until that loan is closed.
@@ -58,6 +72,9 @@ pub enum Which {
     Class(u32),
     /// The same for the interfaces of what is on USB.
     Interface(u32),
+    /// It is not a device: it is the partition from which the computer started. It is the only one that can be
+    /// written, and only by this program: see [`crate::manager::boot`].
+    BootPartition,
 }
 
 impl Which {
@@ -68,6 +85,7 @@ impl Which {
             }
             Self::Class(class) => (Connection::Pci, class == identity.class),
             Self::Interface(class) => (Connection::Usb, class == identity.class),
+            Self::BootPartition => return false,
         };
         is_it && identity.connection == connection
     }

@@ -1,7 +1,23 @@
+// Copyright 2027 V01D-RST
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
 //! What some programs can ask `init` for: what is running, to end it, and to restart the computer
-//! (docs/adr/0017). Others tell it which devices they find (docs/adr/0018).
+//! (docs/adr/0017). Others tell it which devices they find (docs/adr/0018), and which partitions (docs/adr/0019).
 //!
 //! Each one has a channel only for that. It is not a door, because there never will be another `init` behind it.
+
+use core::fmt;
 
 use alisio_abi::program::*;
 
@@ -11,6 +27,7 @@ use crate::messages::{ask, send};
 use crate::names::Name;
 use crate::objects::Owned;
 use crate::programs::Limits;
+use crate::storage::gpt::{Guid, Partition};
 use crate::waits::after;
 
 /// The name of that channel.
@@ -32,6 +49,27 @@ pub enum Request {
     /// There is another device, and this is the door for its driver. It is closed when the device is not there
     /// any more. If `init` does not want it, it closes the other side. Nobody waits for an answer.
     Found(Identity, Handle),
+    /// The same for a partition of the disk that this program drives. There are two doors: with the second one,
+    /// it can also be written.
+    FoundPartition(Partition, [Handle; 2]),
+    /// All that was there when this program started has been told. Nobody waits for an answer.
+    AllIsFound,
+}
+
+/// Something that a program can drive, or use as if it did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Thing {
+    Device(Identity),
+    Partition(Partition),
+}
+
+impl fmt::Display for Thing {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        match self {
+            Self::Device(identity) => identity.fmt(f),
+            Self::Partition(partition) => write!(f, "partition {}", partition.number),
+        }
+    }
 }
 
 /// One of those that `init` looks after.
@@ -60,7 +98,7 @@ pub enum State {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Device {
-    pub identity: Identity,
+    pub what: Thing,
     /// The program that drives it.
     pub driver: Option<Name>,
 }
@@ -85,7 +123,7 @@ pub enum Answer {
 }
 
 /// Messages have a number that says what they are, and then up to these, or a name.
-const MOST_NUMBERS: usize = 6;
+const MOST_NUMBERS: usize = 7;
 
 /// Writes the number that says what it is, a name that can be empty, and what it needs.
 fn write(letter: &mut Letter, kind: u8, name: Option<Name>, numbers: &[u64]) {
@@ -131,6 +169,21 @@ fn read_identity(&[connection, vendor, model, class]: &[u64; 4]) -> Option<Ident
     })
 }
 
+fn numbers_of_partition(partition: Partition) -> [u64; 7] {
+    let Partition { number, kind, id, start, count } = partition;
+    let [[a, b], [c, d]] = [kind, id].map(|guid| {
+        let guid = u128::from_le_bytes(guid);
+        [guid as u64, (guid >> 64) as u64]
+    });
+    [number.into(), start, count, a, b, c, d]
+}
+
+fn read_partition(&[number, start, count, a, b, c, d]: &[u64; 7]) -> Option<Partition> {
+    let guid = |[low, high]: [u64; 2]| -> Guid { (u128::from(high) << 64 | u128::from(low)).to_le_bytes() };
+    let [kind, id] = [[a, b], [c, d]].map(guid);
+    Some(Partition { number: number.try_into().ok()?, kind, id, start, count })
+}
+
 impl Request {
     fn write(self, letter: &mut Letter) {
         match self {
@@ -143,6 +196,12 @@ impl Request {
                 write(letter, 6, None, &numbers_of(identity));
                 (letter.handles[0], letter.count) = (door, 1);
             }
+            Self::FoundPartition(partition, doors) => {
+                write(letter, 7, None, &numbers_of_partition(partition));
+                letter.handles[..2].copy_from_slice(&doors);
+                letter.count = 2;
+            }
+            Self::AllIsFound => write(letter, 8, None, &[]),
         }
     }
 
@@ -154,6 +213,10 @@ impl Request {
             ((4, None, _), []) => Self::Memory,
             ((5, None, _), []) => Self::Restart,
             ((6, None, [a, b, c, d, ..]), [door]) => Self::Found(read_identity(&[a, b, c, d])?, *door),
+            ((7, None, numbers), &[reads, writes]) => {
+                Self::FoundPartition(read_partition(&numbers)?, [reads, writes])
+            }
+            ((8, None, _), []) => Self::AllIsFound,
             _ => return None,
         })
     }
@@ -167,7 +230,12 @@ impl Answer {
                 let numbers = [state as u64, starts, memory, threads, limits.memory, limits.threads];
                 write(letter, 1, Some(name), &numbers);
             }
-            Self::Device(Device { identity, driver }) => write(letter, 2, driver, &numbers_of(identity)),
+            Self::Device(Device { what: Thing::Device(identity), driver }) => {
+                write(letter, 2, driver, &numbers_of(identity));
+            }
+            Self::Device(Device { what: Thing::Partition(partition), driver }) => {
+                write(letter, 5, driver, &numbers_of_partition(partition));
+            }
             Self::Memory(Memory { all, free, programs }) => write(letter, 3, None, &[all, free, programs]),
             Self::Refused => write(letter, 4, None, &[]),
         }
@@ -176,14 +244,17 @@ impl Answer {
     fn read(letter: &Letter) -> Option<Self> {
         Some(match read(letter)? {
             (0, ..) => Self::Done,
-            (1, Some(name), [state, starts, memory, threads, limit, most_threads]) => {
+            (1, Some(name), [state, starts, memory, threads, limit, most_threads, _]) => {
                 let states = [State::Running, State::Ending, State::Waiting, State::Over];
                 let state = *states.get(state as usize)?;
                 let limits = Limits { memory: limit, threads: most_threads };
                 Self::Program(Program { name, state, starts, memory, threads, limits })
             }
             (2, driver, [a, b, c, d, ..]) => {
-                Self::Device(Device { identity: read_identity(&[a, b, c, d])?, driver })
+                Self::Device(Device { what: Thing::Device(read_identity(&[a, b, c, d])?), driver })
+            }
+            (5, driver, numbers) => {
+                Self::Device(Device { what: Thing::Partition(read_partition(&numbers)?), driver })
             }
             (3, _, [all, free, programs, ..]) => Self::Memory(Memory { all, free, programs }),
             (4, ..) => Self::Refused,
@@ -220,6 +291,22 @@ impl Init {
         Ok(())
     }
 
+    /// See [`Request::FoundPartition`].
+    pub fn tell_of_partition(&self, partition: Partition, reads: Owned, writes: Owned) -> Result<(), Error> {
+        let mut letter = Letter::EMPTY;
+        Request::FoundPartition(partition, [reads.get(), writes.get()]).write(&mut letter);
+        send(self.0, &letter)?;
+        [reads, writes].into_iter().for_each(|door| _ = door.release());
+        Ok(())
+    }
+
+    /// See [`Request::AllIsFound`].
+    pub fn say_that_all_is_found(&self) -> Result<(), Error> {
+        let mut letter = Letter::EMPTY;
+        Request::AllIsFound.write(&mut letter);
+        send(self.0, &letter)
+    }
+
     /// All those that it looks after, in the order of its table.
     pub fn programs(&self) -> impl Iterator<Item = Program> {
         (0..).map_while(|number| match self.ask(Request::Program(number)) {
@@ -241,6 +328,13 @@ mod tests {
     use super::*;
 
     const NAME: Name = Name::new("keyboard");
+    const PARTITION: Partition = Partition {
+        number: 7,
+        kind: *b"0123456789abcdef",
+        id: *b"ABCDEFGHIJKLMNOP",
+        start: 1 << 40 | 1,
+        count: 1 << 50 | 2,
+    };
 
     fn letter(write: impl FnOnce(&mut Letter)) -> Letter {
         let mut letter = Letter::EMPTY;
@@ -252,8 +346,16 @@ mod tests {
     fn a_request_is_understood_at_the_other_side() {
         let identity =
             Identity { connection: Connection::Usb, vendor: 0xffff, model: 0x1234, class: 3 << 16 };
-        let all = [Request::Program(7), Request::End(NAME), Request::Device(!0), Request::Memory];
-        for request in all.into_iter().chain([Request::Restart, Request::Found(identity, Handle(7))]) {
+        for request in [
+            Request::Program(7),
+            Request::End(NAME),
+            Request::Device(!0),
+            Request::Memory,
+            Request::Restart,
+            Request::Found(identity, Handle(7)),
+            Request::FoundPartition(PARTITION, [Handle(7), Handle(9)]),
+            Request::AllIsFound,
+        ] {
             assert_eq!(Request::read(&letter(|letter| request.write(letter))), Some(request));
         }
     }
@@ -266,8 +368,9 @@ mod tests {
         };
         let device = |connection, driver| {
             let identity = Identity { connection, vendor: 0xffff, model: 0x1234, class: 0x0c_0330 };
-            Answer::Device(Device { identity, driver })
+            Answer::Device(Device { what: Thing::Device(identity), driver })
         };
+        let partition = |driver| Answer::Device(Device { what: Thing::Partition(PARTITION), driver });
         for answer in [
             Answer::Done,
             Answer::Refused,
@@ -277,6 +380,8 @@ mod tests {
             program(State::Over),
             device(Connection::Pci, None),
             device(Connection::Usb, Some(NAME)),
+            partition(None),
+            partition(Some(NAME)),
             Answer::Memory(Memory { all: 9, free: 5, programs: 1 }),
         ] {
             assert_eq!(Answer::read(&letter(|letter| answer.write(letter))), Some(answer));
@@ -296,19 +401,22 @@ mod tests {
         assert!(!with(|letter| letter.len -= 1));
         assert!(!with(|letter| letter.len += 1));
         assert!(!with(|letter| letter.len = Letter::MAX_LEN as u32));
-        assert!(!with(|letter| letter.bytes[0] = 0) && !with(|letter| letter.bytes[0] = 7));
+        assert!(!with(|letter| letter.bytes[0] = 0) && !with(|letter| letter.bytes[0] = 9));
         assert!(!with(|letter| letter.bytes[0] = 5), "that has no name");
         assert!(!with(|letter| letter.bytes[1] = b' '));
         assert!(!with(|letter| letter.bytes[1..].fill(0)), "whom?");
-        let found = |numbers: &[u64], handles: &[Handle]| {
-            let mut letter = letter(|letter| write(letter, 6, None, numbers));
+        let found = |kind, numbers: &[u64], handles: &[Handle]| {
+            let mut letter = letter(|letter| write(letter, kind, None, numbers));
             letter.handles[..handles.len()].copy_from_slice(handles);
             letter.count = handles.len() as u32;
             Request::read(&letter).is_some()
         };
-        assert!(found(&[1, 2, 3, 4], &[Handle(5)]));
-        assert!(!found(&[1, 2, 3, 4], &[]) && !found(&[1, 2, 3, 4], &[Handle(5), Handle(7)]));
-        assert!(!found(&[2, 2, 3, 4], &[Handle(5)]) && !found(&[1, 1 << 16, 3, 4], &[Handle(5)]));
+        assert!(found(6, &[1, 2, 3, 4], &[Handle(5)]));
+        assert!(!found(6, &[1, 2, 3, 4], &[]) && !found(6, &[1, 2, 3, 4], &[Handle(5), Handle(7)]));
+        assert!(!found(6, &[2, 2, 3, 4], &[Handle(5)]) && !found(6, &[1, 1 << 16, 3, 4], &[Handle(5)]));
+        let two = [Handle(5), Handle(7)];
+        assert!(found(7, &[1; 7], &two) && !found(7, &[1; 7], &two[..1]) && !found(7, &[1 << 32; 7], &two));
+        assert!(found(8, &[], &[]) && !found(8, &[], &two[..1]));
         let strange = letter(|letter| write(letter, 1, Some(NAME), &[4]));
         assert_eq!(Answer::read(&strange), None, "there is no such state");
         let long = letter(|letter| write(letter, 1, None, &[4; MOST_NUMBERS + 1]));

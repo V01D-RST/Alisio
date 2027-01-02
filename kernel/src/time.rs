@@ -1,3 +1,17 @@
+// Copyright 2027 V01D-RST
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
 //! The clock, which is the time-stamp counter of the CPU, and the timer that follows it.
 
 use core::hint::spin_loop;
@@ -151,6 +165,17 @@ pub fn set_alarm(time: Option<u64>) {
         // SAFETY: `start` has checked that the CPU has this mode.
         (None, Alarm::Deadline) => unsafe { apic::set_deadline(0) },
         (None, Alarm::Countdown { apic, .. }) => apic.set_countdown(0),
+    }
+}
+
+/// What the timer of this CPU is waiting for, or 0 if it has nothing to do. It may not have started.
+#[cfg(feature = "qemu")]
+pub fn timer_here() -> u64 {
+    match CLOCK.get().map(|clock| &clock.alarm) {
+        // SAFETY: `start` has checked that the CPU has this mode.
+        Some(Alarm::Deadline) => unsafe { apic::deadline() },
+        Some(Alarm::Countdown { apic, .. }) => apic.countdown().into(),
+        None => 0,
     }
 }
 

@@ -1,3 +1,17 @@
+// Copyright 2027 V01D-RST
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
 //! Services that fail, clients that lie, and what the manager does with them.
 
 use core::arch::asm;
@@ -5,9 +19,10 @@ use core::arch::asm;
 use alisio_abi::probe::*;
 use alisio_abi::program::*;
 use system::birth::{First, LOG_SERVICE, MACHINE, Own, receive_own};
+use system::console::CONSOLE;
 use system::doors::{Failure, Service, connect};
 use system::log::Request;
-use system::log::follow::{FOLLOWER, Followed, Follower};
+use system::log::follow::{Followed, Follower};
 use system::manager::Outcome;
 use system::manager::table::{Entry, Kind};
 use system::messages::{ask, create_channel, send};
@@ -22,7 +37,7 @@ use crate::console::{FRAGILE, TYPING};
 use crate::failures::{ARCHIVE, PLACE, open_handles};
 use crate::objects::PAGE;
 use crate::team::{MS, SECOND, soon};
-use crate::{family, finders, requests, usb};
+use crate::{disks, family, finders, requests, usb};
 
 /// A service that counts, and fails if it is asked to.
 pub const COUNTS: u64 = CHILDREN + 15;
@@ -76,7 +91,7 @@ pub const LOG: Entry = Entry { program: "log", writes_log: true, ..service(LOG_S
 const ALL_KINDS: &[Entry] = &[
     once(Name::new("client"), USES_THEM, &[LOG_SERVICE, COUNTER, MIDDLE, BROKEN, DEAF, MISSING]),
     once(Name::new("liar"), LIES, &[LOG_SERVICE, VICTIM]),
-    once(FOLLOWER, FOLLOWS_THE_LOG, &[LOG_SERVICE]),
+    once(CONSOLE, FOLLOWS_THE_LOG, &[LOG_SERVICE]),
     once(Name::new("witness"), IS_IN_BETWEEN, &[LOG_SERVICE, VICTIM]),
     service(MIDDLE, ASKS_FOR_OTHERS, &[LOG_SERVICE, COUNTER]),
     service(COUNTER, COUNTS, &[LOG_SERVICE]),
@@ -135,16 +150,13 @@ const NOBODY_THERE: &[Entry] = &[
     service(MIDDLE, NEVER_STARTS, &[COUNTER]),
     service(BROKEN, NEVER_STARTS, &[MIDDLE]),
     once(Name::new("patient"), WAITS_A_WHILE, &[LOG_SERVICE]),
-    once(FOLLOWER, FOLLOWS_THE_LOG_TO_THE_END, &[LOG_SERVICE]),
+    once(CONSOLE, FOLLOWS_THE_LOG_TO_THE_END, &[LOG_SERVICE]),
 ];
 
 /// While the only one that says something is the one that looks after the others, which does not need a service
 /// for that.
-const NOBODY_ELSE_SPEAKS: &[Entry] = &[
-    once(Name::new("quiet"), ENDS_QUIETLY, &[]),
-    once(FOLLOWER, FOLLOWS_WHAT_ONE_SAYS, &[LOG_SERVICE]),
-    LOG,
-];
+const NOBODY_ELSE_SPEAKS: &[Entry] =
+    &[once(Name::new("quiet"), ENDS_QUIETLY, &[]), once(CONSOLE, FOLLOWS_WHAT_ONE_SAYS, &[LOG_SERVICE]), LOG];
 
 pub fn manage_them(detail: u64, first: First) {
     let starter = Starter::new(&first.own, ARCHIVE, PLACE).expect("the kernel gives it");
@@ -160,6 +172,7 @@ pub fn manage_them(detail: u64, first: First) {
         6 => requests::TABLE,
         7 => finders::TABLE,
         8 => usb::TABLE,
+        9 => disks::TABLE,
         _ => NOBODY_ELSE_SPEAKS,
     };
     let outcome = manager::run(table, starter, &first);

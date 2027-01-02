@@ -1,3 +1,17 @@
+// Copyright 2027 V01D-RST
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
 //! 16550-compatible serial port, polled.
 //!
 //! Register layout from the TI/National PC16550D datasheet, section 8 "Registers".
@@ -15,6 +29,7 @@ const FIFO_CONTROL: u16 = 2;
 const LINE_CONTROL: u16 = 3;
 const MODEM_CONTROL: u16 = 4;
 const LINE_STATUS: u16 = 5;
+const SCRATCH: u16 = 7;
 
 const LINE_STATUS_DATA_READY: u8 = 1 << 0;
 const LINE_STATUS_TRANSMIT_EMPTY: u8 = 1 << 5;
@@ -67,6 +82,11 @@ impl<P: PortIo> Uart<P> {
         if self.wait_for(LINE_STATUS_TRANSMIT_EMPTY) {
             self.write(DATA, byte);
         }
+    }
+
+    /// What somebody has left in the register that the device does not use for anything.
+    pub fn note(&self) -> u8 {
+        self.read(SCRATCH)
     }
 
     fn wait_for(&self, status: u8) -> bool {

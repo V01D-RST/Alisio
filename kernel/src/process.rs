@@ -1,3 +1,17 @@
+// Copyright 2027 V01D-RST
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
 //! Programs that are running, and the objects that they can use (docs/adr/0007).
 //!
 //! An object goes on while something needs it: a handle, a thread that runs in it, or a region of a
@@ -9,6 +23,7 @@ use alloc::vec::Vec;
 use core::fmt;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
+use alisio_abi::boot::BootPartition;
 use alisio_abi::program::{Error, Rights, Status, first_rights};
 use alisio_arch::gateway::{CALL, Registers, Stop};
 use alisio_kcore::exception::{Exception, PAGE_FAULT};
@@ -21,7 +36,7 @@ use crate::console::println;
 use crate::devices::{self, Device, Interrupt, Loan};
 use crate::groups::{Group, OpenGroup};
 use crate::lock::Lock;
-use crate::program::{Others, Presence};
+use crate::program::{self, Others, Presence};
 use crate::space::{Memory, Space};
 use crate::threads::{self, SpawnError};
 use crate::view::View;
@@ -399,7 +414,9 @@ impl Process {
             (Object::Machine, first_rights::MACHINE),
         ];
         let len = others.as_ref().map_or(0, |(_, len)| *len);
-        let bytes = [cpus::working().count() as u64, len].into_iter().flat_map(u64::to_le_bytes).collect();
+        let partition = program::BOOT_PARTITION.get().unwrap_or(&BootPartition::NONE).to_numbers();
+        let numbers = [cpus::working().count() as u64, len].into_iter().chain(partition);
+        let bytes = numbers.flat_map(u64::to_le_bytes).collect();
         let only_read = first_rights::MEMORY.without(Rights::WRITE.and(Rights::EXECUTE));
         objects.extend(others.map(|(memory, _)| (Object::Memory(memory), only_read)));
         let mut parcel = Parcel::from([Message { bytes, objects, reply: None }]);

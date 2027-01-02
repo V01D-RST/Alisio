@@ -1,4 +1,18 @@
-//! Whoever shows the log to a person sees each line when it is written.
+// Copyright 2027 V01D-RST
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Whoever shows the log to a person, or saves it, sees each line when it is written.
 //!
 //! It asks for what comes after some position, and the service sends it when there is something, once for each
 //! time. So a slow one never has more than a piece on its way, and nobody waits for it.
@@ -6,6 +20,7 @@
 use alisio_abi::program::*;
 
 use super::{Request, read_from};
+use crate::console::CONSOLE;
 use crate::doors::connect;
 use crate::messages::{receive, send};
 use crate::names::Name;
@@ -13,41 +28,46 @@ use crate::objects::Owned;
 use crate::server::{Connection, Server};
 use crate::waits::wait_for;
 
-/// The only one that can: there is what every program says.
-pub const FOLLOWER: Name = Name::new("console");
+/// Who saves the log.
+pub const LOG_SAVER: Name = Name::new("log-saver");
+/// The only ones that can: there is what every program says.
+const FOLLOWERS: [Name; 2] = [CONSOLE, LOG_SAVER];
 
-/// For the service: who waits for what comes next, and from where. If several do, it is the last one.
+/// For the service: which of [`FOLLOWERS`] waits for what comes next, and from where. If one asks twice, only the
+/// last time counts.
 #[derive(Debug, Default)]
-pub struct Followed(Option<(Connection, u64)>);
+pub struct Followed([Option<(Connection, u64)>; FOLLOWERS.len()]);
 
 impl Followed {
     /// Somebody has asked for that. Returns whether they can.
     pub fn add(&mut self, server: &Server, who: Connection, from: u64) -> bool {
-        let can = server.client(who).is(FOLLOWER);
-        if can {
-            self.0 = Some((who, from));
-        }
-        can
+        let client = server.client(who);
+        let place = FOLLOWERS.iter().zip(&mut self.0).find(|(name, _)| client.is(**name));
+        place.map(|(_, place)| *place = Some((who, from))).is_some()
     }
 
     /// Sends what there is, if there is something. [`NEWS`](crate::birth::NEWS) tells the service that the first
     /// program has written something, but nothing tells what the kernel writes by itself: that has to wait until
     /// a program says something.
     pub fn send(&mut self, server: &Server, machine: Handle) {
-        let Some((who, from)) = self.0 else { return };
-        let Some(channel) = server.channel(who) else {
-            self.0 = None;
-            return;
-        };
-        let mut text = [0; LOG_PIECE as usize];
-        if let Ok((start, len @ 1..)) = read_from(machine, from, &mut text) {
-            let mut letter = Letter::EMPTY;
-            write_piece(&mut letter, start, &text[..len]);
-            // Whoever does not get it does not follow this any more.
-            _ = send(channel, &letter);
-            self.0 = None;
+        for place in &mut self.0 {
+            // Somebody who is not there does not wait for anything.
+            place.take_if(|(who, from)| {
+                server.channel(*who).is_none_or(|channel| send_piece(channel, machine, *from))
+            });
         }
     }
+}
+
+/// Returns whether there was something.
+fn send_piece(channel: Handle, machine: Handle, from: u64) -> bool {
+    let mut text = [0; LOG_PIECE as usize];
+    let Ok((start, len @ 1..)) = read_from(machine, from, &mut text) else { return false };
+    let mut letter = Letter::EMPTY;
+    write_piece(&mut letter, start, &text[..len]);
+    // Whoever does not get it does not follow this any more.
+    _ = send(channel, &letter);
+    true
 }
 
 /// What the service sends: where it starts, and the text.

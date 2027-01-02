@@ -1,3 +1,17 @@
+// Copyright 2027 V01D-RST
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
 //! How to tell the controller what a device is like (xHCI, sections 4.5 and 6.2).
 
 use super::blocks::Slot;
@@ -56,6 +70,13 @@ pub enum Kind {
     InterruptIn = 7,
 }
 
+impl Kind {
+    /// It moves a lot of data, whenever there is time.
+    pub fn is_bulk(self) -> bool {
+        matches!(self, Self::BulkIn | Self::BulkOut)
+    }
+}
+
 /// (section 6.2.3).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct EndpointContext {
@@ -99,23 +120,31 @@ impl EndpointContext {
 /// The context that the control endpoint has.
 pub const CONTROL: u8 = 1;
 
-/// Writes what the controller has to know from now on (section 6.2.5). `size` is that of a context. Those that
-/// change are the slot, always, and each of the endpoints, with the number of its context.
+/// What the controller has to know from now on. Those that change are the slot, always, and each of the
+/// endpoints, with the number of its context.
+pub struct Input<'a, E> {
+    pub slot: &'a SlotContext,
+    pub endpoints: E,
+    /// The controller already has those endpoints, and it has to forget all about them before.
+    pub replaces: bool,
+}
+
+/// Writes that (section 6.2.5). `size` is that of a context.
 pub fn write_input(
     shared: &Shared,
     place: usize,
     size: usize,
-    slot: &SlotContext,
-    endpoints: impl IntoIterator<Item = (u8, EndpointContext)>,
+    input: Input<impl IntoIterator<Item = (u8, EndpointContext)>>,
 ) {
     shared.clear(place..place + input_size(size));
-    let mut changes = 1;
-    shared.write_all(place + size, &slot.words());
-    for (number, endpoint) in endpoints {
-        changes |= 1 << number;
+    let mut changed = 0;
+    shared.write_all(place + size, &input.slot.words());
+    for (number, endpoint) in input.endpoints {
+        changed |= 1 << number;
         shared.write_all(place + size * (1 + usize::from(number)), &endpoint.words());
     }
-    shared.write(place + 4, changes);
+    shared.write(place, if input.replaces { changed } else { 0 });
+    shared.write(place + 4, changed | 1);
 }
 
 /// What [`write_input`] needs, if a context has that size.
@@ -187,13 +216,13 @@ mod tests {
             ring: 0x9000,
         };
         for size in [32, 64] {
-            write_input(
-                &shared,
-                0x100,
-                size,
-                &slot,
-                [(3, one), (4, EndpointContext { ring: 0xa000, ..one })],
-            );
+            let endpoints = [(3, one), (4, EndpointContext { ring: 0xa000, ..one })];
+            let write = |replaces| {
+                write_input(&shared, 0x100, size, Input { slot: &slot, endpoints, replaces });
+            };
+            write(true);
+            assert_eq!([shared.read(0x100), shared.read(0x104)], [0b11000, 0b11001]);
+            write(false);
             assert_eq!([shared.read(0x100), shared.read(0x104)], [0, 0b11001]);
             assert_eq!(shared.read(0x100 + size), 5);
             assert_eq!(shared.read(0x100 + 4 * size + 8), 0x9001);

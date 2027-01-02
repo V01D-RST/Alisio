@@ -1,3 +1,19 @@
+<!--
+Copyright 2027 V01D-RST
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+-->
+
 # Alisio
 
 Sistema operativo de escritorio x86_64 con kernel propio. Especificación completa: [docs/SPEC.md](docs/SPEC.md).
@@ -19,13 +35,15 @@ Sistema operativo de escritorio x86_64 con kernel propio. Especificación comple
 - Una rama por tarea y pull request; fusiona solo el usuario. No reescribir `main` ni cambiar los ajustes o la
   visibilidad del repositorio. No subir secretos, números de serie, imágenes de disco ni binarios grandes.
 
+- Todo archivo nuevo empieza con el aviso de la licencia Apache-2.0, `Copyright 2027 V01D-RST`, copiado de otro del mismo tipo. Lo comprueba
+  `cargo xtask check` con `xtask/src/notice.rs`, que dice cuáles no lo llevan. Lo que sea de otros conserva el suyo.
 - Las decisiones de arquitectura están en [docs/adr/](docs/adr/README.md). Cambiar una exige un ADR nuevo.
 
 ## Comandos
 
 ```sh
 tools/setup-dev.sh      # una vez por sesión en la nube: QEMU, OVMF y utilidades
-cargo xtask check       # formato, avisos, pruebas unitarias y escenarios de QEMU; lo mismo que CI
+cargo xtask check       # formato, avisos, licencia, pruebas unitarias y escenarios de QEMU; lo mismo que CI
 cargo xtask test        # igual, sin formato ni avisos
 cargo xtask boot        # solo los escenarios de QEMU; `boot crash` elige los que tengan ese texto en el nombre
 cargo xtask measure     # mide el rendimiento y guarda una fila en docs/rendimiento
@@ -43,7 +61,7 @@ pwsh -NoProfile -File tools/hwinfo/tests/Test-HardwareInventory.ps1
 - `.github/workflows/release.yml` publica una versión en Releases. **Lo lanza solo el usuario**, nunca Claude: ver
   `docs/pruebas/README.md`. Desde una sesión en la nube no se pueden crear versiones.
 - `abi/src/crash_log.rs`: formato del registro que sobrevive al reinicio. Lo escribe el kernel y lo guarda
-  `boot/src/crash_report.rs`, el único código que escribe en un disco.
+  `boot/src/crash_report.rs`. Fuera del cargador, solo escribe en un disco `log-saver`.
 - `kernel/core/src/log_codes.rs`: el registro como códigos QR en la pantalla (ADR 0011), con el codificador de `qr.rs`. Las pruebas los leen
   con `xtask/src/codes.rs`.
 - `boot/`: lógica probada en `lib.rs`; lo que toca el firmware, en `main.rs`, `firmware.rs` y `uefi.rs`.
@@ -70,6 +88,12 @@ pwsh -NoProfile -File tools/hwinfo/tests/Test-HardwareInventory.ps1
   interfaz está en `door.rs`, y quién lo atiende, en `service.rs`. `init` se entera de lo que se conecta por `manager/requests.rs`, solo de
   quien la tabla dice `finds_devices`; la puerta cerrada significa que ya no está. Ejemplo de driver: `user/src/keyboard/usb.rs`. Pruebas:
   `probe/finders.rs`, `probe/usb.rs` y `cargo xtask boot USB`.
+- Discos USB (ADR 0019): `user/src/storage/`, de abajo arriba: `bulk_only.rs`, `disk.rs`, `gpt.rs` y `service.rs`, con un USB simulado en
+  `tests/stick.rs`. Lo que se le puede pedir a una partición, en `door.rs`. **Quién puede escribir se decide una sola vez**, en
+  `manager/boot.rs`: cada partición tiene dos puertas, e `init` solo da la de escritura para la del arranque. Pruebas: `probe/disks.rs`.
+- Registro en el USB (ADR 0019): `user/src/log/saver.rs` decide cuándo, y `libs/fat/` escribe en FAT32 sin tocar lo que ya hay. **En esa
+  biblioteca el orden de las escrituras es lo que evita perder datos:** cambiarlo exige repetir sus pruebas, que cortan la luz en cualquier
+  momento.
 - Pantalla y teclado PS/2 (ADR 0016): el kernel los da como un `Device` más, `kernel/src/devices/built_in.rs` (los de PCIe, en `on_pci.rs`).
   Qué puede pedir el driver al controlador, en `kernel/core/src/keyboard_controller.rs`: una lista cerrada, porque otras órdenes reinician el
   equipo. Mientras un programa tiene la pantalla, el kernel no la toca, salvo si falla (`console.rs`).
@@ -128,5 +152,10 @@ pwsh -NoProfile -File tools/hwinfo/tests/Test-HardwareInventory.ps1
   `docs/rendimiento/README.md`.
 - `xtask/src/scenarios.rs`: qué debe pasar en cada arranque. Un fallo corregido añade aquí su escenario. Lo que salió queda en
   `target/alisio/*.txt`. `typed` teclea cuando ve un texto; `steps`, lo mismo en orden y una sola vez, y lo que va entre llaves es una orden
-  para QEMU: `{device_add usb-kbd,id=first,port=2}`. Lo que QEMU no sabe emular se exige con `output_with_kvm`, que solo se comprueba en CI.
+  para QEMU: `{device_add usb-kbd,id=first,port=2}`. `sticks` conecta otros USB, que tienen que acabar idénticos, y `logs` dice qué registros
+  deben quedar en el del arranque, cuyos demás archivos no pueden cambiar. Lo que QEMU no sabe emular se exige con `output_with_kvm`,
+  que solo se comprueba en CI.
+- Cuando a un escenario se le acaba el tiempo, su salida termina con lo que hacía cada CPU y cada hilo (`kernel/src/selftest/stuck.rs`), con los
+  registros y las interrupciones pendientes que da QEMU, y con nombres en lugar de direcciones (`xtask/src/names.rs`). Empezar por ahí, y
+  por lo que dijo QEMU, al final, tras `== QEMU:`. «again» en la salida significa que falló KVM, no el sistema (`End::HostFailed`).
 - El código solo para pruebas va tras la opción `qemu` del kernel y no llega a la imagen publicada.

@@ -1,3 +1,17 @@
+// Copyright 2027 V01D-RST
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
 //! What a program finds in its channel when it starts.
 //!
 //! The first program gets it from the kernel: see `alisio_abi::program`. The others, from whoever
@@ -5,6 +19,7 @@
 //! [`Name`] for each handle after its process and its space. What does not come there does not exist for that
 //! program.
 
+use alisio_abi::boot::BootPartition;
 use alisio_abi::program::*;
 
 use crate::log::{self, Destination};
@@ -48,7 +63,7 @@ impl Own {
     fn read(letter: &Letter) -> Option<Self> {
         let (&[process, space], rest) = letter.handles().split_first_chunk()?;
         let (numbers, names) = letter.bytes().split_first_chunk::<{ 2 * NUMBER }>()?;
-        let [cpus, len] = read_numbers(numbers)?;
+        let [cpus, len] = read_numbers::<2>(numbers)?;
         let (names, []) = names.as_chunks::<{ Name::SIZE }>() else { return None };
         if names.len() != rest.len() {
             return None;
@@ -62,9 +77,9 @@ impl Own {
     }
 }
 
-fn read_numbers(bytes: &[u8]) -> Option<[u64; 2]> {
-    let (&[first, second], []) = bytes.as_chunks::<NUMBER>() else { return None };
-    Some([first, second].map(u64::from_le_bytes))
+fn read_numbers<const N: usize>(bytes: &[u8]) -> Option<[u64; N]> {
+    let (numbers, []) = bytes.as_chunks::<NUMBER>() else { return None };
+    Some(<[_; N]>::try_from(numbers).ok()?.map(u64::from_le_bytes))
 }
 
 /// What the first program has.
@@ -73,15 +88,18 @@ pub struct First {
     pub own: Own,
     /// See [`LOG`].
     pub machine: Handle,
+    /// From which partition the computer started: see [`crate::manager::boot`].
+    pub boot: BootPartition,
 }
 
 impl First {
     fn read(letter: &Letter) -> Option<Self> {
         let (&[process, space, machine], rest) = letter.handles().split_first_chunk()?;
-        let [cpus, len] = read_numbers(letter.bytes())?;
+        let [cpus, len, partition @ ..] = read_numbers::<7>(letter.bytes())?;
+        let boot = BootPartition::from_numbers(partition)?;
         let archive = rest.first().map(|archive| (*archive, len));
         let given = [(Name::default(), Handle(0)); Given::MAX];
-        Some(Self { own: Own { process, space, cpus, archive, given }, machine })
+        Some(Self { own: Own { process, space, cpus, archive, given }, machine, boot })
     }
 }
 
@@ -214,14 +232,19 @@ mod tests {
     #[test]
     fn the_first_program_understands_the_kernel() {
         let mut letter = Letter::EMPTY;
-        let numbers = [4u64, 1000].map(u64::to_le_bytes).concat();
+        let boot = BootPartition::new(1, [7; 16], 2048, 100);
+        let numbers = [&[4, 1000][..], &boot.to_numbers()].concat();
+        let numbers: Vec<_> = numbers.into_iter().flat_map(u64::to_le_bytes).collect();
         letter.write(&numbers, &[1, 3, 5, 7].map(Handle));
         let first = First::read(&letter).expect("it is right");
         assert_eq!((first.own.process, first.own.space, first.own.cpus), (Handle(1), Handle(3), 4));
         assert_eq!((first.machine, first.own.archive), (Handle(5), Some((Handle(7), 1000))));
+        assert_eq!(first.boot, boot);
         letter.write(&numbers, &[1, 3, 5].map(Handle));
         assert_eq!(First::read(&letter).expect("it is right").own.archive, None);
         letter.write(&numbers, &[1, 3].map(Handle));
+        assert!(First::read(&letter).is_none());
+        letter.write(&numbers[8..], &[1, 3, 5].map(Handle));
         assert!(First::read(&letter).is_none());
     }
 }

@@ -1,3 +1,17 @@
+// Copyright 2027 V01D-RST
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
 //! Contract between the tests of the kernel and `user/src/bin/probe.rs`, the program that they
 //! run instead of the first one: what it does depends on the number that it starts with. The
 //! lowest [`DETAIL_SHIFT`] bits choose, and the rest are a detail.
@@ -68,7 +82,8 @@ pub const GROUPS: u64 = 19;
 /// are so many that another one has too much to look at. With 2, those that fail are not there at the end.
 /// With 3, they are those of the console, and somebody has to type. With 4, those fail too.
 /// With 5, some of them start others. With 6, one asks `init` for things. With 7, one finds devices. With 8,
-/// one drives a USB keyboard, and somebody has to type. With 9, only this one says something.
+/// one drives a USB keyboard, and somebody has to type. With 9, one drives a USB disk. With 10, only this one
+/// says something.
 pub const SERVICES: u64 = 20;
 
 /// Starts drivers that fail in every way, one after another, for the same devices. With 1 as detail, one

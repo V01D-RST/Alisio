@@ -1,10 +1,25 @@
+// Copyright 2027 V01D-RST
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
 //! Safe wrappers over the UEFI boot services the loader uses.
 
 use core::ffi::c_void;
 use core::fmt::{self, Write};
 use core::ptr::null_mut;
+use core::slice;
 
-use alisio_abi::boot::{Framebuffer, PAGE_SIZE, PixelFormat};
+use alisio_abi::boot::{BootPartition, Framebuffer, PAGE_SIZE, PixelFormat};
 use alisio_boot::device_path;
 
 use crate::uefi::*;
@@ -166,6 +181,7 @@ impl<'a> Firmware<'a> {
         let mut node: *const [u8; 4] =
             unsafe { self.protocol(self.boot_device().ok()?, &DEVICE_PATH_PROTOCOL).ok()? };
         let mut ended = false;
+        let mut partition = BootPartition::NONE;
         let nodes = core::iter::from_fn(|| {
             if ended {
                 return None;
@@ -175,10 +191,16 @@ impl<'a> Firmware<'a> {
             let [kind, sub_type, low, high] = unsafe { *node };
             let len = u16::from_le_bytes([low, high]);
             ended = kind == device_path::END_TYPE || len < 4;
+            // SAFETY: as above, and they are only bytes. Nobody changes them meanwhile.
+            let data = unsafe {
+                slice::from_raw_parts(node.cast::<u8>().add(4), usize::from(len).saturating_sub(4))
+            };
+            partition = device_path::partition((kind, sub_type), data).unwrap_or(partition);
             node = node.wrapping_byte_add(usize::from(len));
             Some((kind, sub_type))
         });
-        device_path::is_usb_drive(nodes.take(MAX_NODES)).then_some(UsbDrive(*self))
+        let is_it = device_path::is_usb_drive(nodes.take(MAX_NODES));
+        is_it.then_some(UsbDrive { firmware: *self, partition })
     }
 
     /// What the firmware will do with the RAM in the next start: see [`MEMORY_OVERWRITE_REQUEST`].
@@ -359,11 +381,15 @@ impl<'a> Firmware<'a> {
 /// The right to write on the drive the loader was started from. [`Firmware::usb_drive`]
 /// only gives it for USB drives: internal disks are never written.
 #[derive(Clone, Copy)]
-pub struct UsbDrive<'a>(Firmware<'a>);
+pub struct UsbDrive<'a> {
+    firmware: Firmware<'a>,
+    /// Which of its partitions, for the kernel.
+    pub partition: BootPartition,
+}
 
 impl UsbDrive<'_> {
     pub fn exists(&self, path: impl fmt::Display) -> Result<bool, Status> {
-        match self.0.open(path, FILE_MODE_READ) {
+        match self.firmware.open(path, FILE_MODE_READ) {
             Ok(file) => {
                 // SAFETY: just opened, and not used again.
                 let _ = unsafe { ((*file).close)(file) };
@@ -376,7 +402,7 @@ impl UsbDrive<'_> {
 
     /// Creates a file, which must not exist, with `parts` one after another.
     pub fn create(&self, path: impl fmt::Display, parts: &[&[u8]]) -> Result<(), Status> {
-        let file = self.0.open(path, FILE_MODE_READ | FILE_MODE_WRITE | FILE_MODE_CREATE)?;
+        let file = self.firmware.open(path, FILE_MODE_READ | FILE_MODE_WRITE | FILE_MODE_CREATE)?;
         // SAFETY: `file` is open until the last line, and `size` is the size of `part`.
         unsafe {
             let write = |part: &&[u8]| {

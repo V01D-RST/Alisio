@@ -1,3 +1,17 @@
+// Copyright 2027 V01D-RST
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
 //! Uses the objects of the kernel as they should be used, and as they should not.
 
 use core::hint::spin_loop;
@@ -14,8 +28,8 @@ use system::{call, exit, log};
 use crate::failures::{self, FAILS};
 use crate::team::{close_all, soon};
 use crate::{
-    built_in, console, devices, drivers, family, finders, groups, load, messages, requests, services, usb,
-    waits,
+    built_in, console, devices, disks, drivers, family, finders, groups, load, messages, requests, services,
+    usb, waits,
 };
 
 /// Exits at once, with the detail as its code.
@@ -90,6 +104,8 @@ pub fn be_a_child(what: u64, detail: u64, given: Handle) {
         finders::DRIVES_A_TOY => finders::be_a_toy(given),
         usb::ABUSES_USB => usb::abuse(given),
         usb::WAITS_FOR_THE_DRIVER => usb::wait_for_the_driver(given),
+        disks::USES_A_DISK => disks::use_a_disk(given),
+        disks::WAITS_FOR_THE_OWNER => disks::wait_for_the_owner(given),
         drivers::SERVES..=drivers::FAILS_AT_ONCE => drivers::be_one(what, detail, given),
         _ => panic!("nobody knows how to be the child {what}"),
     }

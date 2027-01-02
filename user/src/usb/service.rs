@@ -1,6 +1,20 @@
+// Copyright 2027 V01D-RST
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
 //! What `usb` does with its controller: tells `init` what there is, and does what the drivers ask for.
 
-use core::mem::MaybeUninit;
+use core::mem::{ManuallyDrop, MaybeUninit};
 use core::pin::Pin;
 use core::sync::atomic::AtomicU32;
 
@@ -8,7 +22,8 @@ use alisio_abi::program::*;
 
 use super::bus::{Bus, MOST_PAGES, Memory, TASKS, pages};
 use super::devices::{Ended, Interface};
-use super::door::{Answer, Data, Description, Endpoint, Request, is_allowed};
+use super::door::{Answer, Data, Description, Endpoint, Part, Request, is_allowed};
+use super::loans::{self, MOST_LOANS};
 use super::memory::{PAGE, Shared};
 use super::registers::Machine;
 use super::start::{self, Failure};
@@ -34,6 +49,9 @@ pub struct Statics {
     /// Where each page is for the controller.
     pub addresses: [u64; MOST_PAGES],
     pub tasks: [MaybeUninit<u64>; TASKS * SIZE_OF_TASK / 8],
+    /// What the drivers have lent, by the number that each one has. If this program ends, it is not here where
+    /// they are closed, but in the kernel, after stopping the controller.
+    pub loans: [Option<Owned>; MOST_LOANS],
 }
 
 /// More than what one needs now, in bytes.
@@ -41,8 +59,12 @@ const SIZE_OF_TASK: usize = 2048;
 
 impl Statics {
     /// All zeros, so that it takes no room in the file of the program.
-    pub const EMPTY: Self =
-        Self { memory: MaybeUninit::zeroed(), addresses: [0; _], tasks: [MaybeUninit::zeroed(); _] };
+    pub const EMPTY: Self = Self {
+        memory: MaybeUninit::zeroed(),
+        addresses: [0; _],
+        tasks: [MaybeUninit::zeroed(); _],
+        loans: [const { None }; _],
+    };
 }
 
 /// The controller, through the kernel.
@@ -118,15 +140,51 @@ pub fn run(own: &Own, channel: Handle, statics: &'static mut Statics) -> Result<
     map(own.space, SHARED, shared.get(), 0, size as u64, Rights::READ.and(Rights::WRITE))?;
     let interrupt = device.listen(0)?;
     // SAFETY: this program only sees it as atomics, below, and the controller has nothing half done.
-    let _loan = unsafe { device.lend(shared.get(), 0, Rights::READ.and(Rights::WRITE), addresses) }?;
+    let loan = unsafe { device.lend(shared.get(), 0, Rights::READ.and(Rights::WRITE), addresses) }?;
+    // The same as for those of `Statics::loans`: if this fails, the controller could still be using it.
+    let _loan = ManuallyDrop::new(loan);
     // SAFETY: it is there, with zeros, and nothing takes it away.
     let words = unsafe { core::slice::from_raw_parts(SHARED as *const AtomicU32, size / size_of::<u32>()) };
     let bus = Bus::start(machine, capabilities, Shared::new(words, addresses), &mut statics.memory)?;
     let tasks = place_all(&mut statics.tasks, TASKS, || bus.work());
     // Whoever tests this waits for it.
     log!("ready");
-    attend(&bus, tasks, interrupt.get(), &Init::new(init), Server::new(channel))?;
+    let mut lender = Lender { device: &device, loans: &mut statics.loans };
+    attend(&bus, tasks, interrupt.get(), &Init::new(init), Server::new(channel), &mut lender)?;
     Ok(bus.finish()?)
+}
+
+/// Lets the controller use the memory of the drivers.
+struct Lender<'a> {
+    device: &'a Device,
+    loans: &'a mut [Option<Owned>; MOST_LOANS],
+}
+
+impl Lender<'_> {
+    /// Gives the number of that loan. The kernel looks at whether the memory is one, and as big as that.
+    fn lend<M: Machine>(
+        &mut self,
+        bus: &Bus<M>,
+        interface: Interface,
+        memory: Handle,
+        count: u8,
+    ) -> Option<usize> {
+        let mut pages = [0; loans::MOST_PAGES];
+        let pages = pages.get_mut(..count.into()).filter(|pages| !pages.is_empty())?;
+        // SAFETY: this program does not see it. For the one that sent it, it is as if another program had it
+        // too. And the controller has never seen it.
+        let loan = unsafe { self.device.lend(memory, 0, Rights::READ.and(Rights::WRITE), pages) }.ok()?;
+        let number = bus.lend(interface, pages)?;
+        self.loans[number] = Some(loan);
+        Some(number)
+    }
+
+    /// Ends those that nobody needs.
+    fn clean<M: Machine>(&mut self, bus: &Bus<M>) {
+        while let Some(number) = bus.next_unused() {
+            self.loans[number] = None;
+        }
+    }
 }
 
 /// An interface, with the door that leads to it.
@@ -188,9 +246,11 @@ fn attend<M: Machine, T: Future>(
     interrupt: Handle,
     init: &Init,
     mut server: Server,
+    lender: &mut Lender,
 ) -> Result<(), Failure> {
     // Each one has a door that no other one has.
     let mut places: [Option<Place>; MAX_DOORS] = [const { None }; _];
+    let mut has_told_all = false;
     loop {
         bus.turn(tasks.as_mut());
         if let Some(failure) = bus.failure() {
@@ -203,8 +263,10 @@ fn attend<M: Machine, T: Future>(
                 |place: &mut Place| !bus.has_interface(place.interface) || !server.has(place.origin);
             if let Some(place) = place.take_if(is_over) {
                 server.remove(place.origin);
+                bus.leave(place.interface);
             }
         }
+        lender.clean(bus);
         while server.has_room()
             && let Some((interface, identity)) = bus.next_interface()
         {
@@ -216,6 +278,10 @@ fn attend<M: Machine, T: Future>(
                 }
                 Err(error) => log!("nobody will know that {identity} is there: the kernel says {error:?}"),
             }
+        }
+        // If there is no room, something could be left that nobody knows about.
+        if !has_told_all && server.has_room() && bus.has_settled() {
+            has_told_all = init.say_that_all_is_found().is_ok();
         }
         places.iter_mut().flatten().for_each(|place| tell(bus, &mut server, place));
 
@@ -238,7 +304,7 @@ fn attend<M: Machine, T: Future>(
             }
             Some(Event::Request(connection, reply)) => {
                 let place = find(&mut places, server.origin(connection));
-                obey(bus, &mut server, connection, place, reply);
+                obey(bus, &mut server, lender, connection, place, reply);
             }
             Some(Event::Finish) => return Ok(()),
             // The controller has something to say, or a task has waited for long enough.
@@ -293,6 +359,7 @@ fn tell<M: Machine>(bus: &Bus<M>, server: &mut Server, place: &mut Place) {
 fn obey<M: Machine>(
     bus: &Bus<M>,
     server: &mut Server,
+    lender: &mut Lender,
     connection: Connection,
     place: Option<&mut Place>,
     reply: Option<Owned>,
@@ -325,7 +392,28 @@ fn obey<M: Machine>(
                 }
                 return;
             }
-            None => (),
+            // The server closes the memory, because the loan does not need it.
+            Some(Request::Lend(memory, count)) => {
+                if let Some(number) = lender.lend(bus, *interface, memory, count) {
+                    Answer::Done(&[number as u8]).write(&mut letter, &[]);
+                }
+            }
+            Some(Request::GiveBack(loan)) => {
+                if bus.take_back(*interface, loan.into()) {
+                    Answer::Done(&[]).write(&mut letter, &[]);
+                }
+            }
+            Some(Request::Move(Part { address, loan, offset, len }))
+                if bus.start_moving(*interface, address, loan.into(), offset as usize, len as usize) =>
+            {
+                driver.reply = reply;
+                return;
+            }
+            Some(Request::StartAgain) if bus.start_again(*interface) => {
+                driver.reply = reply;
+                return;
+            }
+            Some(Request::Move(_) | Request::StartAgain) | None => (),
         }
     }
     if let Some(reply) = reply {

@@ -1,3 +1,19 @@
+<!--
+Copyright 2027 V01D-RST
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+-->
+
 # Proyecto: sistema operativo de escritorio propio, desde cero
 
 Vas a diseñar y programar conmigo un sistema operativo de escritorio completo para x86_64: cargador, kernel, drivers, sistema de archivos, escritorio y capas de compatibilidad. Actúa como arquitecto principal y programador. Es un proyecto largo, repartido en muchas sesiones: prefiero avanzar poco a poco con cosas que arrancan y funcionan de verdad antes que tener mucho código sin probar.
@@ -242,3 +258,7 @@ En esta primera sesión haz solo la fase 0:
    - Con dos USB de Alisio conectados que no se puedan distinguir, no se escribe en ninguno.
    - El driver NVMe que se publica no contiene ninguna orden de escritura.
    - Un corte de luz puede perder los últimos segundos sin guardar, pero nunca lo anterior.
+
+**2027-01-01:**
+
+1. **Licencia:** Apache-2.0. Cada archivo lleva su aviso, con `Copyright 2027 V01D-RST`.

@@ -1,6 +1,20 @@
+# Copyright 2027 V01D-RST
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 [workspace]
 resolver = "3"
-members = ["abi", "boot", "kernel", "kernel/arch/x86_64", "kernel/core", "kernel/heap", "libs/elf", "libs/paging", "libs/text", "user", "xtask"]
+members = ["abi", "boot", "kernel", "kernel/arch/x86_64", "kernel/core", "kernel/heap", "libs/elf", "libs/fat", "libs/paging", "libs/text", "user", "xtask"]
 # The kernel and the loader only build for their own targets; use `cargo xtask`.
 default-members = ["xtask"]
 
@@ -14,6 +28,7 @@ publish = false
 alisio-abi = { path = "abi" }
 alisio-arch = { path = "kernel/arch/x86_64" }
 alisio-elf = { path = "libs/elf" }
+alisio-fat = { path = "libs/fat" }
 alisio-heap = { path = "kernel/heap" }
 alisio-kcore = { path = "kernel/core" }
 alisio-paging = { path = "libs/paging" }
@@ -36,6 +51,10 @@ opt-level = 1
 
 [profile.test.package.alisio-user]
 # The same for its simulated USB controller.
+opt-level = 1
+
+[profile.test.package.alisio-fat]
+# The same: the power goes away thousands of times.
 opt-level = 1
 
 [profile.release]

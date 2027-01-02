@@ -1,3 +1,17 @@
+// Copyright 2027 V01D-RST
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
 //! Cargo invocations.
 
 use std::path::{Path, PathBuf};
@@ -5,15 +19,18 @@ use std::process::Command;
 
 use alisio_abi::archive;
 
+use crate::notice;
+
 const LOADER: [&str; 4] = ["--package=alisio-boot", "--target=x86_64-unknown-uefi", "--release", "--bins"];
 const KERNEL: [&str; 3] = ["--package=alisio-kernel", "--target=x86_64-unknown-none", "--release"];
 const PROGRAMS: [&str; 4] = ["--package=alisio-user", "--target=x86_64-unknown-none", "--release", "--bins"];
 /// Crates whose logic is tested on the development machine.
-const TESTABLE: [&str; 9] = [
+const TESTABLE: [&str; 10] = [
     "alisio-abi",
     "alisio-arch",
     "alisio-boot",
     "alisio-elf",
+    "alisio-fat",
     "alisio-heap",
     "alisio-kcore",
     "alisio-paging",
@@ -33,6 +50,8 @@ pub struct Artifacts {
     pub keyboard: Vec<u8>,
     pub usb: Vec<u8>,
     pub usb_keyboard: Vec<u8>,
+    pub usb_storage: Vec<u8>,
+    pub log_saver: Vec<u8>,
     pub shell: Vec<u8>,
     pub measure: Vec<u8>,
     /// What the tests of the kernel run instead, and something for it to start.
@@ -48,12 +67,14 @@ impl Artifacts {
 
     /// The same, with another program in the place of `measure`, or with none.
     pub fn others_with(&self, measure: Option<&[u8]>) -> Vec<u8> {
-        let services: [(&str, &[u8]); 6] = [
+        let services: [(&str, &[u8]); 8] = [
             ("log", &self.log),
             ("console", &self.console),
             ("keyboard", &self.keyboard),
             ("usb", &self.usb),
             ("usb-keyboard", &self.usb_keyboard),
+            ("usb-storage", &self.usb_storage),
+            ("log-saver", &self.log_saver),
             ("shell", &self.shell),
         ];
         pack(&services.into_iter().chain(measure.map(|measure| ("measure", measure))).collect::<Vec<_>>())
@@ -67,6 +88,7 @@ impl Artifacts {
             ("console", &self.console),
             ("keyboard", &self.keyboard),
             ("usb", &self.usb),
+            ("usb-storage", &self.usb_storage),
             ("probe", &self.probe),
         ])
     }
@@ -108,6 +130,8 @@ pub fn artifacts(for_qemu: bool) -> Result<Artifacts, String> {
         keyboard: read("target/x86_64-unknown-none/release/keyboard")?,
         usb: read("target/x86_64-unknown-none/release/usb")?,
         usb_keyboard: read("target/x86_64-unknown-none/release/usb-keyboard")?,
+        usb_storage: read("target/x86_64-unknown-none/release/usb-storage")?,
+        log_saver: read("target/x86_64-unknown-none/release/log-saver")?,
         shell: read("target/x86_64-unknown-none/release/shell")?,
         measure: read("target/x86_64-unknown-none/release/measure")?,
         adder: read("target/x86_64-unknown-none/release/adder")?,
@@ -123,7 +147,8 @@ pub fn unit_tests() -> Result<(), String> {
 }
 
 pub fn lints() -> Result<(), String> {
-    println!("== formatting and lints");
+    println!("== formatting, lints and licence notices");
+    notice::check()?;
     cargo(&["fmt", "--all", "--check"], &[])?;
     let deny = ["--", "--deny=warnings"];
     let packages = packages();

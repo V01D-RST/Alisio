@@ -1,3 +1,19 @@
+<!--
+Copyright 2027 V01D-RST
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+-->
+
 # 0014. Drivers: qué recibe cada uno y cómo se le frena
 
 Aceptada el 2026-12-30. Lo que ya está programado se dice en [Qué está hecho](#qué-está-hecho).
@@ -107,7 +123,8 @@ Cada regla la aplica quien está más cerca del disco, y no depende de que los d
   QEMU ([0004](0004-arranque-y-diagnostico.md)).
 - **USB:** el cargador dice de qué partición arrancó, y el driver de cada USB solo permite escribir si es la suya. No basta: hoy todas
   nuestras imágenes llevan el mismo identificador, así que dos USB de Alisio son iguales. `init`, que recibe el aviso de todos, espera a
-  conocer los que ya estaban conectados. **Si coinciden dos, no se escribe en ninguno**, y lo dice.
+  conocer los que ya estaban conectados. **Si coinciden dos, no se escribe en ninguno**, y lo dice. La [0019](0019-almacenamiento.md)
+  concreta cómo.
 - **Particiones:** la puerta que recibe cada sistema de archivos solo llega a su partición. Lo comprueba el driver en cada petición.
 - El registro no guarda números de serie de ningún dispositivo.
 
@@ -133,6 +150,8 @@ En la tarea 8: la pantalla y el teclado PS/2, con sus puertos y con su interrupc
 [0016](0016-consola-y-teclado.md). Son los primeros drivers de la imagen publicada.
 
 En la tarea 10: el controlador USB, y los dispositivos que van y vienen detrás de él. Lo explica la [0018](0018-usb.md).
+
+En la tarea 11: los discos USB y sus particiones, y quién puede escribir en ellas. Lo explica la [0019](0019-almacenamiento.md).
 
 **Nada de esto se ha probado en hardware real.**
 

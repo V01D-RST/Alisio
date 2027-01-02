@@ -1,3 +1,19 @@
+<!--
+Copyright 2027 V01D-RST
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+-->
+
 # Alisio
 
 Sistema operativo de escritorio para x86_64, con kernel propio, escrito desde cero en Rust.
@@ -24,7 +40,7 @@ cargo xtask measure   # mide el rendimiento y lo guarda en docs/rendimiento
 | `abi/` | Tipos compartidos: contratos de arranque y con los programas |
 | `boot/` | Cargador UEFI |
 | `kernel/` | Kernel. `core/`: lógica sin hardware. `heap/`: montón. `arch/x86_64/`: acceso a la CPU y sus puertos |
-| `libs/` | Bibliotecas propias: lector de ELF y tablas de páginas |
+| `libs/` | Bibliotecas propias: lector de ELF, tablas de páginas, texto en pantalla y archivos en FAT32 |
 | `user/` | Los programas y la biblioteca que usan para hablar con el kernel |
 | `xtask/` | Compilación, imagen de disco y pruebas en QEMU |
 | `tools/hwinfo/` | Inventario de hardware de los portátiles |
@@ -32,3 +48,7 @@ cargo xtask measure   # mide el rendimiento y lo guarda en docs/rendimiento
 
 Las demás carpetas previstas (`drivers/`, `services/`, `personalities/`, `desktop/`, `ports/`, `bench/`) se crearán cuando
 entre su primer código.
+
+## Licencia
+
+[Apache-2.0](LICENSE). Copyright 2027 V01D-RST.

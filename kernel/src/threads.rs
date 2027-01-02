@@ -1,3 +1,17 @@
+// Copyright 2027 V01D-RST
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
 //! Threads of the kernel. `alisio_kcore::scheduler` decides which one runs on each CPU, and
 //! this obeys: it changes stacks, sets the timers and interrupts the other CPUs.
 //!
@@ -324,6 +338,30 @@ extern "sysv64" fn begin<F: FnOnce()>(job: *mut F) -> ! {
         reschedule(held);
     });
     unreachable!("a thread that had ended is running");
+}
+
+/// What a CPU and its threads are doing, each one with where it stopped. `tell_alarm` comes first.
+///
+/// # Safety
+/// The CPUs must have stopped, and this one must not go on afterwards: the locks are not respected.
+#[cfg(feature = "qemu")]
+pub unsafe fn tell(cpu: usize, tell_alarm: impl FnOnce(Option<u64>)) {
+    use crate::selftest::stuck::{Trace, read};
+    let Some(scheduler) = SCHEDULER.get() else { return };
+    // SAFETY: promised by the caller.
+    unsafe { scheduler.lock_of(cpu).break_open() };
+    let held = scheduler.look(cpu);
+    tell_alarm(held.alarm());
+    held.for_each_thread(|what, thread| {
+        // What `context::switch` left there: see `Saved`.
+        let [frame, place] = [5, 6].map(|index| read(thread.stack_pointer + index * 8).unwrap_or(0));
+        let ended = if thread.has_ended { ", ended" } else { "" };
+        crate::console::println!(
+            "  {what}, account {}{ended}:{}",
+            thread.owner.number(),
+            Trace { place, frame }
+        );
+    });
 }
 
 /// The thread that is running this.

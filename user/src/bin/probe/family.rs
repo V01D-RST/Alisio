@@ -1,12 +1,27 @@
+// Copyright 2027 V01D-RST
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
 //! Programs that start others with a part of what they have: see `system::children`.
 
 use alisio_abi::probe::*;
 use alisio_abi::program::*;
 use system::birth::{LOG_SERVICE, Own, receive_own};
 use system::children::{self, Children, Plan};
+use system::console::CONSOLE;
 use system::doors::Failure;
 use system::log;
-use system::log::follow::{FOLLOWER, Follower};
+use system::log::follow::Follower;
 use system::manager::table::Entry;
 use system::names::Name;
 use system::programs::{Limits, Starter};
@@ -136,8 +151,8 @@ fn be_a_parent(own: &Own) {
     const ALL_OF_THEM: &[Name] = &[LOG_SERVICE, COUNTER, Name::new("unknown")];
     children.start(&plan(CHILD, USES_A_DOOR, ALL_OF_THEM)).expect("there is memory");
     assert_eq!(wait_for_one(&mut children), (CHILD, Status::exited(0)));
-    children.start(&plan(FOLLOWER, HAS_ANOTHER_NAME, &[LOG_SERVICE])).expect("there is memory");
-    assert_eq!(wait_for_one(&mut children), (FOLLOWER, Status::exited(0)));
+    children.start(&plan(CONSOLE, HAS_ANOTHER_NAME, &[LOG_SERVICE])).expect("there is memory");
+    assert_eq!(wait_for_one(&mut children), (CONSOLE, Status::exited(0)));
     log!("self-test: a program had a part of what its parent has, also after a failure of the service");
     assert_eq!(wait_for_one(&mut children), (LOSER, Status::exited(0)));
     log!("self-test: a program noticed that a service of its parent will not be there any more");

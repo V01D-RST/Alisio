@@ -1,10 +1,24 @@
+// Copyright 2027 V01D-RST
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
 //! Hubs: those of USB 2.0 (its section 11.24) and those of USB 3 (USB 3.2, section 10.16), which are not that
 //! different.
 
 use super::Speed;
 use super::blocks::{Command, Setup, Slot};
 use super::bus::{Bus, MS};
-use super::contexts::{HubTraits, SlotContext};
+use super::contexts::{HubTraits, Input, SlotContext};
 use super::devices::Problem;
 use super::ports::{MOST_PORTS, Path, Port, Seen};
 use super::registers::Machine;
@@ -127,7 +141,8 @@ impl<M: Machine> Bus<'_, M> {
             self.control(slot, Hub::ask(is_super), &[], read).await?.ok_or(Problem::Strange("the hub"))?;
         let context = SlotContext { hub: Some(hub.traits), ..context };
         let configure = |input| Command::ConfigureEndpoints { slot, input };
-        let code = self.command_about(configure, &context, []).await;
+        let code =
+            self.command_about(configure, Input { slot: &context, endpoints: [], replaces: false }).await;
         if !code.is_right() {
             return Err(Problem::Failed(code));
         }
@@ -142,6 +157,7 @@ impl<M: Machine> Bus<'_, M> {
         for port in ports.clone() {
             self.look_at_hub_port(slot, port, is_super).await?;
         }
+        self.know_device(slot);
         let mut failures = 0;
         loop {
             // A bit for each port, and the first one for the hub.

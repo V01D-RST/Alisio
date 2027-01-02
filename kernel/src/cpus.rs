@@ -1,3 +1,17 @@
+// Copyright 2027 V01D-RST
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
 //! What each CPU has for itself, and how they talk to each other. A CPU here is what Intel
 //! calls a logical processor: some cores are two.
 
@@ -64,6 +78,10 @@ pub struct PerCpu {
     /// for it. Or 0.
     pub ended_stack: AtomicU64,
     pub ended_owner: AtomicU16,
+    /// Where something that it could not go on after interrupted it: what it was running, its frame, and what
+    /// its timer was waiting for.
+    #[cfg(feature = "qemu")]
+    pub interrupted: [AtomicU64; 3],
     /// What it had to say when it stopped.
     hardware_error: Lock<Option<HardwareError>>,
 }
@@ -89,6 +107,8 @@ impl PerCpu {
             account: AtomicU16::new(AccountId::KERNEL.number()),
             ended_stack: AtomicU64::new(0),
             ended_owner: AtomicU16::new(AccountId::KERNEL.number()),
+            #[cfg(feature = "qemu")]
+            interrupted: [const { AtomicU64::new(0) }; 3],
             hardware_error: Lock::new(None),
         }
     }

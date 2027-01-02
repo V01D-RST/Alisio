@@ -1,3 +1,17 @@
+// Copyright 2027 V01D-RST
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
 //! What a driver and a controller say to each other through a ring: blocks of 16 bytes, which xHCI calls
 //! "Transfer Request Blocks" (section 6.4).
 
@@ -16,6 +30,8 @@ pub const CYCLE: u32 = 1 << 0;
 const TOGGLES: u32 = 1 << 1;
 /// If less data comes than what fits, the controller says so.
 const TELLS_IF_SHORT: u32 = 1 << 2;
+/// What it is part of goes on in the next one.
+const GOES_ON: u32 = 1 << 4;
 /// The controller says when it has finished with it.
 const TELLS: u32 = 1 << 5;
 /// What to send is in the block itself.
@@ -57,6 +73,14 @@ impl Block {
     /// Data for or from any endpoint that is not of control (section 6.4.1.1).
     pub fn normal(address: u64, len: u32) -> Self {
         Self::new(kinds::NORMAL, address, len, TELLS | TELLS_IF_SHORT)
+    }
+
+    /// The same, when after it there is more to move at once: that many packets, as section 4.11.2.4 counts
+    /// them.
+    pub fn part(address: u64, len: u32, packets: u32) -> Self {
+        // There is no room for more.
+        let packets = packets.min(31);
+        Self::new(kinds::NORMAL, address, len | packets << 17, GOES_ON | TELLS_IF_SHORT)
     }
 
     /// The three parts of a control transfer (section 6.4.1.2). The second one is not there if there is no
@@ -284,6 +308,9 @@ mod tests {
     fn the_rest_of_the_blocks_are_as_in_the_manual() {
         assert_eq!(Block::link(0x12_3456_7000), Block([0x3456_7000, 0x12, 0, 6 << 10 | 2]));
         assert_eq!(Block::normal(0x7000, 8), Block([0x7000, 0, 8, 1 << 10 | 1 << 5 | 1 << 2]));
+        let part = Block([0x3456_7000, 0x12, 4096 | 5 << 17, 1 << 10 | 1 << 4 | 1 << 2]);
+        assert_eq!(Block::part(0x12_3456_7000, 4096, 5), part);
+        assert_eq!(Block::part(0, 0x1000, 32).0[2], 0x1000 | 31 << 17, "there is no room for more");
         let input = 0x12_3456_7000;
         for (command, expected) in [
             (Command::EnableSlot(3), [0, 0, 0, 9 << 10 | 3 << 16]),

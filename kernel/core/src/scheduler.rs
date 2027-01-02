@@ -1,3 +1,17 @@
+// Copyright 2027 V01D-RST
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
 //! Shares the CPUs among the threads. This only decides: the kernel changes the stacks and
 //! interrupts the other CPUs. The reasons are in docs/adr/0006 and 0010.
 //!
@@ -18,6 +32,7 @@ mod share;
 
 use alloc::collections::TryReserveError;
 use alloc::vec::Vec;
+use core::fmt;
 use core::sync::atomic::{AtomicU32, Ordering};
 
 use crate::growing::Growing;
@@ -268,6 +283,20 @@ impl<'a, W: World> Held<'a, W> {
         }
         let thread = slot.thread.get_mut(&mut cpu.key);
         if thread.generation == id.generation { thread.data.as_mut() } else { None }
+    }
+
+    /// All those that are in this CPU, with what each one is doing. Nothing else needs to go through them.
+    pub fn for_each_thread(&self, mut job: impl FnMut(fmt::Arguments, &W::Thread)) {
+        for (number, slot) in (0..).map_while(|number| Some((number, self.threads.0.get(number)?))) {
+            if !slot.thread.is_of(&self.cpu.key) {
+                continue;
+            }
+            let Thread { state, importance, keep_going, data, .. } = slot.thread.get(&self.cpu.key);
+            let hurry = if *keep_going { ", told to go on" } else { "" };
+            if let Some(data) = data {
+                job(format_args!("thread {number}: {state:?}, {importance:?}{hurry}"), data);
+            }
+        }
     }
 
     /// To release it later: see [`Scheduler::lock_of`].

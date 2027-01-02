@@ -1,3 +1,19 @@
+<!--
+Copyright 2027 V01D-RST
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+-->
+
 # 0013. Servicios: cómo se encuentran, cómo se habla con ellos y qué pasa si fallan
 
 Aceptada el 2026-12-30. Lo que ya está programado, y lo que falta, lo dice [la última parte](#qué-está-hecho).
@@ -137,12 +153,14 @@ puede esperar además a algo suyo, como un aviso de su dispositivo, y se turna c
 En la tarea 9: que un programa arranque otros con parte de lo suyo, preguntar a `init` y reiniciar el equipo. La
 [0017](0017-interprete-de-ordenes.md) cambia una cosa: no se reinicia con el permiso `Machine`, sino que lo pide `init` al terminar.
 
+En la tarea 11: el registro se guarda en un archivo. No lo hace `log`, como dice arriba, sino otro programa que lo sigue, para que un USB
+atascado no deje a los demás sin poder escribir en él. Lo explica la [0019](0019-almacenamiento.md).
+
 Lo demás llega con lo primero que lo use, para poder probarlo de verdad. No cambia lo decidido, solo cuándo:
 
 | Qué | Cuándo |
 |---|---|
-| Los anillos | Tarea 11, el primer disco |
-| Guardar el registro en un archivo | Tarea 11 |
+| Los anillos | Tarea 12, el primer disco que atiende varias órdenes a la vez: con un USB no ahorran nada |
 | Qué puede hacer cada cliente («solo lectura», «esta carpeta») | Tarea 16, los archivos |
 
 Cifras elegidas, que se pueden cambiar sin otra decisión:

@@ -1,3 +1,17 @@
+// Copyright 2027 V01D-RST
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
 use std::pin::pin;
 use std::sync::atomic::AtomicU32;
 
@@ -11,7 +25,8 @@ use super::*;
 use crate::devices::Identity;
 
 mod gadgets;
-mod model;
+mod loans;
+pub mod model;
 
 use gadgets::{Answer, Gadget};
 use model::{Firmware, MS, Traits, World};
@@ -25,6 +40,7 @@ struct Stage<'a> {
     turn: &'a mut dyn FnMut(),
     /// What is there now, as the driver sees it.
     found: Vec<(Interface, Identity)>,
+    loans: Vec<loans::Lent>,
 }
 
 impl Stage<'_> {
@@ -35,6 +51,7 @@ impl Stage<'_> {
             assert_eq!(self.bus.failure(), None);
             self.found.extend(std::iter::from_fn(|| self.bus.next_interface()));
             self.found.retain(|(interface, _)| self.bus.has_interface(*interface));
+            self.end_loans();
             if self.world.now() >= end {
                 return;
             }
@@ -76,7 +93,7 @@ fn play(traits: Traits, seed: u64, prepare: impl FnOnce(&World), scene: impl FnO
     {
         let mut tasks = pin!([(); TASKS].map(|()| bus.work()));
         let mut turn = || bus.turn(tasks.as_mut());
-        scene(&mut Stage { world, bus: &bus, turn: &mut turn, found: Vec::new() });
+        scene(&mut Stage { world, bus: &bus, turn: &mut turn, found: Vec::new(), loans: Vec::new() });
     }
     assert_eq!(bus.finish(), Ok(()));
     world.take_back();
@@ -311,6 +328,41 @@ fn a_device_that_never_works_is_left_alone_until_there_is_another_one() {
         assert_eq!((stage.models(), stage.world.slots()), (vec![2, 2, 3, 3], 4));
     };
     play_often(10, |_| (), scene);
+}
+
+#[test]
+fn it_is_known_when_all_that_was_there_has_been_found() {
+    let prepare = |world: &World| {
+        let hub = world.plug((0, 1), Gadget::hub(Speed::High, 7), false);
+        let second = world.plug((hub, 7), Gadget::hub(Speed::Full, 4), false);
+        world.plug((second, 4), Gadget::stick(Speed::Full), false);
+        world.plug((0, 6), Gadget::stick(Speed::Super), true);
+        let faults = vec![(6, Answer::Silence); 20];
+        world.plug((hub, 2), Gadget { faults, ..Gadget::keyboard(Speed::Full) }, false);
+    };
+    let settle = |stage: &mut Stage| {
+        let start = stage.world.now();
+        while !stage.bus.has_settled() {
+            assert!(stage.world.now() < start + 100 * SECOND, "it never knows");
+            stage.pass(5 * MS);
+        }
+        stage.world.now() - start
+    };
+    let scene = |stage: &mut Stage| {
+        assert!(settle(stage) > 5 * SECOND, "one of them does not say what it is");
+        assert_eq!(stage.models(), [2, 2]);
+        let limit = stage.bus.limit();
+        assert!(limit > stage.world.now(), "it does not have to come back for that: {limit}");
+        stage.pass(5 * SECOND);
+        assert!(stage.bus.has_settled());
+        stage.world.plug((0, 2), Gadget::stick(Speed::High), false);
+        stage.pass(50 * MS);
+        assert!(!stage.bus.has_settled());
+        assert!((2 * SECOND..3 * SECOND).contains(&settle(stage)));
+    };
+    play_often(10, prepare, scene);
+    // Even if there is nothing.
+    play_often(1, |_| (), |stage| assert!((2 * SECOND..3 * SECOND).contains(&settle(stage))));
 }
 
 #[test]

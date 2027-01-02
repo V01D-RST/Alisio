@@ -1,3 +1,17 @@
+// Copyright 2027 V01D-RST
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
 //! Tests of what programs can do, and above all of what they cannot. The program is
 //! `user/src/bin/probe`, but some tests write their own code over it.
 
@@ -12,7 +26,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 
 use alisio_abi::boot::{DIRECT_MAP_BASE, KERNEL_BASE, PAGE_SIZE};
 use alisio_abi::probe::*;
-use alisio_abi::program::{ADDRESSES, EXIT, Error, Rights, STACK_END, STACK_SIZE, Status};
+use alisio_abi::program::{ADDRESSES, EXIT, Error, RESTART, Rights, STACK_END, STACK_SIZE, Status};
 use alisio_arch::cpu;
 use alisio_kcore::cpu::Feature;
 use alisio_kcore::exception::Exception;
@@ -44,7 +58,9 @@ pub fn run(test: &str, file: &'static [u8], others: &'static [u8]) {
         "requests" => return services(file, others, 6),
         "finders" => return services(file, others, 7),
         "usb" => return services(file, others, 8),
-        "quiet-services" => return services(file, others, 9),
+        "disks" => return services(file, others, 9),
+        "quiet-services" => return services(file, others, 10),
+        "restarts" => return restarts(file, others),
         "devices" => return devices(file, others),
         "device-services" => return drivers(file, others, 2),
         "device-mistakes" => return drivers(file, others, 4),
@@ -98,6 +114,18 @@ fn wait_for_the_hardware(file: &'static [u8]) {
     threads::sleep(1000); // so that the timer has just been set
     time::set_alarm(None);
     expect_success(program.run());
+}
+
+/// The whole system starts and ends again and again, as somebody asks for it each time. What only goes wrong
+/// once in a while, goes wrong here.
+fn restarts(init: &'static [u8], others: &'static [u8]) {
+    const TIMES: usize = 10;
+    without_leaks(TIMES - 1, || {
+        let init = Program::load("init", init, 0).and_then(|init| init.with_others(others));
+        let ending = init.expect("there is memory, and the file is right").run();
+        assert!(matches!(ending, Ending::Exit(RESTART)), "the system {ending}");
+    });
+    println!("self-test: the system has started and ended {TIMES} times, and left nothing behind");
 }
 
 fn load(file: &[u8], what: u64, detail: u64) -> Program {

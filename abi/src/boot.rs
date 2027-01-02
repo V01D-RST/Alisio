@@ -1,3 +1,17 @@
+// Copyright 2027 V01D-RST
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
 //! What the loader hands to the kernel.
 //!
 //! At kernel entry the CPU is in 64-bit mode with interrupts off, `rdi` holds the
@@ -26,7 +40,7 @@ pub const FRAMEBUFFER_BASE: u64 = 0xffff_c000_0000_0000;
 
 pub const MAGIC: u64 = u64::from_le_bytes(*b"ALISIOBT");
 /// Bumped on every incompatible change; loader and kernel must match exactly.
-pub const VERSION: u32 = 7;
+pub const VERSION: u32 = 8;
 
 /// `len` elements at physical address `addr`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -71,6 +85,42 @@ pub struct BootInfo {
     /// Time-stamp counter of the CPU when the firmware started the loader. It counts from when the
     /// computer was turned on, or restarted.
     pub loader_start: u64,
+    /// Where all this came from. It is what decides on which partition the system can write.
+    pub boot_partition: BootPartition,
+}
+
+/// A partition of a USB disk, as the firmware says that it is, or [`Self::NONE`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(C)]
+pub struct BootPartition {
+    /// The number that nobody else should have, as it is in the partition table.
+    pub id: [u8; 16],
+    /// The first sector, and how many there are.
+    pub start: u64,
+    pub count: u64,
+    /// Its place in the partition table, from 1.
+    pub number: u32,
+    pub reserved: u32,
+}
+
+impl BootPartition {
+    /// The computer did not start from a USB disk, or the firmware does not say from where.
+    pub const NONE: Self = Self::new(0, [0; 16], 0, 0);
+
+    pub const fn new(number: u32, id: [u8; 16], start: u64, count: u64) -> Self {
+        Self { id, start, count, number, reserved: 0 }
+    }
+
+    /// The same as a few numbers, for a message.
+    pub fn to_numbers(&self) -> [u64; 5] {
+        let id = u128::from_le_bytes(self.id);
+        [self.number.into(), id as u64, (id >> 64) as u64, self.start, self.count]
+    }
+
+    pub fn from_numbers([number, low, high, start, count]: [u64; 5]) -> Option<Self> {
+        let id = u128::from(high) << 64 | u128::from(low);
+        Some(Self::new(number.try_into().ok()?, id.to_le_bytes(), start, count))
+    }
 }
 
 /// Order of the colours in memory. The fourth byte of each pixel is ignored.
@@ -148,6 +198,7 @@ impl BootInfo {
         first_program: PhysSlice::EMPTY,
         other_programs: PhysSlice::EMPTY,
         loader_start: 0,
+        boot_partition: BootPartition::NONE,
     };
 
     /// Must be called before trusting any other field.
@@ -233,6 +284,17 @@ mod tests {
     #[test]
     fn a_freshly_built_boot_info_is_valid() {
         assert_eq!(BootInfo::EMPTY.validate(), Ok(()));
+    }
+
+    #[test]
+    fn a_partition_is_the_same_after_being_sent() {
+        let id = core::array::from_fn(|index| index as u8 + 1);
+        let partition = BootPartition::new(7, id, 1 << 40, 1 << 50);
+        let numbers = partition.to_numbers();
+        assert_eq!(numbers, [7, 0x0807_0605_0403_0201, 0x100f_0e0d_0c0b_0a09, 1 << 40, 1 << 50]);
+        assert_eq!(BootPartition::from_numbers(numbers), Some(partition));
+        assert_eq!(BootPartition::from_numbers([1 << 32, 0, 0, 0, 0]), None);
+        assert_eq!(BootPartition::NONE.to_numbers(), [0; 5]);
     }
 
     #[test]

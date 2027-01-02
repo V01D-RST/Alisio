@@ -1,3 +1,17 @@
+// Copyright 2027 V01D-RST
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
 //! A program that finds devices, which come and go when it says so, and their drivers: see `system::manager`.
 
 use alisio_abi::probe::*;
@@ -157,7 +171,7 @@ impl Finder {
 
     /// Those that it knows of that model, and who drives each one.
     fn drivers_of(&self, model: u16) -> impl Iterator<Item = Option<Name>> {
-        let is_it = move |device: &Device| (device.identity.vendor, device.identity.model) == (VENDOR, model);
+        let is_it = move |device: &Device| matches!(device.what, Thing::Device(what) if (what.vendor, what.model) == (VENDOR, model));
         self.init.devices().filter(is_it).map(|device| device.driver)
     }
 }

@@ -1,3 +1,17 @@
+// Copyright 2027 V01D-RST
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
 //! Interrupt controllers: the local APIC that each CPU has, with its timer, and the ones
 //! that gather the interrupts of the devices.
 //!
@@ -316,6 +330,15 @@ impl LocalApic {
 pub unsafe fn set_deadline(time: u64) {
     // SAFETY: promised by the caller. In other modes, the CPU ignores it.
     unsafe { msr::write(DEADLINE, time) };
+}
+
+/// The time that [`set_deadline`] asked for, or 0 once the interrupt has been sent (13.5.4.1).
+///
+/// # Safety
+/// The CPU must have this mode.
+pub unsafe fn deadline() -> u64 {
+    // SAFETY: promised by the caller.
+    unsafe { msr::read(DEADLINE) }
 }
 
 /// Controller that devices are connected to. Its registers are described in the datasheet of
