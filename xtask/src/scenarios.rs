@@ -2220,21 +2220,25 @@ impl From<String> for Failure {
     }
 }
 
-/// Runs a scenario, and once more if KVM failed under it. Any other failure counts at once. Calls `tell` before
-/// it starts again.
+/// Runs a scenario, and again if KVM failed under it. Any other failure counts at once. Calls `tell` before it
+/// starts again.
 fn on_a_working_host(
     mut run: impl FnMut() -> Result<(), Failure>,
-    tell: impl FnOnce(&str),
+    mut tell: impl FnMut(&str),
 ) -> Result<(), String> {
-    let result = run().or_else(|failure| match failure {
-        Failure::OfHost(why) => {
-            tell(&why);
-            run()
+    /// On the computers where it happens, one of these tests failed in a third of its runs.
+    const TIMES: usize = 3;
+    for _ in 1..TIMES {
+        match run() {
+            Ok(()) => return Ok(()),
+            Err(Failure::Real(why)) => return Err(why),
+            Err(Failure::OfHost(why)) => tell(&why),
         }
-        real => Err(real),
-    });
-    result.map_err(|failure| match failure {
-        Failure::OfHost(why) => format!("KVM has failed twice, and never ran it until the end\n{why}"),
+    }
+    run().map_err(|failure| match failure {
+        Failure::OfHost(why) => {
+            format!("KVM has failed {TIMES} times, and never ran it until the end\n{why}")
+        }
         Failure::Real(why) => why,
     })
 }
@@ -2275,7 +2279,7 @@ pub fn run_all(filter: &str) -> Result<(), String> {
     let failures = failures.into_inner().unwrap();
     println!("{} of {} scenarios passed", scenarios.len() - failures.len(), scenarios.len());
     if let times @ 1.. = times_again.into_inner() {
-        println!("KVM failed under {times} of them, which had to start again: see above");
+        println!("KVM failed {times} times, and what it was running had to start again: see above");
     }
     if failures.is_empty() { Ok(()) } else { Err(failures.join("\n")) }
 }
@@ -2690,8 +2694,9 @@ mod tests {
         assert_eq!(outcome(vec![real(), Ok(())]), (Err("it is slow".into()), 1, 0));
         assert_eq!(outcome(vec![of_host(), Ok(()), Ok(())]), (Ok(()), 2, 1));
         assert_eq!(outcome(vec![of_host(), real(), Ok(())]), (Err("it is slow".into()), 2, 1));
-        let (result, runs, told) = outcome(vec![of_host(), of_host(), Ok(())]);
-        assert!(result.is_err_and(|why| why.contains("twice") && why.contains("its registers")));
-        assert_eq!((runs, told), (2, 1));
+        assert_eq!(outcome(vec![of_host(), of_host(), Ok(())]), (Ok(()), 3, 2));
+        let (result, runs, told) = outcome(vec![of_host(), of_host(), of_host(), Ok(())]);
+        assert!(result.is_err_and(|why| why.contains("3 times") && why.contains("its registers")));
+        assert_eq!((runs, told), (3, 2));
     }
 }
